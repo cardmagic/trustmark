@@ -66,8 +66,7 @@ Install the [published RubyGem](https://rubygems.org/gems/trustmark):
 gem install trustmark
 ```
 
-The published 0.2.0 release does not include the unreleased method-shape
-changes now on `main`; see the [changelog](CHANGELOG.md).
+See the [changelog](CHANGELOG.md) for the changes in each release.
 
 To try the current source instead:
 
@@ -77,7 +76,7 @@ cd trustmark
 bundle install
 gem build trustmark-runtime.gemspec
 gem build trustmark.gemspec
-gem install --local trustmark-runtime-0.2.0.gem trustmark-0.2.0.gem
+gem install --local trustmark-runtime-0.3.0.gem trustmark-0.3.0.gem
 ```
 
 Ruby 3.3+ is required. The full gem depends on `trustmark-runtime` and Prism
