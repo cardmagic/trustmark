@@ -23,7 +23,7 @@ module Trustmark
         raise DeclarationError, "Trustmark cannot recover literal defaults without method source"
       end
 
-      found = ripper_defaults(path, line, method.original_name)
+      found = ripper_defaults(path, method)
       unless found
         raise DeclarationError, "Trustmark cannot recover literal defaults without method source"
       end
@@ -68,11 +68,11 @@ module Trustmark
       false
     end
 
-    def ripper_defaults(path, line, name)
+    def ripper_defaults(path, method)
       require "ripper"
       source = File.read(path)
       sexp = Ripper.sexp(source)
-      callable = find_ripper_callable(sexp, name.to_s, line)
+      callable = find_ripper_callable(sexp, method)
       return unless callable
 
       found = {}
@@ -88,19 +88,49 @@ module Trustmark
       found
     end
 
-    def find_ripper_callable(node, name, line)
-      return unless node.is_a?(Array)
-      if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && node[1][2]&.first == line
-        return ripper_params(node[2])
+    def find_ripper_callable(sexp, method)
+      path, line = method.source_location
+      return unless path && line
+
+      candidates = []
+      collect_ripper_callables(sexp, method.original_name.to_s, line, false, candidates)
+      matches = candidates.select { |candidate| candidate[:singleton] == method.owner.singleton_class? }
+      columns = definition_columns(method)
+      if columns
+        located = matches.select { |candidate| columns.cover?(candidate[:column]) }
+        matches = located unless located.empty?
       end
-      if node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && node[3][2]&.first == line
-        return ripper_params(node[4])
+      matches.first[:params] if matches.length == 1
+    end
+
+    def collect_ripper_callables(node, name, line, inside_sclass, candidates)
+      return unless node.is_a?(Array)
+
+      if node[0] == :sclass
+        collect_ripper_callables(node[1], name, line, inside_sclass, candidates)
+        collect_ripper_callables(node[2], name, line, true, candidates)
+        return
       end
 
-      node.each do |child|
-        found = find_ripper_callable(child, name, line)
-        return found if found
+      if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && node[1][2]&.first == line
+        params = ripper_params(node[2])
+        candidates << { singleton: inside_sclass, column: node[1][2].last, params: params } if params
+      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && node[3][2]&.first == line
+        params = ripper_params(node[4])
+        candidates << { singleton: true, column: node[3][2].last, params: params } if params
       end
+
+      node.each { |child| collect_ripper_callables(child, name, line, inside_sclass, candidates) }
+    end
+
+    def definition_columns(method)
+      target = method
+      if method.original_name != method.name
+        target = method.owner.instance_method(method.original_name)
+      end
+      node = RubyVM::AbstractSyntaxTree.of(target)
+      node.first_column..node.last_column
+    rescue ArgumentError, NameError
       nil
     end
 

@@ -106,7 +106,7 @@ module Trustmark
       predicate_positionals = kinds.select { |kind, _| [:req, :opt].include?(kind) }.map(&:last)
       predicate_keywords = kinds.select { |kind, _| [:key, :keyreq].include?(kind) }.map(&:last)
       mixed = kinds.all? { |kind, _| [:req, :opt, :key, :keyreq].include?(kind) }
-      unless mixed && predicate_positionals == positional && predicate_keywords == keywords
+      unless method_keywords && mixed && predicate_positionals == positional && predicate_keywords == keywords
         raise DeclarationError, "contract predicate must take the method parameters"
       end
     end

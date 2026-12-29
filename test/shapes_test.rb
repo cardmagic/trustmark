@@ -322,6 +322,51 @@ class ShapesTest < Minitest::Test
     end
   end
 
+  def test_predicate_signatures_are_checked_at_declaration
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_predicate_signatures.rb")
+    File.write(path, predicate_signature_source("trustmark"))
+    load path
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_predicate_signatures_are_checked_at_declaration
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_predicate_signatures.rb")
+    File.write(path, predicate_signature_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_same_line_definitions_keep_their_own_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_same_line_defaults.rb")
+    File.write(path, same_line_defaults_source("trustmark"))
+    load path
+    assert_equal [2, 2], SameLineClassAndInstance.m(2)
+    assert_equal [2, 1], SameLineClassAndInstance.new.m(2)
+    assert_equal [:left, 2, 2], SameLineSingletonMethods.left(2)
+    assert_equal [:right, 2, 4], SameLineSingletonMethods.right(2)
+    assert_equal [2, 2], SameLineSingletonAndInstance.m(2)
+    assert_equal [2, 1], SameLineSingletonAndInstance.new.m(2)
+    assert_equal [3, 1], SameLineAlias.new.plus(3)
+    assert_equal [3, 2], SameLineAlias.bump(3)
+  ensure
+    %i[SameLineClassAndInstance SameLineSingletonMethods SameLineSingletonAndInstance SameLineAlias].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_same_line_definitions_keep_their_own_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_same_line_defaults.rb")
+    File.write(path, same_line_defaults_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   def test_verifier_reports_new_shapes_unsupported
     require "trustmark/verifier"
     checker = Trustmark::Verifier::Check.new
@@ -345,6 +390,193 @@ class ShapesTest < Minitest::Test
       result = checker.source(source).first
       assert_equal :unsupported, result.status, label
     end
+  end
+
+  def predicate_signature_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+
+      def accept(label)
+        yield
+      rescue Exception => error
+        raise "\#{label}: \#{error.class}: \#{error.message}"
+      end
+
+      def reject(label)
+        yield
+        raise "\#{label}: accepted"
+      rescue Trustmark::DeclarationError
+      end
+
+      accept("positional requires without keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a| a == 1 } }
+          def m(a) = a
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 1
+      end
+
+      accept("positional result without keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a, result| result == a } }
+          def m(a) = a
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 1
+      end
+
+      reject("keyword requires without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |a:| a == 1 } }
+          def m(a) = a
+        end
+      end
+
+      reject("keyword result without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { ensures { |a:, result:| result == a } }
+          def m(a) = a
+        end
+      end
+
+      reject("mixed requires without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |a, result:| a == 1 } }
+          def m(a) = a
+        end
+      end
+
+      reject("mixed result without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { ensures { |a, result:| result > 0 } }
+          def m(a) = a
+        end
+      end
+
+      accept("positional requires with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a, b| a + b == 2 } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      accept("positional result with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a, b, result| result == a + b } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      accept("keyword requires with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a:, b:| a + b == 2 } }
+          def m(a:, b: 1) = a + b
+        end
+        raise klass.new.m(a: 1).inspect unless klass.new.m(a: 1) == 2
+      end
+
+      accept("keyword result with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a:, b:, result:| result == a + b } }
+          def m(a:, b: 1) = a + b
+        end
+        raise klass.new.m(a: 1).inspect unless klass.new.m(a: 1) == 2
+      end
+
+      accept("mixed requires with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a, b:| a + b == 2 } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      accept("mixed result with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a, b:, result:| result == a + b } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      reject("keyword requires with the wrong names") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |a:| a == 1 } }
+          def m(a, b: 1) = a + b
+        end
+      end
+
+      reject("mixed result missing a method keyword") do
+        Class.new do
+          extend Trustmark
+          contract { ensures { |a, result:| result > 0 } }
+          def m(a, b: 1) = a + b
+        end
+      end
+    RUBY
+  end
+
+  def same_line_defaults_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+
+      class SameLineClassAndInstance
+        extend Trustmark
+        contract { requires { |a, b| true } }
+        def self.m(a, b = 2) = [a, b]; def m(a, b = 1) = [a, b]
+      end
+
+      class SameLineSingletonMethods
+        extend Trustmark
+        class << self
+          contract { requires { |a, b| true } }
+          def left(a, b = 2) = [:left, a, b]; def right(a, b = 4) = [:right, a, b]
+        end
+      end
+
+      class SameLineSingletonAndInstance
+        extend Trustmark
+        class << self; contract { requires { |a, b| true } }; def m(a, b = 2) = [a, b]; end; contract { requires { |a, b| true } }; def m(a, b = 1) = [a, b]
+      end
+
+      class SameLineAlias
+        extend Trustmark
+        class << self; def add(a, b = 2) = [a, b]; end; def add(a, b = 1) = [a, b]
+        contract { requires { |a, b| true } }
+        alias plus add
+        class << self
+          contract { requires { |a, b| true } }
+          alias bump add
+        end
+      end
+
+      raise "class" unless SameLineClassAndInstance.m(2) == [2, 2]
+      raise "instance" unless SameLineClassAndInstance.new.m(2) == [2, 1]
+      raise "left" unless SameLineSingletonMethods.left(2) == [:left, 2, 2]
+      raise "right" unless SameLineSingletonMethods.right(2) == [:right, 2, 4]
+      raise "singleton" unless SameLineSingletonAndInstance.m(2) == [2, 2]
+      raise "singleton instance" unless SameLineSingletonAndInstance.new.m(2) == [2, 1]
+      raise "alias" unless SameLineAlias.new.plus(3) == [3, 1]
+      raise "alias class" unless SameLineAlias.bump(3) == [3, 2]
+    RUBY
   end
 
   private
