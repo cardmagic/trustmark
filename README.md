@@ -17,7 +17,13 @@ Ruby methods outside the subset are runtime-checked only, never reported proved.
 
 ## Installation
 
-The initial RubyGems release is not published yet. To try the current source:
+Install the [published RubyGem](https://rubygems.org/gems/trustmark):
+
+```sh
+gem install trustmark
+```
+
+To try the current source instead:
 
 ```sh
 git clone https://github.com/cardmagic/trustmark.git
