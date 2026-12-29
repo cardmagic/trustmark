@@ -50,3 +50,16 @@ small standalone model, not the full Classifier implementation.
 and specifically returns UNSUPPORTED from static verification. Bridging actual
 Classifier math and PackedArena requires a defined numeric model, structural
 proofs for collections and native code, and validated correspondence.
+
+## Self-verification
+
+`rake verify_self` checks the actual `lib/trustmark/verifier/internal_arithmetic.rb`
+implementation against the three exact named obligations. It proves that integer
+literal magnitudes are nonnegative and preserve the absolute value, that
+contract scanning advances exactly one position to the adjacent method, and that
+the integer wall-clock budget preserves the configured 1–60,000 ms solver timeout
+plus exactly 1,000 ms of grace. The other internal operations have executable
+contracts rather than static proofs. Duplicate parameter names are rejected so
+a name cannot silently alias two formal inputs. This is not a bootstrapped proof
+of the correctness of the entire verifier, and does not replace independent
+semantic testing.

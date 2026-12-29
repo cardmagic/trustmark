@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative "../trustmark"
 require "prism"
 require "open3"
 require "timeout"
@@ -12,7 +13,12 @@ module Trustmark
     Term = Data.define(:sort, :text)
     Result = Data.define(:name, :line, :status, :detail)
 
+    require_relative "verifier/internal_arithmetic"
+
     class Expressions
+      extend Trustmark
+      include InternalArithmetic
+
       def compile(node, env)
         case node
         when Prism::StatementsNode
@@ -22,7 +28,8 @@ module Trustmark
           compile(node.body, env)
         when Prism::IntegerNode
           value = node.value
-          Term.new(:int, value.negative? ? "(- #{-value})" : value.to_s)
+          magnitude = integer_magnitude(value)
+          Term.new(:int, value.negative? ? "(- #{magnitude})" : magnitude.to_s)
         when Prism::TrueNode then Term.new(:bool, "true")
         when Prism::FalseNode then Term.new(:bool, "false")
         when Prism::LocalVariableReadNode
@@ -45,6 +52,13 @@ module Trustmark
         end
       end
 
+      # Runtime contract: a successful sort check may neither change the term
+      # nor return a term of a different sort. Rejection still raises Unsupported.
+      contract do
+        inputs term: Term, sort: Symbol
+        returns Term
+        ensures { |term, sort, result| result.equal?(term) && result.sort == sort }
+      end
       def typed(term, sort)
         reject!("expected #{sort}, found #{term.sort}") unless term.sort == sort
         term
@@ -84,6 +98,9 @@ module Trustmark
     end
 
     class Check
+      extend Trustmark
+      include InternalArithmetic
+
       def initialize(z3: "z3", timeout_ms: 2_000)
         @z3 = z3
         @timeout_ms = Integer(timeout_ms)
@@ -95,6 +112,15 @@ module Trustmark
         source(File.read(path))
       end
 
+      contract do
+        inputs text: String
+        returns Array
+        ensures do |text, results|
+          !results.empty? && results.all? do |result|
+            result.is_a?(Result) && [:proved, :counterexample, :unsupported, :vacuous, :unknown].include?(result.status)
+          end
+        end
+      end
       def source(text)
         parsed = Prism.parse(text)
         return [Result.new("<source>", 1, :unsupported, "invalid Ruby syntax")] unless parsed.success?
@@ -210,7 +236,7 @@ module Trustmark
           if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
             walk(node.body, owner_scope(scope, node.constant_path), results, definitions)
           elsif node.is_a?(Prism::CallNode) && !node.receiver && node.name == :contract
-            method = nodes[index + 1]
+            method = nodes[adjacent_method_index(index)]
             if method.is_a?(Prism::DefNode)
               name = [scope.join("::"), method.name].join("#")
               duplicate = definitions[[scope, method.name]] != 1
@@ -310,11 +336,17 @@ module Trustmark
         @expressions.typed(@expressions.compile(block.body, names.zip(values).to_h), :bool).text
       end
 
+      contract do
+        returns Array
+        ensures { |parameters, names| names.all? { |name| name.is_a?(Symbol) } && names.uniq == names }
+      end
       def parameter_names(parameters)
         return [] unless parameters
         reject!("only required positional parameters supported") unless parameters.optionals.empty? && !parameters.rest && parameters.posts.empty? && parameters.keywords.empty? && !parameters.keyword_rest && !parameters.block
         reject!("destructuring not supported") unless parameters.requireds.all? { |p| p.is_a?(Prism::RequiredParameterNode) }
-        parameters.requireds.map(&:name)
+        names = parameters.requireds.map(&:name)
+        reject!("duplicate parameter names are not supported") unless names.uniq == names
+        names
       end
 
       def integer_type?(node)
@@ -326,6 +358,20 @@ module Trustmark
         clauses[name].first
       end
 
+      contract do
+        inputs terms: Array
+        returns String
+        requires { |terms| terms.all? { |term| term.is_a?(String) && !term.empty? } }
+        ensures do |terms, result|
+          if terms.empty?
+            result == "true"
+          elsif terms.length == 1
+            result == terms.first
+          else
+            result == "(and #{terms.join(' ')})"
+          end
+        end
+      end
       def conjunction(terms)
         terms.empty? ? "true" : terms.length == 1 ? terms.first : "(and #{terms.join(' ')})"
       end
@@ -351,7 +397,7 @@ module Trustmark
         Open3.popen3(@z3, "-in", "-smt2") do |stdin, stdout, stderr, wait|
           readers = [stdout, stderr].map { |io| Thread.new { io.read } }
           begin
-            Timeout.timeout(@timeout_ms / 1000.0 + 1.0) do
+            Timeout.timeout(solver_deadline_ms(@timeout_ms) / 1000.0) do
               stdin.write(input)
               stdin.close
               [*readers.map(&:value), wait.value]

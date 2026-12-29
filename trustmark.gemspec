@@ -16,6 +16,7 @@ Gem::Specification.new do |spec|
   spec.required_ruby_version = ">= 3.3"
   spec.files = %w[
     lib/trustmark.rb lib/trustmark/verifier.rb lib/trustmark/version.rb
+    lib/trustmark/verifier/internal_arithmetic.rb
     exe/trustmark examples/counts.rb examples/best_label.rb
     docs/prior-art.md docs/verification.md README.md LICENSE CHANGELOG.md SECURITY.md
   ]

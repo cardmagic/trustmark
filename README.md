@@ -84,9 +84,29 @@ exit nonzero. Repeat `--expect OWNER#METHOD` to check the exact list of proof ob
 See [the verification model](docs/verification.md) for supported constructs,
 assumptions and limitations, and [prior art](docs/prior-art.md) for reuse decisions.
 
+## Trustmark verifies itself
+
+Trustmark uses its own runtime contract DSL on the verifier's sort checks,
+proof-result inventory, parameter extraction, and conjunction construction.
+It also verifies three actual implementation helpers used by the verifier:
+integer literal magnitude, the adjacent-method index, and the solver deadline
+budget (milliseconds). CI checks the exact named obligations and exercises
+mutated bodies that must produce counterexamples.
+
+Run the self-check from a checkout:
+
+```sh
+bundle exec rake verify_self
+```
+
+This is dogfooding, **not an independent proof of the verifier's soundness**.
+The AST translator, solver protocol, Ruby dispatch and Z3 remain in the trust
+boundary. The solver deadline proof establishes the integer budget, not OS
+scheduling guarantees.
+
 ## Development
 
-Ruby 3.3+ and Prism 1.8+; Z3 required for verifier integration tests.
+Ruby 3.3+ and Prism 1.8+; CI tests Ruby 3.3, 3.4, 4.0 and 4.1. Z3 is required for verifier integration and self-verification tests.
 
 ```sh
 bundle install

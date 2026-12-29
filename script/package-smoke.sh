@@ -21,6 +21,11 @@ cd "$tmp"
 PATH=/nonexistent "$ruby_bin" -e 'require "trustmark"; raise "wrong gem location" unless File.realpath(Gem.loaded_specs.fetch("trustmark").full_gem_path) == File.realpath(ARGV.fetch(0)); require File.join(ARGV.fetch(0), "examples/counts"); raise "wrong runtime result" unless TrainingCounts.new.train(1, 2) == 3; begin; TrainingCounts.new.train(-1, 2); raise "missing check"; rescue Trustmark::PreconditionError; end' "$installed"
 "$ruby_bin" "$GEM_HOME/bin/trustmark" --version
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' "$installed/examples/counts.rb"
+"$ruby_bin" "$GEM_HOME/bin/trustmark" verify \
+  --expect 'Trustmark::Verifier::InternalArithmetic#integer_magnitude' \
+  --expect 'Trustmark::Verifier::InternalArithmetic#adjacent_method_index' \
+  --expect 'Trustmark::Verifier::InternalArithmetic#solver_deadline_ms' \
+  "$installed/lib/trustmark/verifier/internal_arithmetic.rb"
 if "$ruby_bin" "$GEM_HOME/bin/trustmark" verify "$installed/examples/best_label.rb"; then
   echo 'Runtime-only example incorrectly verified' >&2
   exit 1
