@@ -1066,6 +1066,130 @@ class ReviewRuntimeTest < Minitest::Test
     assert_equal before, enabled_tracepoints
   end
 
+  def test_bare_private_does_not_carry_into_a_reopened_subclass
+    parent = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    child = Class.new(parent) do
+      private
+      def hidden = 1
+    end
+    child.class_eval do
+      def exposed = 2
+    end
+    assert child.private_method_defined?(:hidden)
+    assert child.public_method_defined?(:exposed)
+    assert_equal 2, child.new.exposed
+  end
+
+  def test_unsigned_contract_rejects_destructured_parameters
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract do
+          ensures { |result| true }
+        end
+        def ident((left, right)) = left
+      end
+    end
+    assert_equal "Trustmark supports required positional parameters only", error.message
+  end
+
+  def test_signed_contracts_reject_destructured_forwarding_and_no_keyword_parameters
+    shapes = {
+      "destructured" => "def ident((a, b)) = a",
+      "destructured_rest" => "def ident((a, b), *rest) = a",
+      "forwarding" => "def ident(...) = 1",
+      "no_keywords" => "def ident(**nil) = 1",
+      "no_keywords_rest" => "def ident(*rest, **nil) = 1"
+    }
+    shapes.each do |label, source|
+      klass_name = "TrustmarkShape#{label.split("_").map(&:capitalize).join}"
+      path = File.join(Dir.tmpdir, "trustmark_shape_#{label}.rb")
+      File.write(path, <<~RUBY)
+        require "trustmark"
+        require "sorbet-runtime"
+        class #{klass_name}
+          extend Trustmark
+          extend T::Sig
+          contract do
+            ensures { |result| true }
+          end
+          sig { returns(Integer) }
+          #{source}
+        end
+      RUBY
+      begin
+        error = assert_raises(Trustmark::DeclarationError, label) { load path }
+        assert_equal "Trustmark supports required positional parameters only", error.message, label
+        called = assert_raises(Trustmark::DeclarationError, label) { Object.const_get(klass_name).new.ident(1) }
+        assert_equal error.message, called.message, label
+      ensure
+        File.delete(path) if File.exist?(path)
+      end
+    end
+  end
+
+  def test_signed_parameter_source_lookup_stays_in_the_enclosing_class_body
+    path = File.join(Dir.tmpdir, "trustmark_scoped_source.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+      class TrustmarkScopedSource
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |result| true }
+        end
+        sig { returns(Integer) }
+        class Decoy
+          def ident(a, b) = a + b
+        end
+        Class.new do
+          def ident(a, b) = a + b
+        end
+        def ident(*args) = 1
+      end
+    RUBY
+    begin
+      error = assert_raises(Trustmark::DeclarationError) { load path }
+      assert_equal "Trustmark supports required positional parameters only", error.message
+      called = assert_raises(Trustmark::DeclarationError) { TrustmarkScopedSource.new.ident(1) }
+      assert_equal error.message, called.message
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_unsigned_define_method_contract_ignores_same_name_definition_in_another_class
+    klass = Class.new { extend Trustmark }
+    $trustmark_unsigned_define_method_class = klass
+    path = File.join(Dir.tmpdir, "trustmark_unsigned_define_method_scope.rb")
+    File.write(path, <<~RUBY)
+      klass = $trustmark_unsigned_define_method_class
+      klass.class_eval do
+        contract do
+          ensures { |value, result| result == value }
+        end
+        define_method(:ident) { |value| value }
+      end
+      class TrustmarkLaterSameName
+        def ident(a, b) = a
+      end
+    RUBY
+    begin
+      load path
+      assert_equal 1, klass.new.ident(1)
+    ensure
+      $trustmark_unsigned_define_method_class = nil
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
   def enabled_tracepoints
     count = 0
     ObjectSpace.each_object(TracePoint) { |trace| count += 1 if trace.enabled? }

@@ -24,6 +24,10 @@
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default
   visibility. They do not carry into a later reopen, `class_eval`, or
   `define_method`. Named visibility calls accept symbols, strings, and arrays.
+- Signed and unsigned contracts reject destructured, argument-forwarding, and
+  `**nil` parameter shapes with the documented `Trustmark::DeclarationError`
+  instead of raising `NoMethodError`, and signed parameter source recovery stays
+  within the enclosing class or module body.
 
 ## 0.2.0
 

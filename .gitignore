@@ -9,3 +9,4 @@
 /ext/trustmark_native/*.dll
 /lib/trustmark_native.so
 /lib/trustmark_native.bundle
+/ext/trustmark_native/*.dSYM/

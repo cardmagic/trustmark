@@ -571,20 +571,28 @@ module Trustmark
     def method_parameters(owner, name, current, sig_proc, signed)
       unless signed
         implementation = owner_implementation(owner, name)
-        return implementation.parameters
+        return normalize_parameters(implementation.parameters)
       end
 
       stored = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
-      return stored.parameters if stored && stored.parameters.none? { |kind, _| [:rest, :keyrest].include?(kind) }
+      if stored && stored.parameters.none? { |kind, _| [:rest, :keyrest].include?(kind) }
+        return normalize_parameters(stored.parameters)
+      end
 
       recovered = source_parameters(name, sig_proc || current)
-      return recovered if recovered
+      return normalize_parameters(recovered) if recovered
 
       implementation = owner_implementation(owner, name)
       parameters = implementation.parameters
-      return parameters if parameters.none? { |kind, _| [:rest, :keyrest].include?(kind) }
+      return normalize_parameters(parameters) if parameters.none? { |kind, _| [:rest, :keyrest].include?(kind) }
 
       nil
+    end
+
+    def normalize_parameters(parameters)
+      parameters.map do |kind, parameter|
+        kind == :req && parameter.nil? ? [:destructure, nil] : [kind, parameter]
+      end
     end
 
     def source_parameters(name, source)
@@ -807,7 +815,7 @@ module Trustmark
       :remirror_visibility_call, :remirror_named_singleton,
       :apply_module_function, :alias_method?, :rebind_alias, :mirror_visibility,
       :wrapper_defined?, :visibility_of, :inherited_visibility, :owner_private?, :owner_protected?,
-      :wrapper_public?, :implementation_location, :method_parameters, :wrapper_header, :unused_local,
+      :wrapper_public?, :implementation_location, :method_parameters, :normalize_parameters, :wrapper_header, :unused_local,
       :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
       :sync_visibility_query, :sync_contracted_visibility_now, :owner_visibility, :invalidate_prepend, :user_prepended?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :wrap_named_module_functions,
