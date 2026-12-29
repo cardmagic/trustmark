@@ -97,7 +97,7 @@ module Trustmark
     end
 
     def module_function_owner?(method)
-      return false unless method.owner.singleton_class?
+      return false unless method.owner.is_a?(Module) && method.owner.singleton_class?
 
       owner = method.owner.attached_object
       owner.is_a?(Module) && !owner.is_a?(Class)
@@ -157,7 +157,8 @@ module Trustmark
 
       candidates = []
       collect_ripper_callables(sexp, method.original_name.to_s, line, { singleton: false, owner: nil }, candidates)
-      matches = candidates.select { |candidate| candidate[:singleton] == method.owner.singleton_class? }
+      singleton_owner = method.owner.is_a?(Module) && method.owner.singleton_class?
+      matches = candidates.select { |candidate| candidate[:singleton] == singleton_owner }
       if matches.empty? && module_function_owner?(method)
         matches = candidates.reject { |candidate| candidate[:singleton] }
       end
@@ -219,8 +220,8 @@ module Trustmark
 
     def definition_owner_name(method)
       owner = method.owner
-      object = owner.singleton_class? ? owner.attached_object : owner
-      object.name
+      object = owner.is_a?(Module) && owner.singleton_class? ? owner.attached_object : owner
+      object.name if object.is_a?(Module)
     rescue TypeError
       nil
     end
