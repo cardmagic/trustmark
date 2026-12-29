@@ -52,10 +52,6 @@ module Trustmark
 
       stored = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
       method = owner.instance_method(name)
-      wrapper = owner.instance_variable_get(:@trustmark_wrapper_module)
-      while method && wrapper && method.owner.equal?(wrapper)
-        method = method.super_method
-      end
       signature = signature_for_method(stored) if stored && stored.parameters.none? { |kind, _| kind == :rest }
       if signature.nil? && method && method.parameters.none? { |kind, _| kind == :rest }
         signature = signature_for_method(method)

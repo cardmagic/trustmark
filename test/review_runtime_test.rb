@@ -4,7 +4,7 @@ require "minitest/autorun"
 require "trustmark"
 require "sorbet-runtime"
 require "tmpdir"
-require "tmpdir"
+require "weakref"
 
 class ReviewRuntimeTest < Minitest::Test
   def test_contracted_super_does_not_recurse
@@ -53,6 +53,14 @@ class ReviewRuntimeTest < Minitest::Test
       def keywords
         yield(k: 1)
       end
+
+      def configure(&blk)
+        instance_eval(&blk)
+      end
+
+      def capture(&blk)
+        blk
+      end
     end
     block = proc { |a = 1, b = 2| [a, b] }
     assert_equal [1, 2], klass.new.defaults(&block)
@@ -61,17 +69,17 @@ class ReviewRuntimeTest < Minitest::Test
     assert_equal 1, seen
 
     original = proc { |a = 1, b = 2| [a, b] }
-    arity = Class.new do
-      extend Trustmark
-      contract do
-        ensures { |result| true }
-      end
-      def capture
-        yield
-      end
-    end
     assert_equal 0, original.arity
-    assert_equal [1, 2], arity.new.capture(&original)
+    captured = klass.new.capture(&original)
+    assert_same original, captured
+    assert_equal 0, captured.arity
+    assert_equal [1, 2], klass.new.defaults(&original)
+
+    dsl = klass.new.configure(&proc { :dsl })
+    assert_equal :dsl, dsl
+    receiver = nil
+    klass.new.configure(&proc { receiver = self })
+    assert_instance_of klass, receiver
   end
 
   def test_repeated_underscore_parameters_keep_both_arguments
@@ -1296,7 +1304,7 @@ class ReviewRuntimeTest < Minitest::Test
     end
   end
 
-  def test_contract_wrapper_introspection_matches_the_original_method
+  def test_contract_wrapper_keeps_the_implementation_off_the_owner
     klass = Class.new do
       extend Trustmark
       contract do
@@ -1304,10 +1312,49 @@ class ReviewRuntimeTest < Minitest::Test
       end
       def ident(x) = x
     end
-    assert_equal [[:req, :x]], klass.instance_method(:ident).parameters
-    assert_equal __FILE__, klass.instance_method(:ident).source_location.first
     refute_includes klass.private_instance_methods(false), :__trustmark_impl_ident
+    refute klass.instance_methods(false).grep(/trustmark/).any?
     assert_equal 1, klass.new.ident(1)
+  end
+
+  def test_unsigned_anonymous_contracted_class_can_be_garbage_collected
+    ref = WeakRef.new(Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end)
+    4.times { GC.start }
+    refute ref.weakref_alive?
+  end
+
+  def test_contract_dispatch_does_not_need_objectspace_id2ref
+    hidden = ObjectSpace.respond_to?(:_id2ref)
+    if hidden
+      ObjectSpace.singleton_class.class_eval do
+        alias_method :__trustmark_removed_id2ref, :_id2ref
+        remove_method :_id2ref
+      end
+    end
+
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x| x >= 0 }
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    assert_equal 1, klass.new.ident(1)
+    assert_raises(Trustmark::PreconditionError) { klass.new.ident(-1) }
+  ensure
+    if hidden && ObjectSpace.respond_to?(:__trustmark_removed_id2ref)
+      ObjectSpace.singleton_class.class_eval do
+        alias_method :_id2ref, :__trustmark_removed_id2ref
+        remove_method :__trustmark_removed_id2ref
+      end
+    end
   end
 
   def test_unsigned_prepend_before_the_definition_keeps_a_valid_call

@@ -18,6 +18,14 @@
   signed method only when the sig types are `Integer`.
 - `sorbet-runtime` is a development dependency only.
 - An alias of a contracted method runs the same contract, matching a direct call.
+- Contract dispatch keeps the owner and the captured implementation in the
+  wrapper. It does not use `ObjectSpace._id2ref`, which Ruby 4.1 removed.
+  An alias keeps the implementation it captured. A later redefinition stores
+  only the current implementation on the owner.
+- A contracted method receives the caller's block as the same Proc, with the
+  same arity and the same `instance_eval` behavior.
+- The wrapper is a `define_method` entry, so `source_location` and
+  `parameters` describe that wrapper rather than the original `def`.
 - A `class_eval` string redefinition of a signed method runs the new body.
   `class_eval { private; def hidden = 1 }` keeps `hidden` private.
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default

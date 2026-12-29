@@ -62,7 +62,8 @@ are not solver assumptions.
 
 When enabled, runtime contracts support required positional arguments only (Ruby keyword,
 optional/rest/destructured parameters are rejected). They wrap instance
-methods when defined, preserve normal return values and forward blocks.
+methods when defined, preserve normal return values and pass the caller's
+block through unchanged.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
 subtyping, no automatic instrumentation of subclass overrides or singleton
