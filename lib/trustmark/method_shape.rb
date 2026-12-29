@@ -54,25 +54,17 @@ module Trustmark
     end
 
     def frozen_string_file?(path)
-      frozen = false
+      header = +""
       File.foreach(path) do |line|
         text = line.sub(/\A\uFEFF/, "")
-        next if text.start_with?("#!")
-
         stripped = text.strip
-        next if stripped.empty?
+        next if header.empty? && stripped.start_with?("#!")
+        break unless stripped.empty? || stripped.start_with?("#")
 
-        unless stripped.start_with?("#")
-          break
-        end
-        if stripped.match?(/\A#\s*frozen_string_literal:\s*true\b/)
-          frozen = true
-        elsif stripped.match?(/\A#\s*frozen_string_literal:\s*false\b/)
-          frozen = false
-        end
+        header << line
       end
-      frozen
-    rescue Errno::ENOENT
+      eval("#{header}\n\"trustmark-frozen-probe\"").frozen?
+    rescue Errno::ENOENT, SyntaxError
       false
     end
 
@@ -280,6 +272,18 @@ module Trustmark
         return unless slice
 
         return source[index, 2] + slice
+      end
+      if source[index] == "%"
+        opener = source[index + 1]
+        return unless opener
+
+        closer = { "(" => ")", "[" => "]", "{" => "}", "<" => ">" }[opener]
+        return unless closer
+
+        slice = scan_delimited(source, index + 1, opener, closer)
+        return unless slice
+
+        return "%" + slice
       end
       nil
     end

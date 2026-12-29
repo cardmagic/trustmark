@@ -71,8 +71,11 @@
   expressions are rejected as defaults. Postcondition predicates may take
   positional parameters followed by keyword parameters.
 - The full gem and runtime-only mode accept the same literal defaults,
-  including `nil`, `true`, `false`, quoted strings, quoted symbols, and
-  integer spellings such as `+3`, `-3`, `0x10`, `0b1`, and `1_000`.
+  including `nil`, `true`, `false`, quoted strings, `%(x)`, quoted symbols,
+  and integer spellings such as `+3`, `-3`, `0x10`, `0b1`, and `1_000`.
+  Disabled mode still defines `contract` on the singleton class, so a
+  `class << self` contract loads when checks are off. String defaults follow
+  the file's `frozen_string_literal` setting, including the Emacs form.
   Character literals, `%s`, `%w`, `%i` (including empty `%w[]` and
   `%i[]`), rationals, and imaginaries are rejected on both load paths.
   Both load paths use the same runtime classifier. A pending contract on

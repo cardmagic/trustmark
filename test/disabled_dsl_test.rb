@@ -1,0 +1,138 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+require "fileutils"
+
+class DisabledDslTest < Minitest::Test
+  CASES = {
+    "instance" => <<~RUBY,
+      class DslInstance
+        extend Trustmark
+        contract { requires { |value| value > 0 } }
+        def call(value) = value
+      end
+      RESULT = DslInstance.new.call(-1)
+    RUBY
+    "def_self" => <<~RUBY,
+      class DslSelf
+        extend Trustmark
+        contract { requires { |value| value > 0 } }
+        def self.call(value) = value
+      end
+      RESULT = DslSelf.call(-1)
+    RUBY
+    "singleton_class" => <<~RUBY,
+      class DslSingleton
+        extend Trustmark
+        class << self
+          contract { requires { |value| value > 0 } }
+          def call(value) = value
+        end
+      end
+      RESULT = DslSingleton.call(-1)
+    RUBY
+    "singleton_without_contract" => <<~RUBY,
+      class DslSingletonPlain
+        extend Trustmark
+        class << self
+          def call(value) = value
+        end
+      end
+      RESULT = DslSingletonPlain.call(-1)
+    RUBY
+    "module_function" => <<~RUBY,
+      module DslModuleFunction
+        extend Trustmark
+        contract { requires { |value| value > 0 } }
+        def call(value) = value
+        module_function :call
+      end
+      RESULT = DslModuleFunction.call(-1)
+    RUBY
+    "alias" => <<~RUBY,
+      class DslAlias
+        extend Trustmark
+        def original(value) = value
+        contract { requires { |value| value > 0 } }
+        alias call original
+      end
+      RESULT = DslAlias.new.call(-1)
+    RUBY
+    "signed_singleton" => <<~RUBY
+      require "sorbet-runtime"
+      class DslSignedSingleton
+        extend Trustmark
+        extend T::Sig
+        class << self
+          extend T::Sig
+          contract { requires { |value| value > 0 } }
+          sig { params(value: Integer).returns(Integer) }
+          def call(value) = value
+        end
+      end
+      RESULT = DslSignedSingleton.call(-1)
+    RUBY
+  }.freeze
+
+  def test_dsl_entry_points_load_and_enforce_only_when_enabled
+    %w[trustmark trustmark-runtime].each do |library|
+      [false, true].each do |enabled|
+        CASES.each do |name, body|
+          status, output = run_case(library, enabled, body)
+          assert status, "#{library} enabled=#{enabled} #{name}: #{output}"
+          if enabled && name != "singleton_without_contract"
+            assert_match(/PreconditionError/, output, "#{library} enabled #{name}: #{output}")
+          else
+            assert_equal "-1", output.strip, "#{library} disabled #{name}: #{output}"
+          end
+        end
+      end
+    end
+  end
+
+  def test_disable_after_enable_keeps_singleton_contract_loadable
+    script = <<~RUBY
+      require "trustmark"
+      Trustmark.disable!
+      class DslDisableAfter
+        extend Trustmark
+        class << self
+          contract { requires { |value| value > 0 } }
+          def call(value) = value
+        end
+      end
+      print DslDisableAfter.call(-1)
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+    assert_equal "-1", output
+  end
+
+  private
+
+  def run_case(library, enabled, body)
+    setup = if library == "trustmark-runtime"
+      enabled ? "Trustmark.enable!" : ""
+    else
+      enabled ? "" : "Trustmark.disable!"
+    end
+    Dir.mktmpdir("trustmark-disabled-dsl") do |dir|
+      path = File.join(dir, "case.rb")
+      File.write(path, <<~RUBY)
+        require #{library.inspect}
+        #{setup}
+        begin
+          #{body}
+          print RESULT
+        rescue Trustmark::PreconditionError
+          print "PreconditionError"
+        end
+      RUBY
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+      [status.success?, output]
+    end
+  end
+end

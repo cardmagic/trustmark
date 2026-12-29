@@ -26,7 +26,8 @@ module LiteralDefaultCases
     { id: "escaped_quotes", source: '"a\\"b"', value: "a\"b" },
     { id: "quoted_symbol", source: ':"a b"', value: :"a b" },
     { id: "empty_string", source: '""', value: "" },
-    { id: "empty_percent_q", source: "%q()", value: "" }
+    { id: "empty_percent_q", source: "%q()", value: "" },
+    { id: "percent_paren", source: "%(x)", value: "x" }
   ].freeze
 
   NON_ASCII = [

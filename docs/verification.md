@@ -69,7 +69,7 @@ arguments and required and optional keyword arguments. Optional defaults must
 be literals: Integer, String, Symbol, nil, true, false, `[]`, or `{}`.
 Integer spellings such as `+3`, `-3`, `+ 3`, `- 3`, `0x10`, `0b1`, and
 `1_000` are literals. Quoted strings and quoted symbols are literals,
-including a double-quoted string that contains a newline. A default may
+including a double-quoted string that contains a newline and `%(x)`. A default may
 appear on the line after `=` or `:`. Character literals, `%s`, `%w`,
 `%i` (including empty `%w[]` and `%i[]`), rationals, imaginaries,
 interpolated strings and symbols, xstrings, regular expressions, and

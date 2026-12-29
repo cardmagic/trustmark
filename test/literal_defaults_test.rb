@@ -199,6 +199,24 @@ class LiteralDefaultsTest < Minitest::Test
     end
   end
 
+  def test_emacs_frozen_string_literal_freezes_contracted_defaults
+    Dir.mktmpdir("trustmark-frozen-emacs") do |dir|
+      path = File.join(dir, "frozen_emacs.rb")
+      File.write(path, <<~RUBY)
+        # -*- frozen_string_literal: true -*-
+        class TrustmarkFrozenEmacsDefault
+          extend Trustmark
+          contract { requires { |s| true } }
+          def sample(s = "zz") = s
+        end
+      RUBY
+      load path
+      assert_predicate TrustmarkFrozenEmacsDefault.new.sample, :frozen?
+    ensure
+      Object.send(:remove_const, :TrustmarkFrozenEmacsDefault) if Object.const_defined?(:TrustmarkFrozenEmacsDefault)
+    end
+  end
+
   private
 
   def runtime_only_results

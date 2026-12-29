@@ -219,6 +219,13 @@ module Trustmark
   module DisabledDSL
     EMPTY_CONTRACTS = {}.freeze
 
+    def self.extended(base)
+      return if base.singleton_class?
+
+      singleton = base.singleton_class
+      singleton.extend(Trustmark) unless singleton.instance_variable_defined?(:@trustmark_mode_selected)
+    end
+
     # Do not evaluate the declaration or install method-definition hooks.
     def contract(&definition)
       nil
