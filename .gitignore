@@ -2,10 +2,3 @@
 /pkg/
 /Gemfile.lock
 /*.gem
-/ext/trustmark_native/Makefile
-/ext/trustmark_native/*.o
-/ext/trustmark_native/*.so
-/ext/trustmark_native/*.bundle
-/ext/trustmark_native/*.dll
-/lib/trustmark_native.so
-/lib/trustmark_native.bundle

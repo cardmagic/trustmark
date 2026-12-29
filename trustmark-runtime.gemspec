@@ -16,9 +16,7 @@ Gem::Specification.new do |spec|
   spec.required_ruby_version = ">= 3.3"
   spec.files = %w[
     lib/trustmark-runtime.rb lib/trustmark/runtime.rb lib/trustmark/internal.rb lib/trustmark/sorbet_adapter.rb lib/trustmark/version.rb
-    ext/trustmark_native/extconf.rb ext/trustmark_native/trustmark_native.c
     README.md LICENSE CHANGELOG.md SECURITY.md
   ]
   spec.require_paths = ["lib"]
-  spec.extensions = ["ext/trustmark_native/extconf.rb"]
 end

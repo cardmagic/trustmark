@@ -2,12 +2,6 @@
 
 require_relative "version"
 
-begin
-  require "trustmark_native"
-rescue LoadError
-  require File.expand_path("../../ext/trustmark_native/trustmark_native", __dir__)
-end
-
 module Trustmark
   SOURCE = File.expand_path(__FILE__)
   SAFE_PARAMETER_NAME = /\A[_\p{L}][_\p{L}\p{N}]*\z/
@@ -159,13 +153,14 @@ module Trustmark
     def self.extended(base)
       hook = Module.new do
         def method_added(name)
-          unless instance_variable_get(:@trustmark_resolving_sig) || instance_variable_get(:@trustmark_aliasing) || instance_variable_get(:@trustmark_wrapping)
-            Trustmark::Internal.remember_redefined_method(self, name)
-            Trustmark::Internal.remember_signature(self, name)
-            Trustmark::Internal.restore_redefined_method(self, name)
-            Trustmark::Internal.remember_user_method(self, name)
-            Trustmark::Internal.remove_wrapper(self, name)
-            Trustmark::Internal.reject_pending_signed_prepend!(self, name)
+          unless instance_variable_get(:@trustmark_wrapping)
+            unless instance_variable_get(:@trustmark_resolving_sig)
+              Trustmark::Internal.remember_redefined_method(self, name)
+              Trustmark::Internal.remember_signature(self, name)
+              Trustmark::Internal.restore_redefined_method(self, name)
+              Trustmark::Internal.remember_user_method(self, name)
+              Trustmark::Internal.reject_pending_signed_prepend!(self, name)
+            end
           end
           super
         end
@@ -173,12 +168,6 @@ module Trustmark
         def prepend(*modules)
           result = super
           Trustmark::Internal.invalidate_prepend(self)
-          result
-        end
-
-        def private_class_method(*names)
-          result = super(*names)
-          Trustmark::Internal.remirror_named_singleton(self, names)
           result
         end
       end
@@ -212,13 +201,6 @@ module Trustmark
 
     private
 
-    def alias_method(new_name, old_name)
-      @trustmark_aliasing = true
-      Internal.alias_without_wrapper(self, old_name) { super }
-    ensure
-      @trustmark_aliasing = false
-    end
-
     # Refuse a contracted singleton method explicitly, rather than accidentally
     # binding the declaration to a subsequent instance method.
     def singleton_method_added(name)
@@ -227,14 +209,6 @@ module Trustmark
     end
 
     def method_added(name)
-      return if @trustmark_resolving_sig
-
-      if @trustmark_aliasing
-        super
-        return
-      end
-
-      Internal.remove_wrapper(self, name)
       super
       Internal.on_method_added(self, name)
     end

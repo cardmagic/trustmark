@@ -1173,4 +1173,59 @@ class ReviewRuntimeTest < Minitest::Test
     assert_equal [:ident, :copy], seen
     assert_equal 1, klass.new.copy(1)
   end
+
+  def test_alias_keyword_fires_method_added_once
+    seen = []
+    klass = Class.new
+    klass.extend(Trustmark)
+    klass.define_singleton_method(:method_added) do |name|
+      seen << name
+      super(name)
+    end
+    klass.class_eval "def ident(x) = x; alias copy ident"
+    assert_equal [:ident, :copy], seen
+    assert_equal 1, klass.new.copy(1)
+  end
+
+  def test_nested_signed_contract_runs_while_another_signature_resolves
+    path = File.join(Dir.tmpdir, "trustmark_nested_sig.rb")
+    File.write(path, <<~RUBY)
+      class NestedInner
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |x, result| result == x }
+        end
+        sig { params(x: Integer).returns(Integer) }
+        def inner(x) = 0
+      end
+
+      class NestedOuter
+        extend Trustmark
+        extend T::Sig
+        sig do
+          begin
+            NestedInner.new.inner(1)
+            $nested_inner_skipped = true
+          rescue Trustmark::PostconditionError
+            $nested_inner_skipped = false
+          end
+          params(x: Integer).returns(Integer)
+        end
+        contract do
+          ensures { |x, result| result == x }
+        end
+        def outer(x) = x
+      end
+    RUBY
+    $nested_inner_skipped = nil
+    load path
+    assert_equal 1, NestedOuter.new.outer(1)
+    assert_equal false, $nested_inner_skipped
+  ensure
+    $nested_inner_skipped = nil
+    Object.send(:remove_const, :NestedOuter) if Object.const_defined?(:NestedOuter)
+    Object.send(:remove_const, :NestedInner) if Object.const_defined?(:NestedInner)
+    File.delete(path) if path && File.exist?(path)
+  end
 end

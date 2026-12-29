@@ -10,8 +10,22 @@ module Trustmark
     PARAMETER_NAME = Trustmark.const_get(:SAFE_PARAMETER_NAME)
 
     def attach(owner)
-      wrapper_module(owner)
-      install_visibility_hooks(owner)
+      owner.instance_variable_set(:@trustmark_contracts, owner.instance_variable_get(:@trustmark_contracts) || {})
+    end
+
+    def hidden_name(name)
+      :"__trustmark_impl_#{name}"
+    end
+
+    def wrapper_current?(owner, name)
+      state = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name]
+      wrapper = state && state[:wrapper]
+      return false unless wrapper
+
+      location = owner.instance_method(name).source_location
+      location && location.first == SOURCE
+    rescue NameError
+      false
     end
 
     def remove_wrapper(owner, name)
@@ -46,13 +60,13 @@ module Trustmark
     end
 
     def on_method_added(owner, name)
-      return if owner.instance_variable_get(:@trustmark_wrapping)
-      return if owner.instance_variable_get(:@trustmark_resolving_sig)
-      return if owner.instance_variable_get(:@trustmark_aliasing)
+      if owner.instance_variable_get(:@trustmark_wrapping)
+        pending = owner.instance_variable_get(:@trustmark_rewrap) || {}
+        pending[name] = true unless name.to_s.start_with?("__trustmark_")
+        owner.instance_variable_set(:@trustmark_rewrap, pending)
+        return
+      end
       return if name.to_s.start_with?("__trustmark_")
-
-      rebind_alias(owner, name)
-      mirror_owner_visibility(owner, name)
 
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
@@ -62,11 +76,32 @@ module Trustmark
       definition = pending || contracts[name]
       owner.instance_variable_set(:@trustmark_pending, nil) if pending
       if definition
-      remember_user_method(owner, name)
+        remember_user_method(owner, name)
         install(owner, name, definition)
-        mirror_owner_visibility(owner, name)
       end
       wrap_module_function(owner, name)
+      ensure_wrapped(owner, name)
+      flush_rewrap(owner)
+    end
+
+    def flush_rewrap(owner)
+      pending = owner.instance_variable_get(:@trustmark_rewrap)
+      return if pending.nil? || pending.empty?
+      return if owner.instance_variable_get(:@trustmark_wrapping)
+
+      owner.instance_variable_set(:@trustmark_rewrap, {})
+      pending.each_key { |name| ensure_wrapped(owner, name) }
+    end
+
+    def ensure_wrapped(owner, name)
+      return if owner.instance_variable_get(:@trustmark_wrapping)
+      return if wrapper_current?(owner, name)
+
+      definition = (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
+      return unless definition
+      return if alias_method?(owner, name)
+
+      install(owner, name, definition)
     end
 
     def remember_redefined_method(owner, name)
@@ -99,6 +134,7 @@ module Trustmark
       Module.instance_method(:define_method).bind_call(owner, name, method)
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
+      flush_rewrap(owner)
     end
 
     def preserve_signature_after_redefinition(owner, name, state)
@@ -117,6 +153,7 @@ module Trustmark
         owner.instance_variable_set(:@trustmark_wrapping, true)
         Module.instance_method(:define_method).bind_call(owner, name, current)
         owner.instance_variable_set(:@trustmark_wrapping, false)
+        flush_rewrap(owner)
       end
       state[:signature] = signature
     rescue StandardError
@@ -153,6 +190,7 @@ module Trustmark
         method = method.super_method
       end
       return unless method && method.owner.equal?(owner)
+      return if wrapper_current?(owner, name) && owner.instance_method(name) == method
 
       location = method.source_location&.first.to_s
       return if location.include?("/sorbet-runtime-") || location == SOURCE
@@ -168,6 +206,7 @@ module Trustmark
 
     def on_singleton_method_added(owner, name)
       return if owner.instance_variable_get(:@trustmark_wrapping)
+      return if owner.singleton_class.instance_variable_get(:@trustmark_wrapping)
       if PRIVATE_DEFINED.bind_call(owner, name, false) && PUBLIC_DEFINED.bind_call(owner.singleton_class, name)
         wrap_module_function(owner, name)
         return
@@ -205,12 +244,6 @@ module Trustmark
       install_wrapper(owner, name, definition, parameters, signed)
       state = owner.instance_variable_get(:@trustmark_wrapper_state)[name]
       state[:signature] = sig_proc ? nil : signature
-      visible = owner.instance_method(name)
-      wrapper = owner.instance_variable_get(:@trustmark_wrapper_module)
-      if signed && wrapper && !visible.owner.equal?(wrapper)
-        install_wrapper(owner, name, definition, parameters, signed)
-        owner.instance_variable_get(:@trustmark_wrapper_state)[name][:signature] = state[:signature]
-      end
     rescue DeclarationError => error
       fail_closed(owner, name, error)
     ensure
@@ -218,46 +251,62 @@ module Trustmark
     end
 
     def install_wrapper(owner, name, definition, parameters, signed)
-      mod = wrapper_module(owner)
       visibility = owner_visibility(owner, name)
       names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
       header, locals, block_name, owner_name = wrapper_header(names)
       args = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
-      call_args = locals.join(", ")
-      call = signed ? "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name})" : "Trustmark::Internal.invoke_unsigned(self, #{owner_name}, #{name.inspect}, #{args})"
-      source = "proc { |#{header}| #{call} { super(#{call_args}#{call_args.empty? ? "" : ", "}&#{block_name}) } }"
-      file, line = implementation_location(owner, name)
+      call = signed ? "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, captured)" : "Trustmark::Internal.invoke_unsigned(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, captured)"
+      source = "proc { |#{header}| #{call} }"
+      file = SOURCE
+      line = 1
       wrapper_binding = binding
       wrapper_binding.local_variable_set(owner_name.to_sym, owner)
-      wrapper = eval(source, wrapper_binding, file, line)
       owner.instance_variable_set(:@trustmark_wrapping, true)
-      SorbetAdapter.without_method_hooks { mod.send(:define_method, name, wrapper) }
-      mod.send(visibility, name)
+      hide_implementation(owner, name)
+      captured = owner.instance_method(hidden_name(name))
+      wrapper_binding.local_variable_set(:captured, captured)
+      wrapper = eval(source, wrapper_binding, file, line)
+      SorbetAdapter.without_method_hooks { owner.send(:define_method, name, wrapper) }
+      owner.send(visibility, name)
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
       contracts[name] = definition
       state = owner.instance_variable_get(:@trustmark_wrapper_state) || {}
       previous_original = state[name]&.[](:original_method)
       original = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || previous_original
-      state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: state[name]&.[](:signature) }
+      state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: state[name]&.[](:signature), wrapper: owner.instance_method(name) }
       owner.instance_variable_set(:@trustmark_wrapper_state, state)
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
+      flush_rewrap(owner)
     end
 
-    def invoke_unsigned(receiver, owner, name, args)
+    def hide_implementation(owner, name)
+      return if wrapper_current?(owner, name)
+
+      hidden = hidden_name(name)
+      implementation = owner.instance_method(name)
+      SorbetAdapter.without_method_hooks { owner.send(:define_method, hidden, implementation) }
+      owner.send(:private, hidden)
+    end
+
+    def invoke_unsigned(receiver, owner, name, args, block, callee, captured)
+      implementation = callee == name ? captured : captured
+      return implementation.bind_call(receiver, *args, &block) unless callee == name
+
       definition = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)[:definition]
       definition.check_before(receiver, name, args)
-      result = yield
+      result = implementation.bind_call(receiver, *args, &block)
       definition.check_after(receiver, name, args, result)
       result
     end
 
-    def invoke(receiver, owner, name, args, block)
+    def invoke(receiver, owner, name, args, block, callee, captured)
       state = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)
       if state[:signed]
-        if Thread.current[:trustmark_resolving_signature]
-          return yield
+        resolving = Thread.current[:trustmark_resolving_signature]
+        if resolving && resolving[0].equal?(owner) && resolving[1] == name
+          return callable_implementation(owner, name).bind_call(receiver, *args, &block)
         end
         reject_signed_prepend!(owner, name)
         preserve_signature_after_redefinition(owner, name, state)
@@ -265,17 +314,24 @@ module Trustmark
         validator = build_validator(owner, name, state) unless validator.is_a?(UnboundMethod)
         if validator.is_a?(UnboundMethod) && validator.owner.is_a?(Module) && !validator.owner.equal?(owner)
           begin
-            return validator.bind_call(receiver, *args, &block)
+            return validator.bind_call(receiver, *args, &block) if callee == name
+
+            return captured.bind_call(receiver, *args, &block)
           ensure
             SorbetAdapter.consume_sig_wrapper(owner, name) if state[:signature]
           end
         end
 
-        implementation = owner_implementation(owner, name)
+        implementation = callable_implementation(owner, name)
+        return implementation.bind_call(receiver, *args, &block) unless callee == name
+
         return run_contract(receiver, owner, name, args, block) { implementation.bind_call(receiver, *args, &block) }
       end
 
-      run_contract(receiver, owner, name, args, block) { yield }
+      implementation = callable_implementation(owner, name)
+      return implementation.bind_call(receiver, *args, &block) unless callee == name
+
+      run_contract(receiver, owner, name, args, block) { implementation.bind_call(receiver, *args, &block) }
     end
 
     def ensure_signature_supported(owner, name, state)
@@ -285,7 +341,8 @@ module Trustmark
         return if state[:signature_checked]
 
         owner.instance_variable_set(:@trustmark_resolving_sig, true)
-        Thread.current[:trustmark_resolving_signature] = true
+        previous_resolving = Thread.current[:trustmark_resolving_signature]
+        Thread.current[:trustmark_resolving_signature] = [owner, name]
         begin
           delay = owner.instance_variable_get(:@trustmark_resolution_delay)
           sleep(delay) if delay
@@ -299,7 +356,7 @@ module Trustmark
           end
           state[:signature_checked] = true
         ensure
-          Thread.current[:trustmark_resolving_signature] = false
+          Thread.current[:trustmark_resolving_signature] = previous_resolving
           owner.instance_variable_set(:@trustmark_resolving_sig, false)
         end
       end
@@ -320,7 +377,8 @@ module Trustmark
         state[:validator] = :resolving
         state[:resolving_thread] = Thread.current
         owner.instance_variable_set(:@trustmark_resolving_sig, true)
-        Thread.current[:trustmark_resolving_signature] = true
+        previous_resolving = Thread.current[:trustmark_resolving_signature]
+        Thread.current[:trustmark_resolving_signature] = [owner, name]
         begin
           delay = owner.instance_variable_get(:@trustmark_resolution_delay)
           sleep(delay) if delay
@@ -363,7 +421,7 @@ module Trustmark
           SorbetAdapter.wrap_method(hidden, signature, hidden.instance_method(name))
           state[:validator] = hidden.instance_method(name)
         ensure
-          Thread.current[:trustmark_resolving_signature] = false
+          Thread.current[:trustmark_resolving_signature] = previous_resolving
           owner.instance_variable_set(:@trustmark_resolving_sig, false)
           state[:resolving_thread] = nil
           state[:validator] = nil if state[:validator] == :resolving
@@ -437,18 +495,20 @@ module Trustmark
     def callable_implementation(owner, name)
       stored = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
       current = owner_implementation(owner, name)
+      wrapper = (owner.instance_variable_get(:@trustmark_wrapper_state) || {}).dig(name, :wrapper)
+      stored = nil if wrapper && stored == wrapper
       return stored if stored && current.parameters.any? { |kind, _| [:rest, :keyrest].include?(kind) }
 
       current
     end
 
     def owner_implementation(owner, name)
-      method = owner.instance_method(name)
-      wrappers = owner.instance_variable_get(:@trustmark_wrapper_module)
-      while method && wrappers && method.owner.equal?(wrappers)
-        method = method.super_method
+      hidden = hidden_name(name)
+      if PRIVATE_DEFINED.bind_call(owner, hidden, false) || PUBLIC_DEFINED.bind_call(owner, hidden, false) || PROTECTED_DEFINED.bind_call(owner, hidden, false)
+        return owner.instance_method(hidden)
       end
-      method || owner.instance_method(name)
+
+      owner.instance_method(name)
     end
 
     def mirror_owner_visibility(owner, name)
@@ -477,6 +537,7 @@ module Trustmark
       singleton.send(:public, name)
       owner.send(:private, name)
       owner.instance_variable_set(:@trustmark_wrapping, false)
+      flush_rewrap(owner)
 
       definition = (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
       unless definition
@@ -617,7 +678,6 @@ module Trustmark
     def fail_closed(owner, name, error)
       message = error.message
       visibility = owner_visibility(owner, name)
-      remove_wrapper(owner, name)
       owner.instance_variable_set(:@trustmark_wrapping, true)
       SorbetAdapter.without_method_hooks do
         owner.send(:define_method, name) { |*| raise DeclarationError, message }
@@ -629,6 +689,7 @@ module Trustmark
       raise error
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
+      flush_rewrap(owner)
     end
 
     def reject_unpreservable_sig!(sig_proc)
@@ -682,8 +743,8 @@ module Trustmark
       cached = owner.instance_variable_get(:@trustmark_user_prepended)
       return cached unless cached.nil?
 
-      wrapper = owner.instance_variable_get(:@trustmark_wrapper_module)
-      found = owner.ancestors.take_while { |mod| !mod.equal?(owner) }.any? { |mod| !mod.equal?(wrapper) }
+      found = owner.ancestors.first != owner && !owner.ancestors.first.equal?(owner)
+      found = owner.ancestors.take_while { |mod| !mod.equal?(owner) }.any?
       owner.instance_variable_set(:@trustmark_user_prepended, found)
       found
     end
@@ -800,7 +861,7 @@ module Trustmark
     end
 
     module_function(
-      :attach, :remember_redefined_method, :restore_redefined_method, :preserve_signature_after_redefinition, :remember_signature, :invoke_unsigned, :remove_wrapper, :sorbet_replacement?, :on_method_added, :remember_user_method,
+      :attach, :hidden_name, :wrapper_current?, :hide_implementation, :ensure_wrapped, :flush_rewrap, :remember_redefined_method, :restore_redefined_method, :preserve_signature_after_redefinition, :remember_signature, :invoke_unsigned, :remove_wrapper, :sorbet_replacement?, :on_method_added, :remember_user_method,
       :on_singleton_method_added, :install, :install_wrapper, :invoke, :ensure_signature_supported, :run_contract, :build_validator,
       :wrapper_module, :wrapper_owner, :alias_owner_method, :alias_without_wrapper, :user_method, :callable_implementation, :owner_implementation,
       :mirror_owner_visibility, :mirror_singleton_visibility,

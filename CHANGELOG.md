@@ -24,6 +24,8 @@
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default
   visibility. They do not carry into a later reopen, `class_eval`, or
   `define_method`. Named visibility calls accept symbols, strings, and arrays.
+  Contract wrappers live on the owner, so Ruby applies visibility to the
+  wrapper directly. Both gems stay pure Ruby.
 
 ## 0.2.0
 
