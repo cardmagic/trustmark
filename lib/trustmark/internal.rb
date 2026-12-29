@@ -457,6 +457,7 @@ module Trustmark
           implementation = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
           signature = SorbetAdapter.signature_for_method(implementation) if implementation && implementation.parameters.none? { |kind, _| [:rest, :keyrest].include?(kind) }
           signature ||= SorbetAdapter.signature_for_instance_method(owner, name)
+          signature ||= module_function_signature(owner, name)
           signature ||= state[:signature]
           visible = owner.instance_method(name)
           if visible.parameters.none? { |kind, _| [:rest, :keyrest].include?(kind) }
@@ -558,10 +559,12 @@ module Trustmark
         return
       end
 
-      parameters = (owner.instance_variable_get(:@trustmark_wrapper_state) || {}).dig(name, :parameters) || implementation.parameters
-      signed = (owner.instance_variable_get(:@trustmark_wrapper_state) || {}).dig(name, :signed)
+      state = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name] || {}
+      parameters = state[:parameters] || implementation.parameters
+      signed = state[:signed]
       install_wrapper(owner, name, definition, parameters, signed)
-      install_wrapper(singleton, name, definition, parameters, signed)
+      state = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name] || {}
+      install_wrapper(singleton, name, definition, parameters, signed, state[:defaults], state[:frozen_strings])
       singleton.send(:public, name)
       owner.send(:private, name)
     end
@@ -909,6 +912,17 @@ module Trustmark
       owner.instance_variable_set(:@trustmark_module_functions, recorded)
     end
 
+    def module_function_signature(owner, name)
+      return unless owner.singleton_class?
+
+      attached = owner.attached_object
+      return unless attached.is_a?(Module)
+
+      SorbetAdapter.signature_for_instance_method(attached, name)
+    rescue TypeError
+      nil
+    end
+
     def singleton_contract_wrapper?(owner, name)
       state = owner.singleton_class.instance_variable_get(:@trustmark_wrapper_state)
       state && state[name]
@@ -940,7 +954,7 @@ module Trustmark
       :build_wrapper_proc, :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
       :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?,
-      :module_function_entry?, :remember_module_function,
+      :module_function_entry?, :remember_module_function, :module_function_signature,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
       :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper
     )

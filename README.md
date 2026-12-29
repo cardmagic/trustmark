@@ -177,7 +177,9 @@ the result; every normal return is checked. Optional `inputs` and
 return; its original exception propagates. `pure` is a declaration for
 verification, not a runtime security sandbox. Contract predicates should be
 pure. Runtime contracts also apply to class methods declared with `def self.x`
-or inside `class << self`, and to `module_function` methods. A pending contract
+or inside `class << self`, and to `module_function` methods, including signed
+`module_function` methods with literal defaults. A pending contract on a class
+method declared in a `class_eval` string still loads. A pending contract
 followed by `define_singleton_method` raises `Trustmark::DeclarationError`.
 String defaults keep the source file's encoding. The verifier does not prove
 optional arguments, keyword arguments, or class methods.

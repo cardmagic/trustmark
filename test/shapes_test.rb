@@ -202,6 +202,64 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
+  def test_signed_module_function_defaults_match_plain_ruby
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_module_function.rb")
+    File.write(path, signed_module_function_source("trustmark"))
+    load path
+    assert_equal "k", SignedNamedKeyword.tag
+    assert_equal "z", SignedNamedKeyword.tag(label: "z")
+    assert_equal 4, SignedNamedOptional.bump
+    assert_equal 4, SignedBareOptional.bump
+    assert_equal "k", SignedBareKeyword.tag
+    assert_raises(Trustmark::PreconditionError) { SignedNamedKeyword.tag(label: "") }
+    assert_raises(TypeError) { SignedNamedKeyword.tag(label: 1) }
+    assert_raises(Trustmark::PreconditionError) { SignedNamedOptional.bump(-1) }
+    assert_raises(TypeError) { SignedNamedOptional.bump("4") }
+    assert_raises(TypeError) { SignedBareOptional.bump("4") }
+    assert_raises(TypeError) { SignedBareKeyword.tag(label: 1) }
+  ensure
+    %i[SignedNamedKeyword SignedNamedOptional SignedBareOptional SignedBareKeyword].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_signed_module_function_defaults_match_plain_ruby
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_signed_module_function.rb")
+    File.write(path, signed_module_function_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_class_eval_string_keeps_declared_singleton_contracts
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_class_eval_singleton.rb")
+    File.write(path, class_eval_singleton_source("trustmark"))
+    load path
+    assert_equal 2, ClassEvalSelfContract.inc(2)
+    assert_raises(Trustmark::PreconditionError) { ClassEvalSelfContract.inc(-1) }
+    assert_equal 2, ClassEvalEigenContract.twice(2)
+    assert_raises(Trustmark::PreconditionError) { ClassEvalEigenContract.twice(-1) }
+    assert_equal 2, ClassEvalSignedSelf.inc(2)
+    assert_raises(Trustmark::PreconditionError) { ClassEvalSignedSelf.inc(-1) }
+    assert_raises(TypeError) { ClassEvalSignedSelf.inc("2") }
+  ensure
+    %i[ClassEvalSelfContract ClassEvalEigenContract ClassEvalSignedSelf].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_class_eval_string_keeps_declared_singleton_contracts
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_class_eval_singleton.rb")
+    File.write(path, class_eval_singleton_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   def test_class_method_and_singleton_class_method
     klass = Class.new do
       extend Trustmark
@@ -577,6 +635,128 @@ class ShapesTest < Minitest::Test
       raise "bare" unless ModuleFunctionBareDefault.bump == 1
       raise "bare keyword" unless ModuleFunctionBareKeyword.tag == "k"
     RUBY
+  end
+
+  def signed_module_function_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      require "sorbet-runtime"
+      #{enable}
+
+      module SignedNamedKeyword
+        extend Trustmark
+        extend T::Sig
+        sig { params(label: String).returns(String) }
+        contract { requires { |label:| !label.empty? } }
+        def tag(label: "k") = label
+        module_function :tag
+      end
+
+      module SignedNamedOptional
+        extend Trustmark
+        extend T::Sig
+        sig { params(x: Integer).returns(Integer) }
+        contract { requires { |x| x > 0 } }
+        def bump(x = 4) = x
+        module_function :bump
+      end
+
+      module SignedBareOptional
+        extend Trustmark
+        extend T::Sig
+        module_function
+        sig { params(x: Integer).returns(Integer) }
+        contract { requires { |x| x > 0 } }
+        def bump(x = 4) = x
+      end
+
+      module SignedBareKeyword
+        extend Trustmark
+        extend T::Sig
+        module_function
+        sig { params(label: String).returns(String) }
+        contract { requires { |label:| !label.empty? } }
+        def tag(label: "k") = label
+      end
+
+      raise "named keyword" unless SignedNamedKeyword.tag == "k"
+      raise "named optional" unless SignedNamedOptional.bump == 4
+      raise "bare optional" unless SignedBareOptional.bump == 4
+      raise "bare keyword" unless SignedBareKeyword.tag == "k"
+      begin
+        SignedNamedKeyword.tag(label: "")
+        raise "contract skipped"
+      rescue Trustmark::PreconditionError
+      end
+      begin
+        SignedNamedKeyword.tag(label: 1)
+        raise "sig skipped"
+      rescue TypeError
+      end
+      begin
+        SignedBareOptional.bump("4")
+        raise "bare sig skipped"
+      rescue TypeError
+      end
+      begin
+        SignedBareKeyword.tag(label: 1)
+        raise "bare keyword sig skipped"
+      rescue TypeError
+      end
+    RUBY
+  end
+
+  def class_eval_singleton_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    sorbet = library == "trustmark-runtime" ? "require \"sorbet-runtime\"" : "require \"sorbet-runtime\""
+    <<~OUTER
+      require #{library.inspect}
+      #{sorbet}
+      #{enable}
+
+      class ClassEvalSelfContract
+        extend Trustmark
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          contract { requires { |x| x > 0 } }
+          def self.inc(x) = x
+        RUBY
+      end
+
+      class ClassEvalEigenContract
+        extend Trustmark
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          class << self
+            contract { requires { |x| x > 0 } }
+            def twice(x) = x
+          end
+        RUBY
+      end
+
+      class ClassEvalSignedSelf
+        extend Trustmark
+        extend T::Sig
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          sig { params(x: Integer).returns(Integer) }
+          contract { requires { |x| x > 0 } }
+          def self.inc(x) = x
+        RUBY
+      end
+
+      raise "self" unless ClassEvalSelfContract.inc(2) == 2
+      raise "eigen" unless ClassEvalEigenContract.twice(2) == 2
+      raise "signed" unless ClassEvalSignedSelf.inc(2) == 2
+      begin
+        ClassEvalSelfContract.inc(-1)
+        raise "self contract skipped"
+      rescue Trustmark::PreconditionError
+      end
+      begin
+        ClassEvalSignedSelf.inc("2")
+        raise "sig skipped"
+      rescue TypeError
+      end
+    OUTER
   end
 
   def predicate_signature_source(library)

@@ -82,10 +82,13 @@ non-literal default raises `Trustmark::DeclarationError`. Rest, post-required,
 destructured, and `**nil` parameters are rejected. Contracts wrap instance
 methods, class methods (`def self.x` and methods defined in `class << self`),
 and `module_function` methods, including named and bare `module_function`,
-when those methods are defined. A pending contract followed by
-`define_singleton_method`, or by any other singleton method that was not
-declared with `def self.x` or inside `class << self`, raises
-`Trustmark::DeclarationError` at load. Contracts preserve normal return
+when those methods are defined. A signed `module_function` keeps both the
+Sorbet check and the contract, and a literal default matches plain Ruby.
+A pending contract on `def self.x` or on a method inside `class << self`
+still loads when that declaration is written in a `class_eval` string that
+names a file. A pending contract followed by `define_singleton_method`, or
+by any other singleton method that was not declared with `def self.x` or
+inside `class << self`, raises `Trustmark::DeclarationError` at load. Contracts preserve normal return
 values and pass the caller's block through unchanged.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract

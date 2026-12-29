@@ -75,6 +75,7 @@ module Trustmark
       name = method.original_name
       return true if singleton_def_at?(method.source_location, name)
       return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
+      return true if frames.any? { |location| %w[class_eval module_eval].include?(location.base_label) }
 
       path = method.source_location&.first
       return false if path && File.file?(path)
