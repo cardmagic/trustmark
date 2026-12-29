@@ -6,8 +6,8 @@
   `extend` order and with Sorbet runtime checks enabled or disabled. A Sorbet
   type violation still raises Sorbet's error; a contract violation still raises
   `Trustmark::PreconditionError` or `Trustmark::PostconditionError`.
-- Contract wrappers live in the dependency-free runtime gem. They are installed
-  in a module prepended to the owner and call the current implementation.
+- Contract wrappers live in the dependency-free runtime gem. The wrapper is the
+  owner's own method entry and calls the stored implementation.
   Disabled runtime mode still installs no wrapper and no TracePoint.
 - Runtime-only signed contracts recover parameters from the original method.
   If Sorbet has already replaced that method and the original parameters were
@@ -17,8 +17,7 @@
   Sorbet types are not treated as solver assumptions. The verifier proves a
   signed method only when the sig types are `Integer`.
 - `sorbet-runtime` is a development dependency only.
-- `alias_method` captures the owner's implementation. The contract applies to
-  the original method, not the alias.
+- An alias of a contracted method runs the same contract, matching a direct call.
 - A `class_eval` string redefinition of a signed method runs the new body.
   `class_eval { private; def hidden = 1 }` keeps `hidden` private.
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default

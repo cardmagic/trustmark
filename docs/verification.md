@@ -68,7 +68,8 @@ of mutable state. No purity enforcement at runtime, no inherited-contract
 subtyping, no automatic instrumentation of subclass overrides or singleton
 methods, no runtime security boundary, no RBS/Sorbet inference or plugins yet.
 A redefinition within the same owner retains its previous contract unless a
-new one is declared. Runtime assertions do not prove universal correctness.
+new one is declared. An alias of a contracted method runs that same contract.
+Runtime assertions do not prove universal correctness.
 
 Classifier examples: `counts.rb` proves integer count-update properties of a
 small standalone model, not the full Classifier implementation.

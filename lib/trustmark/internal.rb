@@ -13,17 +13,12 @@ module Trustmark
       owner.instance_variable_set(:@trustmark_contracts, owner.instance_variable_get(:@trustmark_contracts) || {})
     end
 
-    def hidden_name(name)
-      :"__trustmark_impl_#{name}"
-    end
-
     def wrapper_current?(owner, name)
       state = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name]
       wrapper = state && state[:wrapper]
       return false unless wrapper
 
-      location = owner.instance_method(name).source_location
-      location && location.first == SOURCE
+      owner.instance_method(name) == wrapper
     rescue NameError
       false
     end
@@ -70,7 +65,14 @@ module Trustmark
 
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
-      return if alias_method?(owner, name)
+      if alias_method?(owner, name)
+        definition = contracts[name]
+        if definition
+          remember_user_method(owner, name)
+          install(owner, name, definition)
+        end
+        return
+      end
 
       pending = owner.instance_variable_get(:@trustmark_pending)
       definition = pending || contracts[name]
@@ -99,8 +101,6 @@ module Trustmark
 
       definition = (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
       return unless definition
-      return if alias_method?(owner, name)
-
       install(owner, name, definition)
     end
 
@@ -193,7 +193,7 @@ module Trustmark
       return if wrapper_current?(owner, name) && owner.instance_method(name) == method
 
       location = method.source_location&.first.to_s
-      return if location.include?("/sorbet-runtime-") || location == SOURCE
+      return if location.include?("/sorbet-runtime-") || wrapper_current?(owner, name)
 
       methods = owner.instance_variable_get(:@trustmark_user_methods) || {}
       methods[name] = method
@@ -251,62 +251,122 @@ module Trustmark
     end
 
     def install_wrapper(owner, name, definition, parameters, signed)
-      visibility = owner_visibility(owner, name)
+      previous = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name]
+      visibility = preserved_visibility(owner, name, previous)
       names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
-      header, locals, block_name, owner_name = wrapper_header(names)
+      block_param = parameters.find { |kind, _| kind == :block }
+      header, locals, block_name, owner_name = wrapper_header(names, block_param)
       args = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
-      call = signed ? "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, captured)" : "Trustmark::Internal.invoke_unsigned(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, captured)"
-      source = "proc { |#{header}| #{call} }"
-      file = SOURCE
-      line = 1
-      wrapper_binding = binding
-      wrapper_binding.local_variable_set(owner_name.to_sym, owner)
+      file, line = implementation_location(owner, name)
       owner.instance_variable_set(:@trustmark_wrapping, true)
-      hide_implementation(owner, name)
-      captured = owner.instance_method(hidden_name(name))
-      wrapper_binding.local_variable_set(:captured, captured)
-      wrapper = eval(source, wrapper_binding, file, line)
-      SorbetAdapter.without_method_hooks { owner.send(:define_method, name, wrapper) }
+      implementation = current_implementation(owner, name, previous)
+      state = owner.instance_variable_get(:@trustmark_wrapper_state) || {}
+      previous_original = previous&.[](:original_method)
+      original = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || previous_original
+      generation = (previous&.[](:generation) || 0) + 1
+      generations = previous&.[](:generations) || {}
+      generations[generation] = { implementation: implementation, definition: definition, signed: signed }
+      state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: previous&.[](:signature), implementation: implementation, visibility: visibility, generation: generation, generations: generations }
+      owner.instance_variable_set(:@trustmark_wrapper_state, state)
+      params = locals.join(", ")
+      SorbetAdapter.without_method_hooks do
+        owner.module_eval(<<~RUBY, file, line)
+          def #{name}(#{params})
+            if block_given?
+              Trustmark::Internal.dispatch(self, #{name.inspect}, #{args}, #{generation}, #{owner.object_id}) { |*rest, **kw| yield(*rest, **kw) }
+            else
+              Trustmark::Internal.dispatch(self, #{name.inspect}, #{args}, #{generation}, #{owner.object_id})
+            end
+          end
+        RUBY
+      end
       owner.send(visibility, name)
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
       contracts[name] = definition
-      state = owner.instance_variable_get(:@trustmark_wrapper_state) || {}
-      previous_original = state[name]&.[](:original_method)
-      original = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || previous_original
-      state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: state[name]&.[](:signature), wrapper: owner.instance_method(name) }
-      owner.instance_variable_set(:@trustmark_wrapper_state, state)
+      state[name][:wrapper] = owner.instance_method(name)
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
       flush_rewrap(owner)
     end
 
-    def hide_implementation(owner, name)
-      return if wrapper_current?(owner, name)
-
-      hidden = hidden_name(name)
-      implementation = owner.instance_method(name)
-      SorbetAdapter.without_method_hooks { owner.send(:define_method, hidden, implementation) }
-      owner.send(:private, hidden)
+    def preserved_visibility(owner, name, previous)
+      current = owner_visibility(owner, name)
+      stored = previous && previous[:visibility]
+      location = owner.instance_method(name).source_location&.first.to_s
+      if stored && stored != :public && current == :public && location.include?("sorbet-runtime")
+        stored
+      else
+        current
+      end
+    rescue NameError
+      :public
     end
 
-    def invoke_unsigned(receiver, owner, name, args, block, callee, captured)
-      implementation = callee == name ? captured : captured
-      return implementation.bind_call(receiver, *args, &block) unless callee == name
+    def current_implementation(owner, name, previous)
+      return previous[:implementation] if wrapper_current?(owner, name) && previous && previous[:implementation]
 
+      method = owner.instance_method(name)
+      while method && method.owner != owner && !method.owner.equal?(owner)
+        method = method.super_method
+      end
+      method || owner.instance_method(name)
+    end
+
+    def owner_for(receiver, name)
+      modules = if receiver.is_a?(Module)
+        receiver.ancestors
+      else
+        receiver.singleton_class.ancestors
+      end
+      modules.each do |mod|
+        state = mod.instance_variable_get(:@trustmark_wrapper_state)
+        return mod if state && state[name]
+      end
+      receiver.class
+    end
+
+    def dispatch(receiver, name, args, generation, owner_id, &block)
+      owner = ObjectSpace._id2ref(owner_id)
+      state = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)
+      generation_state = state[:generations].fetch(generation)
+      captured = generation_state[:implementation]
+      if generation_state[:signed]
+        invoke(receiver, owner, name, args, block, captured, generation_state)
+      else
+        definition = generation_state[:definition]
+        definition.check_before(receiver, name, args)
+        result = captured.bind_call(receiver, *args, &block)
+        definition.check_after(receiver, name, args, result)
+        result
+      end
+    end
+
+    # bind_call above must receive the forwarded block
+
+    def invoke_unsigned(receiver, owner, name, args, block, captured)
       definition = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)[:definition]
       definition.check_before(receiver, name, args)
-      result = implementation.bind_call(receiver, *args, &block)
+      result = captured.bind_call(receiver, *args, &block)
       definition.check_after(receiver, name, args, result)
       result
     end
 
-    def invoke(receiver, owner, name, args, block, callee, captured)
-      state = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)
+    def invoke(receiver, owner, name, args, block, captured, generation_state = nil)
+      state = owner.instance_variable_get(:@trustmark_wrapper_state)[name]
+      if generation_state && state && !state[:implementation].equal?(captured)
+        definition = generation_state[:definition]
+        definition.check_before(receiver, name, args)
+        result = captured.bind_call(receiver, *args, &block)
+        definition.check_after(receiver, name, args, result)
+        return result
+      end
+      state ||= owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)
+
       if state[:signed]
         resolving = Thread.current[:trustmark_resolving_signature]
         if resolving && resolving[0].equal?(owner) && resolving[1] == name
-          return callable_implementation(owner, name).bind_call(receiver, *args, &block)
+          return captured.bind_call(receiver, *args, &block)
         end
         reject_signed_prepend!(owner, name)
         preserve_signature_after_redefinition(owner, name, state)
@@ -314,24 +374,22 @@ module Trustmark
         validator = build_validator(owner, name, state) unless validator.is_a?(UnboundMethod)
         if validator.is_a?(UnboundMethod) && validator.owner.is_a?(Module) && !validator.owner.equal?(owner)
           begin
-            return validator.bind_call(receiver, *args, &block) if callee == name
-
-            return captured.bind_call(receiver, *args, &block)
+            return validator.bind_call(receiver, *args, &block)
           ensure
             SorbetAdapter.consume_sig_wrapper(owner, name) if state[:signature]
           end
         end
 
-        implementation = callable_implementation(owner, name)
-        return implementation.bind_call(receiver, *args, &block) unless callee == name
-
-        return run_contract(receiver, owner, name, args, block) { implementation.bind_call(receiver, *args, &block) }
+        return run_contract(receiver, owner, name, args, block) { captured.bind_call(receiver, *args, &block) }
       end
 
-      implementation = callable_implementation(owner, name)
-      return implementation.bind_call(receiver, *args, &block) unless callee == name
+      run_contract(receiver, owner, name, args, block) { captured.bind_call(receiver, *args, &block) }
+    end
 
-      run_contract(receiver, owner, name, args, block) { implementation.bind_call(receiver, *args, &block) }
+    def stored_implementation(owner, name)
+      state = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)
+      current = callable_implementation(owner, name)
+      current || state[:implementation]
     end
 
     def ensure_signature_supported(owner, name, state)
@@ -503,12 +561,14 @@ module Trustmark
     end
 
     def owner_implementation(owner, name)
-      hidden = hidden_name(name)
-      if PRIVATE_DEFINED.bind_call(owner, hidden, false) || PUBLIC_DEFINED.bind_call(owner, hidden, false) || PROTECTED_DEFINED.bind_call(owner, hidden, false)
-        return owner.instance_method(hidden)
-      end
+      stored = (owner.instance_variable_get(:@trustmark_wrapper_state) || {}).dig(name, :implementation)
+      return stored if stored && wrapper_current?(owner, name)
 
-      owner.instance_method(name)
+      method = owner.instance_method(name)
+      while method && !method.owner.equal?(owner)
+        method = method.super_method
+      end
+      method || owner.instance_method(name)
     end
 
     def mirror_owner_visibility(owner, name)
@@ -533,7 +593,7 @@ module Trustmark
       implementation = owner_implementation(owner, name)
       singleton = owner.singleton_class
       owner.instance_variable_set(:@trustmark_wrapping, true)
-      singleton.send(:define_method, name, implementation)
+      SorbetAdapter.without_method_hooks { singleton.send(:define_method, name, implementation) }
       singleton.send(:public, name)
       owner.send(:private, name)
       owner.instance_variable_set(:@trustmark_wrapping, false)
@@ -622,9 +682,9 @@ module Trustmark
 
     def implementation_location(owner, name)
       location = owner_implementation(owner, name).source_location
-      return [SOURCE, 1] unless location && location.first && File.file?(location.first)
+      return location if location && location.first
 
-      location
+      [SOURCE, 1]
     rescue NameError
       [SOURCE, 1]
     end
@@ -654,15 +714,20 @@ module Trustmark
       SorbetSource.source_parameters(name, source)
     end
 
-    def wrapper_header(names)
+    def wrapper_header(names, block_param)
       unique = names.compact.uniq.length == names.length
       safe = unique && names.all? { |parameter| parameter && parameter.to_s.match?(PARAMETER_NAME) }
       locals = safe ? names.map(&:to_s) : names.each_index.map { |index| "tmarg#{index}" }
       used = locals.dup
-      block = unused_local("__trustmark_block", used)
+      block = if block_param && block_param[1] && block_param[1].to_s.match?(PARAMETER_NAME)
+        block_param[1].to_s
+      else
+        unused_local("block", used)
+      end
       used << block
       owner = unused_local("__trustmark_owner", used)
-      [(locals + ["&#{block}"]).join(", "), locals, block, owner]
+      header = block_param ? (locals + ["&#{block}"]).join(", ") : locals.join(", ")
+      [header, locals, block, owner]
     end
 
     def unused_local(base, used)
@@ -805,26 +870,6 @@ module Trustmark
       end
     end
 
-    def install_visibility_hooks(owner)
-      return if owner.instance_variable_get(:@trustmark_visibility_hooks)
-
-      owner.instance_variable_set(:@trustmark_visibility_hooks, true)
-      hooks = Module.new
-      TrustmarkNative.install_visibility_hooks(hooks)
-      owner.singleton_class.prepend(hooks)
-      owner.instance_variable_set(:@trustmark_visibility_hook_module, hooks)
-    end
-
-    def uninstall_visibility_hooks(owner)
-      hooks = owner.instance_variable_get(:@trustmark_visibility_hook_module)
-      return unless hooks
-
-      %i[private protected public module_function].each do |name|
-        hooks.send(:remove_method, name) if hooks.private_method_defined?(name) || hooks.method_defined?(name)
-      end
-      owner.instance_variable_set(:@trustmark_visibility_hooks, false)
-    end
-
     def remirror_named(owner, names)
       names.flatten.each do |name|
         name = name.to_sym
@@ -861,9 +906,9 @@ module Trustmark
     end
 
     module_function(
-      :attach, :hidden_name, :wrapper_current?, :hide_implementation, :ensure_wrapped, :flush_rewrap, :remember_redefined_method, :restore_redefined_method, :preserve_signature_after_redefinition, :remember_signature, :invoke_unsigned, :remove_wrapper, :sorbet_replacement?, :on_method_added, :remember_user_method,
+      :attach, :wrapper_current?, :ensure_wrapped, :flush_rewrap, :remember_redefined_method, :restore_redefined_method, :preserve_signature_after_redefinition, :remember_signature, :invoke_unsigned, :remove_wrapper, :sorbet_replacement?, :on_method_added, :remember_user_method,
       :on_singleton_method_added, :install, :install_wrapper, :invoke, :ensure_signature_supported, :run_contract, :build_validator,
-      :wrapper_module, :wrapper_owner, :alias_owner_method, :alias_without_wrapper, :user_method, :callable_implementation, :owner_implementation,
+      :wrapper_module, :wrapper_owner, :alias_owner_method, :alias_without_wrapper, :user_method, :callable_implementation, :owner_implementation, :stored_implementation, :preserved_visibility, :current_implementation,
       :mirror_owner_visibility, :mirror_singleton_visibility,
       :remirror_visibility_call, :remirror_named_singleton,
       :apply_module_function, :alias_method?, :rebind_alias, :mirror_visibility,
@@ -872,7 +917,7 @@ module Trustmark
       :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
       :sync_visibility_query, :sync_contracted_visibility_now, :owner_visibility, :invalidate_prepend, :user_prepended?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :wrap_named_module_functions,
-      :sync_contracted_visibility, :install_visibility_hooks, :uninstall_visibility_hooks,
+      :sync_contracted_visibility, :owner_for, :dispatch,
       :remirror_named
     )
   end

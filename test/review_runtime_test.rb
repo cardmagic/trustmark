@@ -1228,4 +1228,100 @@ class ReviewRuntimeTest < Minitest::Test
     Object.send(:remove_const, :NestedInner) if Object.const_defined?(:NestedInner)
     File.delete(path) if path && File.exist?(path)
   end
+
+  def test_alias_runs_the_contract
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x| x > 0 }
+      end
+      def ident(x) = x
+      alias_method :copy, :ident
+    end
+    assert_raises(Trustmark::PreconditionError) { klass.new.copy(-1) }
+    klass.class_eval "alias copy2 ident"
+    assert_raises(Trustmark::PreconditionError) { klass.new.copy2(-1) }
+  end
+
+  def test_alias_replacement_keeps_the_contract
+    klass = Class.new do
+      extend Trustmark
+      def other(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      def save(x) = x
+      alias_method :save, :other
+    end
+    assert_raises(Trustmark::PreconditionError) { klass.new.save(-1) }
+    assert_equal 1, klass.new.save(1)
+
+    keyword = Class.new do
+      extend Trustmark
+      def other(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      def save(x) = x
+    end
+    keyword.class_eval "alias save other"
+    assert_raises(Trustmark::PreconditionError) { keyword.new.save(-1) }
+  end
+
+  def test_signed_private_and_protected_methods_keep_visibility_after_the_first_call
+    [true, false].product(%i[private protected]).each do |trustmark_first, visibility|
+      path = File.join(Dir.tmpdir, "trustmark_signed_vis_#{trustmark_first}_#{visibility}.rb")
+      File.write(path, <<~RUBY)
+        class SignedVis
+          extend #{trustmark_first ? "Trustmark" : "T::Sig"}
+          extend #{trustmark_first ? "T::Sig" : "Trustmark"}
+          #{visibility}
+          contract do
+            ensures { |x, result| result == x }
+          end
+          sig { params(x: Integer).returns(Integer) }
+          def hidden(x) = x
+        end
+      RUBY
+      load path
+      klass = SignedVis
+      predicate = visibility == :private ? :private_method_defined? : :protected_method_defined?
+      assert klass.public_send(predicate, :hidden)
+      assert_equal 1, klass.new.send(:hidden, 1)
+      assert klass.public_send(predicate, :hidden)
+      refute klass.public_method_defined?(:hidden)
+    ensure
+      Object.send(:remove_const, :SignedVis) if Object.const_defined?(:SignedVis)
+      File.delete(path) if path && File.exist?(path)
+    end
+  end
+
+  def test_contract_wrapper_introspection_matches_the_original_method
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    assert_equal [[:req, :x]], klass.instance_method(:ident).parameters
+    assert_equal __FILE__, klass.instance_method(:ident).source_location.first
+    refute_includes klass.private_instance_methods(false), :__trustmark_impl_ident
+    assert_equal 1, klass.new.ident(1)
+  end
+
+  def test_unsigned_prepend_before_the_definition_keeps_a_valid_call
+    extra = Module.new do
+      def ident(x) = super
+    end
+    klass = Class.new do
+      prepend extra
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    assert_equal 1, klass.new.ident(1)
+  end
 end
