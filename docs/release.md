@@ -9,11 +9,11 @@ Ensure RubyGems Trusted Publishers for `trustmark-runtime` and `trustmark` are c
 
 The OIDC release path successfully published `trustmark-runtime` and `trustmark` 0.2.0. Do not present a local green build as published or claim proof of arbitrary Ruby.
 
-The `v0.2.0` tag points to `759079f`. Changes merged after that commit,
-including optional and keyword parameters and contracts on class methods, are
-listed under Unreleased in the [changelog](../CHANGELOG.md). Before the next
-release, bump the shared version in `lib/trustmark/version.rb` and move those
-entries into a section for the new version.
+Both gems take their version from the shared `Trustmark::VERSION` in
+`lib/trustmark/version.rb`, and `trustmark` depends on the exact same version
+of `trustmark-runtime`. For each release, bump that version, update the local
+install command in the README, and move the Unreleased entries in the
+[changelog](../CHANGELOG.md) into a section for the new version.
 
 ## Historical local validation evidence (0.1.0)
 

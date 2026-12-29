@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-The published `trustmark` and `trustmark-runtime` 0.2.0 gems do not include
-any of the following changes. These changes require a new version of both gems.
+## 0.3.0 (2026-12-29)
+
+Applies to both `trustmark-runtime` and `trustmark`, which are released
+together. `trustmark` 0.3.0 requires `trustmark-runtime` 0.3.0.
 
 ### Both gems
 
