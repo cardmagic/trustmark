@@ -15,7 +15,7 @@ Gem::Specification.new do |spec|
   }
   spec.required_ruby_version = ">= 3.3"
   spec.files = %w[
-    lib/trustmark.rb lib/trustmark/verifier.rb lib/trustmark/version.rb
+    lib/trustmark.rb lib/trustmark/verifier.rb
     lib/trustmark/verifier/internal_arithmetic.rb
     exe/trustmark examples/counts.rb examples/best_label.rb
     docs/prior-art.md docs/verification.md README.md LICENSE CHANGELOG.md SECURITY.md
@@ -23,5 +23,6 @@ Gem::Specification.new do |spec|
   spec.bindir = "exe"
   spec.executables = ["trustmark"]
   spec.require_paths = ["lib"]
+  spec.add_dependency "trustmark-runtime", "= #{spec.version}"
   spec.add_dependency "prism", ">= 1.8", "< 3"
 end

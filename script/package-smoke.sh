@@ -7,18 +7,57 @@ ruby_bin=$(command -v ruby)
 version=$("$ruby_bin" -Ilib -rtrustmark/version -e 'print Trustmark::VERSION')
 mkdir -p pkg
 gem_file="$root/pkg/trustmark-$version.gem"
+runtime_file="$root/pkg/trustmark-runtime-$version.gem"
+gem build trustmark-runtime.gemspec --output "$runtime_file"
 gem build trustmark.gemspec --output "$gem_file"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+cp "$runtime_file" "$gem_file" "$tmp/"
+(cd "$tmp" && "$ruby_bin" "$root/script/verify-release-gems.rb" "v$version")
 original_gem_path=$("$ruby_bin" -rrubygems -e 'print Gem.path.join(File::PATH_SEPARATOR)')
 export GEM_HOME="$tmp/gems"
-export GEM_PATH="$GEM_HOME:${TRUSTMARK_DEPENDENCY_GEM_PATH:-$original_gem_path}:$original_gem_path"
+export GEM_PATH="$GEM_HOME"
 unset RUBYLIB RUBYOPT BUNDLE_GEMFILE BUNDLE_BIN_PATH
-# No new dependencies are installed by this smoke; CI bundle install provides Prism.
+# Prove a standalone consumer can install just the runtime, without the
+# verifier, any external dependency, or Z3. Do not use checkout source files.
+gem install --local --no-document --install-dir "$GEM_HOME" "$runtime_file"
+cd "$tmp"
+PATH=/nonexistent "$ruby_bin" -e '
+  require "trustmark-runtime"
+  spec = Gem.loaded_specs.fetch("trustmark-runtime")
+  raise "runtime gem has dependencies" unless spec.runtime_dependencies.empty?
+  raise "wrong runtime path" unless File.realpath(spec.full_gem_path) == File.realpath(ARGV.fetch(0))
+  raise "full Trustmark is installed" unless Gem::Specification.find_all_by_name("trustmark").empty?
+  class Consumer
+    extend Trustmark
+    contract { raise "inert mode evaluated the block" }
+    def count(x) = x + 1
+  end
+  raise "wrapped method" unless Consumer.instance_method(:count).parameters == [[:req, :x]]
+  raise "wrong result" unless Consumer.new.count(1) == 2
+  Trustmark.enable!
+  class CheckedConsumer
+    extend Trustmark
+    contract { requires { |x| x > 0 } }
+    def count(x) = x + 1
+  end
+  raise unless CheckedConsumer.new.count(1) == 2
+  begin
+    CheckedConsumer.new.count(0)
+    raise "missing runtime check"
+  rescue Trustmark::PreconditionError
+  end
+  raise "verifier loaded" if defined?(Trustmark::Verifier) || defined?(Prism)
+' "$GEM_HOME/gems/trustmark-runtime-$version"
+# Now install the full gem. CI bundle install provides Prism; the runtime
+# dependency must be satisfied by the artifact we just tested. RubyGems
+# local-only install cannot fetch Prism from the external CI gem directory;
+# activate the installed gem below (which resolves its declared dependencies).
+export GEM_PATH="$GEM_HOME:${TRUSTMARK_DEPENDENCY_GEM_PATH:-$original_gem_path}:$original_gem_path"
 gem install --local --ignore-dependencies --no-document --install-dir "$GEM_HOME" "$gem_file"
 installed="$GEM_HOME/gems/trustmark-$version"
 cd "$tmp"
-PATH=/nonexistent "$ruby_bin" -e 'require "trustmark"; raise "wrong gem location" unless File.realpath(Gem.loaded_specs.fetch("trustmark").full_gem_path) == File.realpath(ARGV.fetch(0)); require File.join(ARGV.fetch(0), "examples/counts"); raise "wrong runtime result" unless TrainingCounts.new.train(1, 2) == 3; begin; TrainingCounts.new.train(-1, 2); raise "missing check"; rescue Trustmark::PreconditionError; end' "$installed"
+PATH=/nonexistent "$ruby_bin" -e 'require "trustmark"; raise "wrong gem location" unless File.realpath(Gem.loaded_specs.fetch("trustmark").full_gem_path) == File.realpath(ARGV.fetch(0)); raise "wrong runtime dependency" unless Gem.loaded_specs.fetch("trustmark-runtime").version == Gem.loaded_specs.fetch("trustmark").version; require File.join(ARGV.fetch(0), "examples/counts"); raise "wrong runtime result" unless TrainingCounts.new.train(1, 2) == 3; begin; TrainingCounts.new.train(-1, 2); raise "missing check"; rescue Trustmark::PreconditionError; end' "$installed"
 "$ruby_bin" "$GEM_HOME/bin/trustmark" --version
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' "$installed/examples/counts.rb"
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify \
@@ -34,4 +73,4 @@ if PATH=/nonexistent "$ruby_bin" "$GEM_HOME/bin/trustmark" verify "$installed/ex
   echo 'Missing solver incorrectly verified' >&2
   exit 1
 fi
-"$ruby_bin" -rdigest -e 'puts "SHA256 #{Digest::SHA256.file(ARGV[0])}  #{File.basename(ARGV[0])}"' "$gem_file"
+"$ruby_bin" -rdigest -e 'ARGV.each { |path| puts "SHA256 #{Digest::SHA256.file(path)}  #{File.basename(path)}" }' "$runtime_file" "$gem_file"

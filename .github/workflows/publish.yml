@@ -11,7 +11,7 @@ concurrency:
 jobs:
   test:
     uses: ./.github/workflows/ci.yml
-  publish:
+  publish_runtime:
     needs: test
     runs-on: ubuntu-latest
     environment: rubygems-release
@@ -35,9 +35,43 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          ruby -rrubygems/package -e 'tag = ENV.fetch("RELEASE_TAG"); abort "expected vX.Y.Z tag" unless tag.match?(/\Av[0-9]+\.[0-9]+\.[0-9]+\z/); files = Dir["*.gem"]; abort "expected exactly one artifact" unless files.size == 1; spec = Gem::Package.new(files.first).spec; abort "wrong gem/version" unless spec.name == "trustmark" && spec.version.to_s == tag.delete_prefix("v")'
+          ruby script/verify-release-gems.rb "$RELEASE_TAG"
       - uses: rubygems/configure-rubygems-credentials@44354d1a44d128dcb972f40e303d154df1d01577
         with:
           owner: ${{ vars.RUBYGEMS_OWNER_ID }}
-      - name: Publish the tested artifact
-        run: gem push trustmark-*.gem
+      - name: Publish the tested runtime
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gem push "trustmark-runtime-${RELEASE_TAG#v}.gem"
+  publish_verifier:
+    needs: [test, publish_runtime]
+    runs-on: ubuntu-latest
+    environment: rubygems-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tested-gem
+      - name: Verify tested artifact and requested version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          ruby script/verify-release-gems.rb "$RELEASE_TAG"
+      - uses: rubygems/configure-rubygems-credentials@44354d1a44d128dcb972f40e303d154df1d01577
+        with:
+          owner: ${{ vars.RUBYGEMS_OWNER_ID }}
+      - name: Publish the tested verifier gem
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gem push "trustmark-${RELEASE_TAG#v}.gem"

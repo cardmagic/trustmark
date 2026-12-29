@@ -1,4 +1,4 @@
-# Verification model (0.1)
+# Verification model (0.2)
 
 Trustmark uses Prism to parse Ruby, translates a whitelisted expression
 subset to SMT-LIB, and asks an external Z3 solver to discharge obligations.
@@ -22,6 +22,15 @@ postcondition with the method body substituted for the result. Unsatisfiable
 violation query yields PROVED; satisfiable yields COUNTEREXAMPLE with model.
 Unsatisfiable preconditions yield VACUOUS. All other results fail the CLI.
 
+A PROVED result is an implication, not an unconditional guarantee: declared
+input types and `requires` predicates imply the `ensures` predicates in the
+modeled semantics. It does not establish callers' preconditions, nor does it
+enforce them at runtime. The verifier does not prove arbitrary Ruby callers.
+With the inert runtime, an out-of-contract production input can enter the
+method unchecked. For critical security, billing, data integrity or external
+input requirements, retain always-on validation (ordinary Ruby guards or
+database constraints) independently of optional contracts.
+
 Use `--expect 'Owner#method'` once per required proof; the CLI compares the exact proof names across all requested files. Duplicate names, missing or extra proofs fail the command. Owners use lexical `Module::Class#method` notation. Obvious same-file method redefinitions, literal aliases/removals, conflicting generated accessors, refinements and direct redefinitions of model constants or contract hooks are rejected; this does not detect all dynamic or cross-file changes. The independent subprocess wall-clock deadline allows one second beyond the configured Z3 solve timeout for startup/I/O; timeout, unavailable solver and unexpected output are UNKNOWN. Only the trusted local Z3 binary is supported.
 
 The trust boundary includes the parser, translation, solver and modeled
@@ -34,7 +43,7 @@ floating-point rounding, arrays/hashes, loops, IO, native extensions, Ruby
 exceptions or arbitrary method calls are modeled. A proof is not a promise
 of termination or resource availability outside the supported expressions.
 
-Runtime contracts support required positional arguments only (Ruby keyword,
+When enabled, runtime contracts support required positional arguments only (Ruby keyword,
 optional/rest/destructured parameters are rejected). They wrap instance
 methods when defined, preserve normal return values and forward blocks.
 Postconditions get the original argument references, not immutable snapshots
