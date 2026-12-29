@@ -1841,13 +1841,9 @@ class ReviewRuntimeTest < Minitest::Test
       abort "collected #{collected} of 40 anonymous contracted classes" if collected < 30
       puts collected
     RUBY
-    child_env = {
-      "RUBYOPT" => nil,
-      "RUBYLIB" => nil,
-      "BUNDLE_GEMFILE" => nil,
-      "BUNDLE_PATH" => nil,
-      "BUNDLE_BIN_PATH" => nil
-    }
+    child_env = ENV.keys.grep(/\A(?:BUNDLE_|BUNDLER_)/).to_h { |key| [key, nil] }
+    child_env["RUBYOPT"] = nil
+    child_env["RUBYLIB"] = nil
     output, status = Open3.capture2e(child_env, RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
     assert status.success?, output
   end
@@ -2288,6 +2284,186 @@ class ReviewRuntimeTest < Minitest::Test
     RUBY
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
     assert status.success?, output
+  end
+
+  def test_signed_and_unsigned_module_function_keeps_the_public_contract
+    path = File.join(Dir.tmpdir, "trustmark_module_function_sig.rb")
+    File.write(path, <<~RUBY)
+      module SignedBareSigFirst
+        extend T::Sig
+        extend Trustmark
+        module_function
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+      end
+
+      module SignedBareTrustmarkFirst
+        extend Trustmark
+        extend T::Sig
+        module_function
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+      end
+
+      module SignedNamedSigFirst
+        extend T::Sig
+        extend Trustmark
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+        module_function :charge
+      end
+
+      module SignedNamedTrustmarkFirst
+        extend Trustmark
+        extend T::Sig
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+        module_function :charge
+      end
+
+      module UnsignedBare
+        extend Trustmark
+        module_function
+        contract { requires { |cents| cents > 0 } }
+        def charge(cents) = cents
+      end
+
+      module UnsignedNamed
+        extend Trustmark
+        contract { requires { |cents| cents > 0 } }
+        def charge(cents) = cents
+        module_function :charge
+      end
+    RUBY
+    load path
+
+    [
+      SignedBareSigFirst,
+      SignedBareTrustmarkFirst,
+      SignedNamedSigFirst,
+      SignedNamedTrustmarkFirst,
+      UnsignedBare,
+      UnsignedNamed
+    ].each do |mod|
+      assert_raises(Trustmark::PreconditionError, mod.name) { mod.charge(-5) }
+      assert_equal 5, mod.charge(5), mod.name
+      assert_raises(Trustmark::PreconditionError, mod.name) { mod.charge(-5) }
+      assert mod.private_method_defined?(:charge), mod.name
+      if mod.name.start_with?("Signed")
+        assert_raises(TypeError, mod.name) { mod.charge(5.0) }
+        assert_raises(Trustmark::PreconditionError, mod.name) { mod.send(:charge, -5) }
+      end
+    end
+  ensure
+    %w[
+      SignedBareSigFirst SignedBareTrustmarkFirst SignedNamedSigFirst
+      SignedNamedTrustmarkFirst UnsignedBare UnsignedNamed
+    ].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    File.delete(path) if path && File.exist?(path)
+  end
+
+  def test_runtime_only_signed_and_unsigned_module_function_keeps_the_public_contract
+    path = File.join(Dir.tmpdir, "trustmark_runtime_only_module_function_sig.rb")
+    File.write(path, <<~RUBY)
+      module SignedBareSigFirst
+        extend T::Sig
+        extend Trustmark
+        module_function
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+      end
+
+      module SignedBareTrustmarkFirst
+        extend Trustmark
+        extend T::Sig
+        module_function
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+      end
+
+      module SignedNamedSigFirst
+        extend T::Sig
+        extend Trustmark
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+        module_function :charge
+      end
+
+      module SignedNamedTrustmarkFirst
+        extend Trustmark
+        extend T::Sig
+        contract { requires { |cents| cents > 0 } }
+        sig { params(cents: Integer).returns(Integer) }
+        def charge(cents) = cents
+        module_function :charge
+      end
+
+      module UnsignedBare
+        extend Trustmark
+        module_function
+        contract { requires { |cents| cents > 0 } }
+        def charge(cents) = cents
+      end
+
+      module UnsignedNamed
+        extend Trustmark
+        contract { requires { |cents| cents > 0 } }
+        def charge(cents) = cents
+        module_function :charge
+      end
+    RUBY
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      require "sorbet-runtime"
+      Trustmark.enable!
+      load ARGV.fetch(0)
+      [
+        SignedBareSigFirst,
+        SignedBareTrustmarkFirst,
+        SignedNamedSigFirst,
+        SignedNamedTrustmarkFirst,
+        UnsignedBare,
+        UnsignedNamed
+      ].each do |mod|
+        begin
+          mod.charge(-5)
+          raise "#{mod}: missing first precondition"
+        rescue Trustmark::PreconditionError
+        end
+        raise "#{mod}: valid call failed" unless mod.charge(5) == 5
+        begin
+          mod.charge(-5)
+          raise "#{mod}: missing later precondition"
+        rescue Trustmark::PreconditionError
+        end
+        raise "#{mod}: instance copy is not private" unless mod.private_method_defined?(:charge)
+        next unless mod.name.start_with?("Signed")
+
+        begin
+          mod.charge(5.0)
+          raise "#{mod}: missing TypeError"
+        rescue TypeError
+        end
+        begin
+          mod.send(:charge, -5)
+          raise "#{mod}: private copy dropped the contract"
+        rescue Trustmark::PreconditionError
+        end
+      end
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script, path)
+    assert status.success?, output
+  ensure
+    File.delete(path) if path && File.exist?(path)
   end
 
   def test_unsigned_prepend_before_the_definition_keeps_a_valid_call

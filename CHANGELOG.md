@@ -29,7 +29,9 @@
 - Trustmark only wraps a method that has a contract on that owner. A signed
   or unsigned override with no contract keeps its own body and its Sorbet
   check. A user-defined singleton method is left unchanged when a private
-  instance method of the same name has a contract.
+  instance method of the same name has a contract. A bare `module_function`
+  keeps the contract on the public module method when that method also has a
+  Sorbet `sig`.
 - A wrapper proc keeps only the current implementation.
 - A pending contract attaches to the next method added on that owner, including
   an alias or `define_method`. A pending contract followed by a singleton

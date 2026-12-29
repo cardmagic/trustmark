@@ -569,12 +569,17 @@ module Trustmark
     end
 
     def wrap_module_function(owner, name)
-      return unless module_function_copy?(owner, name)
+      return unless module_function_copy?(owner, name) || singleton_contract_wrapper?(owner, name)
 
       definition = (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
       return unless definition
 
       apply_module_function(owner, name)
+    end
+
+    def singleton_contract_wrapper?(owner, name)
+      state = owner.singleton_class.instance_variable_get(:@trustmark_wrapper_state)
+      state && state[name]
     end
 
     def module_function_copy?(owner, name)
@@ -583,12 +588,14 @@ module Trustmark
 
       instance = owned_method(owner, name)
       implementation = owner_implementation(owner, name)
+      user = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
       singleton = owner.singleton_class.instance_method(name)
       return false unless instance && implementation
 
-      names = [instance.original_name, implementation.original_name]
-      locations = [instance.source_location, implementation.source_location]
-      names.include?(singleton.original_name) && locations.include?(singleton.source_location)
+      candidates = [instance, implementation, user].compact
+      candidates.any? do |method|
+        method.original_name == singleton.original_name && method.source_location == singleton.source_location
+      end
     rescue NameError
       false
     end
@@ -600,7 +607,7 @@ module Trustmark
       :apply_module_function, :alias_method?, :method_parameters, :normalize_parameters, :wrapper_header, :unused_local,
       :build_wrapper_proc, :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
-      :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?
+      :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?
     )
   end
 end
