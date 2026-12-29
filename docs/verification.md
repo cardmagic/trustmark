@@ -70,16 +70,23 @@ be literals: Integer, String, Symbol, nil, true, false, `[]`, or `{}`.
 Integer spellings such as `+3`, `-3`, `+ 3`, `- 3`, `0x10`, `0b1`, and
 `1_000` are literals. Quoted strings and quoted symbols are literals,
 including a double-quoted string that contains a newline and `%(x)`. A default may
-appear on the line after `=` or `:`. Character literals, `%s`, `%w`,
-`%i` (including empty `%w[]` and `%i[]`), rationals, imaginaries,
-interpolated strings and symbols, xstrings, regular expressions, and
-heredocs are not literals. The full gem and runtime-only mode use the
-same classifier, so they accept and reject the same defaults. A
+appear on the line after `=` or `:`. String defaults use the source file's
+encoding magic comment, including Emacs and vim forms, and they follow
+`frozen_string_literal` the same way a plain method default does. Character
+literals, `%s`, `%w`, `%W`, `%i`, and `%I` (including the empty forms
+`%w[]`, `%W[]`, `%i[]`, and `%I[]`), rationals, imaginaries, interpolated
+strings and symbols, xstrings, regular expressions, and heredocs are not
+literals. The full gem and runtime-only mode classify defaults with the same
+stdlib Ripper-based classifier, so they accept and reject the same defaults. A
 non-literal default raises `Trustmark::DeclarationError`. Rest, post-required,
 destructured, and `**nil` parameters are rejected. Contracts wrap instance
-methods and class methods (`def self.x` and methods defined in `class << self`)
-when those methods are defined, preserve normal return values, and pass the
-caller's block through unchanged.
+methods, class methods (`def self.x` and methods defined in `class << self`),
+and `module_function` methods, including named and bare `module_function`,
+when those methods are defined. A pending contract followed by
+`define_singleton_method`, or by any other singleton method that was not
+declared with `def self.x` or inside `class << self`, raises
+`Trustmark::DeclarationError` at load. Contracts preserve normal return
+values and pass the caller's block through unchanged.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
 subtyping, no automatic instrumentation of subclass overrides, no runtime

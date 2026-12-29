@@ -215,6 +215,10 @@ module Trustmark
       definition = pending || (singleton.instance_variable_get(:@trustmark_contracts) || {})[name]
       return unless definition
 
+      if pending && !MethodShape.declared_singleton_method?(singleton.instance_method(name))
+        raise DeclarationError, "Trustmark does not support singleton methods"
+      end
+
       if singleton.instance_variable_get(:@trustmark_pending)
         singleton.instance_variable_set(:@trustmark_pending, nil)
       elsif owner.instance_variable_get(:@trustmark_pending)

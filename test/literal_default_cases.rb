@@ -69,6 +69,17 @@ module LiteralDefaultCases
     { id: "empty_percent_symbols_capital", source: "%I[]" }
   ].freeze
 
+  ENCODINGS = [
+    { id: "ascii_8bit", header: "# encoding: ascii-8bit\n", encoding: "ASCII-8BIT", frozen: false },
+    { id: "us_ascii", header: "# coding: us-ascii\n", encoding: "US-ASCII", frozen: false },
+    { id: "utf_8", header: "# encoding: utf-8\n", encoding: "UTF-8", frozen: false },
+    { id: "emacs_ascii_8bit", header: "# -*- encoding: ascii-8bit -*-\n", encoding: "ASCII-8BIT", frozen: false },
+    { id: "vim_ascii_8bit", header: "# vim: set fileencoding=ascii-8bit :\n", encoding: "ASCII-8BIT", frozen: false },
+    { id: "ascii_8bit_frozen", header: "# encoding: ascii-8bit\n# frozen_string_literal: true\n", encoding: "ASCII-8BIT", frozen: true },
+    { id: "us_ascii_frozen", header: "# coding: us-ascii\n# frozen_string_literal: true\n", encoding: "US-ASCII", frozen: true },
+    { id: "utf_8_frozen", header: "# encoding: utf-8\n# frozen_string_literal: true\n", encoding: "UTF-8", frozen: true }
+  ].freeze
+
   LAYOUT = [
     { id: "spaced_minus", source: "def sample(a = - 3) = a", value: -3 },
     { id: "spaced_plus", source: "def sample(a = + 3) = a", value: 3 },
@@ -97,6 +108,9 @@ module LiteralDefaultCases
       end
       LAYOUT.each do |entry|
         table["layout/#{entry[:id]}"] = layout(dir, entry)
+      end
+      ENCODINGS.each do |entry|
+        table["encoding/#{entry[:id]}"] = encoding(dir, entry)
       end
       table
     end
@@ -169,6 +183,34 @@ module LiteralDefaultCases
     RUBY
     load path
     { "status" => "accept", "value" => Object.const_get(name).new.sample }
+  rescue Exception => error
+    { "status" => "error", "class" => error.class.name, "message" => error.message }
+  ensure
+    Object.send(:remove_const, name) if name && Object.const_defined?(name)
+  end
+
+  def encoding(dir, entry)
+    name = "LiteralDefaultEncoding#{entry[:id].split("_").map(&:capitalize).join}"
+    path = File.join(dir, "encoding_#{entry[:id]}.rb")
+    File.write(path, <<~RUBY)
+      #{entry[:header]}class #{name}
+        def plain(s = "abc") = [s.encoding.name, s.frozen?]
+        extend Trustmark
+        contract { requires { |s| true } }
+        def sample(s = "abc") = [s.encoding.name, s.frozen?]
+      end
+    RUBY
+    load path
+    receiver = Object.const_get(name).new
+    plain = receiver.plain
+    contracted = receiver.sample
+    {
+      "status" => "accept",
+      "plain" => plain,
+      "contracted" => contracted,
+      "encoding" => contracted[0],
+      "frozen" => contracted[1]
+    }
   rescue Exception => error
     { "status" => "error", "class" => error.class.name, "message" => error.message }
   ensure

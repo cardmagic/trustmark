@@ -176,8 +176,11 @@ the result; every normal return is checked. Optional `inputs` and
 `returns` validate Ruby types. A method raising an exception is not a normal
 return; its original exception propagates. `pure` is a declaration for
 verification, not a runtime security sandbox. Contract predicates should be
-pure. Runtime contracts also apply to class methods. The verifier does not
-prove optional arguments, keyword arguments, or class methods.
+pure. Runtime contracts also apply to class methods declared with `def self.x`
+or inside `class << self`, and to `module_function` methods. A pending contract
+followed by `define_singleton_method` raises `Trustmark::DeclarationError`.
+String defaults keep the source file's encoding. The verifier does not prove
+optional arguments, keyword arguments, or class methods.
 
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 

@@ -76,8 +76,10 @@
   Disabled mode still defines `contract` on the singleton class, so a
   `class << self` contract loads when checks are off. String defaults follow
   the file's `frozen_string_literal` setting, including the Emacs form.
-  Character literals, `%s`, `%w`, `%i` (including empty `%w[]` and
-  `%i[]`), rationals, and imaginaries are rejected on both load paths.
+  Character literals, `%s`, `%w`, `%W`, `%i`, and `%I` (including empty
+  `%w[]`, `%W[]`, `%i[]`, and `%I[]`), rationals, and imaginaries are
+  rejected on both load paths. String defaults use the source encoding
+  magic comment.
   Both load paths use the same runtime classifier. A pending contract on
   an alias recovers literal defaults from the original definition.
   The wrapper binds the recovered value. It does not splice default source

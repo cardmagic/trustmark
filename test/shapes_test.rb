@@ -156,6 +156,52 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
+  def test_pending_contract_rejects_a_generated_singleton_method
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_generated_singleton.rb")
+    File.write(path, generated_singleton_source("trustmark"))
+    error = assert_raises(Trustmark::DeclarationError) { load path }
+    assert_match(/does not support singleton methods/, error.message)
+  ensure
+    Object.send(:remove_const, :GeneratedSingletonContract) if Object.const_defined?(:GeneratedSingletonContract)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_pending_contract_rejects_a_generated_singleton_method
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_generated_singleton.rb")
+    File.write(path, generated_singleton_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    refute status.success?, output
+    assert_match(/does not support singleton methods/, output)
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_module_function_defaults_are_recovered
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_module_function_defaults.rb")
+    File.write(path, module_function_defaults_source("trustmark"))
+    load path
+    assert_equal 1, ModuleFunctionNamedDefault.bump
+    assert_equal 4, ModuleFunctionNamedDefault.bump(4)
+    assert_equal "k", ModuleFunctionNamedKeyword.tag
+    assert_equal 1, ModuleFunctionBareDefault.bump
+    assert_equal "k", ModuleFunctionBareKeyword.tag
+    assert_raises(Trustmark::PreconditionError) { ModuleFunctionNamedDefault.bump(-1) }
+  ensure
+    %i[ModuleFunctionNamedDefault ModuleFunctionNamedKeyword ModuleFunctionBareDefault ModuleFunctionBareKeyword].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_module_function_defaults_are_recovered
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_module_function_defaults.rb")
+    File.write(path, module_function_defaults_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   def test_class_method_and_singleton_class_method
     klass = Class.new do
       extend Trustmark
@@ -475,6 +521,62 @@ class ShapesTest < Minitest::Test
       result = checker.source(source).first
       assert_equal :unsupported, result.status, label
     end
+  end
+
+  def generated_singleton_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+      class GeneratedSingletonContract
+        extend Trustmark
+        def self.helper(name) = define_singleton_method(name) { |x| x }
+        contract { requires { |x| x > 0 } }
+        helper :generated
+        def real(x) = x
+      end
+    RUBY
+  end
+
+  def module_function_defaults_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+
+      module ModuleFunctionNamedDefault
+        extend Trustmark
+        contract { requires { |x| x >= 0 } }
+        def bump(x = 1) = x
+        module_function :bump
+      end
+
+      module ModuleFunctionNamedKeyword
+        extend Trustmark
+        contract { requires { |label:| true } }
+        def tag(label: "k") = label
+        module_function :tag
+      end
+
+      module ModuleFunctionBareDefault
+        extend Trustmark
+        module_function
+        contract { requires { |x| x >= 0 } }
+        def bump(x = 1) = x
+      end
+
+      module ModuleFunctionBareKeyword
+        extend Trustmark
+        module_function
+        contract { requires { |label:| true } }
+        def tag(label: "k") = label
+      end
+
+      raise "named" unless ModuleFunctionNamedDefault.bump == 1
+      raise "named keyword" unless ModuleFunctionNamedKeyword.tag == "k"
+      raise "bare" unless ModuleFunctionBareDefault.bump == 1
+      raise "bare keyword" unless ModuleFunctionBareKeyword.tag == "k"
+    RUBY
   end
 
   def predicate_signature_source(library)

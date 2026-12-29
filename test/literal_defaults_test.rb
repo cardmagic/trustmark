@@ -40,6 +40,23 @@ class LiteralDefaultsTest < Minitest::Test
       end
     end
 
+    %w[empty_percent_words empty_percent_symbols empty_percent_words_capital empty_percent_symbols_capital percent_words percent_symbols percent_words_capital percent_symbols_capital].each do |id|
+      %w[positional keyword].each do |shape|
+        outcome = full.fetch("#{shape}/#{id}")
+        assert_equal "reject", outcome["status"], "#{shape}/#{id}: #{outcome.inspect}"
+        assert_equal outcome, runtime.fetch("#{shape}/#{id}"), "#{shape}/#{id}"
+      end
+    end
+
+    LiteralDefaultCases::ENCODINGS.each do |entry|
+      outcome = full.fetch("encoding/#{entry[:id]}")
+      assert_equal "accept", outcome["status"], "encoding/#{entry[:id]}: #{outcome.inspect}"
+      assert_equal outcome["plain"], outcome["contracted"], "encoding/#{entry[:id]}"
+      assert_equal entry[:encoding], outcome["encoding"], "encoding/#{entry[:id]}"
+      assert_equal entry[:frozen], outcome["frozen"], "encoding/#{entry[:id]}"
+      assert_equal outcome, runtime.fetch("encoding/#{entry[:id]}"), "encoding/#{entry[:id]}"
+    end
+
     probe = full.fetch("keyword/probe")
     assert_equal "accept", probe["status"], probe.inspect
     assert_equal [2, "s", :k, nil, true, false, [], {}], probe["value"]

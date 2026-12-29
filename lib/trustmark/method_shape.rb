@@ -68,9 +68,71 @@ module Trustmark
       false
     end
 
+    def declared_singleton_method?(method)
+      frames = caller_locations(1, 64)
+      return false if frames.any? { |location| location.base_label == "define_singleton_method" }
+
+      name = method.original_name
+      return true if singleton_def_at?(method.source_location, name)
+      return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
+
+      path = method.source_location&.first
+      return false if path && File.file?(path)
+
+      frames.none? { |location| File.file?(location.path) && !location.path.include?("/lib/trustmark/") }
+    end
+
+    def singleton_def_at?(location, name)
+      path, line = location
+      return false unless path && line && File.file?(path)
+
+      require "ripper"
+      sexp = Ripper.sexp(read_source(path))
+      return false unless sexp
+
+      candidates = []
+      collect_ripper_callables(sexp, name.to_s, line, { singleton: false, owner: nil }, candidates)
+      candidates.any? { |candidate| candidate[:singleton] }
+    end
+
+    def module_function_owner?(method)
+      return false unless method.owner.singleton_class?
+
+      owner = method.owner.attached_object
+      owner.is_a?(Module) && !owner.is_a?(Class)
+    rescue TypeError
+      false
+    end
+
+    def read_source(path)
+      File.read(path, encoding: source_encoding(path))
+    end
+
+    def source_encoding(path)
+      first = nil
+      second = nil
+      File.open(path, "rb") do |file|
+        first = file.gets
+        second = file.gets
+      end
+      line = first&.start_with?("#!".b) ? second : first
+      return Encoding.default_external unless line
+
+      raw = line.b
+      name = raw[/\b(?:en)?coding\s*[:=]\s*([A-Za-z0-9._-]+)/in, 1]
+      if name.nil? && raw.match?(/\bvim?:/i) && raw.include?("set".b)
+        name = raw[/fileencoding\s*=\s*([A-Za-z0-9._-]+)/in, 1]
+      end
+      return Encoding.default_external unless name
+
+      Encoding.find(name)
+    rescue ArgumentError, Errno::ENOENT
+      Encoding.default_external
+    end
+
     def ripper_defaults(path, method)
       require "ripper"
-      source = File.read(path)
+      source = read_source(path)
       sexp = Ripper.sexp(source)
       callable = find_ripper_callable(sexp, method)
       return unless callable
@@ -95,6 +157,9 @@ module Trustmark
       candidates = []
       collect_ripper_callables(sexp, method.original_name.to_s, line, { singleton: false, owner: nil }, candidates)
       matches = candidates.select { |candidate| candidate[:singleton] == method.owner.singleton_class? }
+      if matches.empty? && module_function_owner?(method)
+        matches = candidates.reject { |candidate| candidate[:singleton] }
+      end
       owner_name = definition_owner_name(method)
       if owner_name
         named = matches.select { |candidate| owner_matches?(candidate[:owner], owner_name) }
