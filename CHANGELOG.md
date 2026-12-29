@@ -34,8 +34,8 @@
   Sorbet `sig`.
 - A wrapper proc keeps only the current implementation.
 - A pending contract attaches to the next method added on that owner, including
-  an alias or `define_method`. A pending contract followed by a singleton
-  method raises `Trustmark::DeclarationError` and does not attach to a later
+  an alias or `define_method`. A pending contract followed by a class method
+  attaches to that class method and does not attach to a later instance
   method. Signed parameter names do not collide with Trustmark locals. The
   runtime accepts Sorbet types such as `T.proc.void` and `void` returns.
 - A Sorbet `sig` on a contracted method is rejected only when a prepended
@@ -53,6 +53,41 @@
   instead of raising `NoMethodError`, and signed parameter source recovery stays
   within the enclosing class or module body. Signed definitions inside
   `class_eval` or `module_eval` strings load as plain signed contracts.
+- Runtime contracts support optional positional parameters and required or
+  optional keyword parameters when every default is a literal. Predicates see
+  the bound values, including defaults. A non-literal default raises
+  `Trustmark::DeclarationError`. Rest, post-required, destructured, and
+  `**nil` parameters are still rejected.
+- Contracts on class methods (`def self.x` and `class << self`) are enforced
+  and can sit beside a Sorbet `sig`. A class-method contract does not attach
+  to a later instance method. A class method with no contract is left
+  unchanged.
+- The verifier still proves only the required-positional Integer model.
+  Optional parameters, keyword parameters, and class methods are reported
+  unsupported rather than proved.
+- A class method and an instance method with the same name keep separate
+  contracts. Redefining either one does not reuse the other method's
+  implementation. Interpolated strings and symbols, xstrings, and regular
+  expressions are rejected as defaults. Postcondition predicates may take
+  positional parameters followed by keyword parameters.
+- The full gem and runtime-only mode accept the same literal defaults,
+  including `nil`, `true`, `false`, quoted strings, `%(x)`, quoted symbols,
+  and integer spellings such as `+3`, `-3`, `0x10`, `0b1`, and `1_000`.
+  Disabled mode still defines `contract` on the singleton class, so a
+  `class << self` contract loads when checks are off. String defaults follow
+  the file's `frozen_string_literal` setting, including the Emacs form.
+  Character literals, `%s`, `%w`, `%W`, `%i`, and `%I` (including empty
+  `%w[]`, `%W[]`, `%i[]`, and `%I[]`), rationals, and imaginaries are
+  rejected on both load paths. String defaults use the source encoding
+  magic comment.
+  Both load paths use the same runtime classifier. A pending contract on
+  an alias recovers literal defaults from the original definition.
+  The wrapper binds the recovered value. It does not splice default source
+  into generated code. A heredoc default raises
+  `Trustmark::DeclarationError`. Runtime-only default recovery uses byte
+  offsets, so non-ASCII text earlier on the line does not change a later
+  default. A keyword predicate is accepted only when the method declares
+  those keywords.
 
 ## 0.2.0
 

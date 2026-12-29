@@ -1,3 +1,4 @@
+require "fileutils"
 require "minitest/autorun"
 require_relative "tracepoint_helper"
 require "open3"
@@ -121,7 +122,7 @@ class RuntimeAdapterTest < Minitest::Test
   end
 
   def test_runtime_only_signed_redefinition_keeps_the_contract
-    path = File.join(Dir.tmpdir, "trustmark_runtime_only_redef.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_only_redef.rb")
     File.write(path, <<~RUBY)
       require "trustmark-runtime"
       require "sorbet-runtime"
@@ -150,7 +151,7 @@ class RuntimeAdapterTest < Minitest::Test
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
     assert status.success?, output
   ensure
-    File.delete(path) if path && File.exist?(path)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
   def test_signed_eval_string_is_rejected_on_both_require_paths

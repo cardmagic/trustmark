@@ -12,7 +12,8 @@ class SignedFileLoadTest < Minitest::Test
       require "trustmark"
       require "sorbet-runtime"
       require "tmpdir"
-      path = File.join(Dir.tmpdir, "trustmark_signed_file_load.rb")
+      require "fileutils"
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_file_load.rb")
       File.write(path, <<~SOURCE)
         class SignedFileLoad
           extend Trustmark
@@ -26,7 +27,7 @@ class SignedFileLoadTest < Minitest::Test
       SOURCE
       load path
       abort "signed contract returned the wrong value" unless SignedFileLoad.new.ident(1) == 1
-      File.delete(path)
+      FileUtils.remove_entry(File.dirname(path))
     RUBY
     stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-Ilib", "-e", script)
     assert status.success?, stderr

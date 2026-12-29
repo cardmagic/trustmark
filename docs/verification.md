@@ -64,14 +64,40 @@ contracted method raises `Trustmark::DeclarationError` when a prepended module
 defines that method. If the module is prepended after the method is defined,
 the error is raised on the next call. Sig types are not solver assumptions.
 
-When enabled, runtime contracts support required positional arguments only (Ruby keyword,
-optional/rest/destructured parameters are rejected). They wrap instance
-methods when defined, preserve normal return values and pass the caller's
-block through unchanged.
+When enabled, runtime contracts support required and optional positional
+arguments and required and optional keyword arguments. Optional defaults must
+be literals: Integer, String, Symbol, nil, true, false, `[]`, or `{}`.
+Integer spellings such as `+3`, `-3`, `+ 3`, `- 3`, `0x10`, `0b1`, and
+`1_000` are literals. Quoted strings and quoted symbols are literals,
+including a double-quoted string that contains a newline and `%(x)`. A default may
+appear on the line after `=` or `:`. String defaults use the source file's
+encoding magic comment, including Emacs and vim forms, and they follow
+`frozen_string_literal` the same way a plain method default does. Character
+literals, `%s`, `%w`, `%W`, `%i`, and `%I` (including the empty forms
+`%w[]`, `%W[]`, `%i[]`, and `%I[]`), rationals, imaginaries, interpolated
+strings and symbols, xstrings, regular expressions, and heredocs are not
+literals. The full gem and runtime-only mode classify defaults with the same
+stdlib Ripper-based classifier, so they accept and reject the same defaults. A
+non-literal default raises `Trustmark::DeclarationError`. Rest, post-required,
+destructured, and `**nil` parameters are rejected. Contracts wrap instance
+methods, class methods (`def self.x` and methods defined in `class << self`),
+and `module_function` methods, including named and bare `module_function`,
+when those methods are defined. A signed `module_function` keeps both the
+Sorbet check and the contract, and a literal default matches plain Ruby.
+A pending contract on `def self.x` or on a method inside `class << self`
+still loads when that declaration is written in a `class_eval` string that
+names a file. A pending contract followed by `define_singleton_method`, or
+by any other singleton method that was not declared with `def self.x` or
+inside `class << self`, raises `Trustmark::DeclarationError` at load. Contracts preserve normal return
+values and pass the caller's block through unchanged.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
-subtyping, no automatic instrumentation of subclass overrides or singleton
-methods, no runtime security boundary, no RBS/Sorbet inference or plugins yet.
+subtyping, no automatic instrumentation of subclass overrides, no runtime
+security boundary, no RBS/Sorbet inference or plugins yet.
+The verifier proves a method only when it is an instance method with required
+positional Integer parameters and a body in the Integer model. Optional
+parameters, keyword parameters, and class methods are reported unsupported.
+A proof is not a claim about general Ruby.
 A redefinition within the same owner retains its previous contract unless a
 new one is declared. An alias of a contracted method runs that same contract.
 Runtime assertions do not prove universal correctness.

@@ -168,11 +168,21 @@ TrainingCounts.new.train(8, 2)  # => 10
 TrainingCounts.new.train(-1, 2) # raises Trustmark::PreconditionError
 ```
 
-A precondition receives all positional arguments. A postcondition receives those
-same arguments followed by the result; every normal return is checked. Optional
-`inputs` and `returns` validate Ruby types. A method raising an exception is not
-a normal return; its original exception propagates. `pure` is a declaration for
-verification, not a runtime security sandbox. Contract predicates should be pure.
+A precondition receives the bound method arguments, including optional and
+keyword defaults. It may take those arguments positionally, by keyword when
+the method itself uses keywords, or with positional parameters followed by
+keyword parameters. A postcondition receives the same arguments followed by
+the result; every normal return is checked. Optional `inputs` and
+`returns` validate Ruby types. A method raising an exception is not a normal
+return; its original exception propagates. `pure` is a declaration for
+verification, not a runtime security sandbox. Contract predicates should be
+pure. Runtime contracts also apply to class methods declared with `def self.x`
+or inside `class << self`, and to `module_function` methods, including signed
+`module_function` methods with literal defaults. A pending contract on a class
+method declared in a `class_eval` string still loads. A pending contract
+followed by `define_singleton_method` raises `Trustmark::DeclarationError`.
+String defaults keep the source file's encoding. The verifier does not prove
+optional arguments, keyword arguments, or class methods.
 
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 

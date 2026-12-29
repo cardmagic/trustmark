@@ -1,0 +1,1086 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require_relative "tracepoint_helper"
+require "trustmark"
+require "sorbet-runtime"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+require "fileutils"
+
+class ShapesTest < Minitest::Test
+  def test_optional_positional_defaults_are_bound_before_predicates
+    seen = nil
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x, y| seen = [x, y]; y >= 0 }
+        ensures { |x, y, result| result == x + y }
+      end
+      def add(x, y = 2)
+        x + y
+      end
+    end
+    assert_equal 5, klass.new.add(3)
+    assert_equal [3, 2], seen
+    assert_equal 7, klass.new.add(3, 4)
+    assert_raises(Trustmark::PreconditionError) { klass.new.add(3, -1) }
+  end
+
+  def test_required_and_optional_keywords
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |name:, count:| !name.empty? && count >= 0 }
+        ensures { |name:, count:, result:| result == "#{name}:#{count}" }
+      end
+      def label(name:, count: 1)
+        "#{name}:#{count}"
+      end
+    end
+    assert_equal "a:1", klass.new.label(name: "a")
+    assert_equal "a:3", klass.new.label(name: "a", count: 3)
+    assert_raises(Trustmark::PreconditionError) { klass.new.label(name: "") }
+    assert_raises(ArgumentError) { klass.new.label }
+  end
+
+  def test_positional_predicates_see_bound_keyword_values
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |name, count| !name.empty? && count >= 0 }
+      end
+      def label(name:, count: 1)
+        "#{name}:#{count}"
+      end
+    end
+    assert_equal "a:1", klass.new.label(name: "a")
+  end
+
+  def test_non_literal_default_is_rejected
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract do
+          requires { |x| true }
+        end
+        def add(x = Object.new)
+          x
+        end
+      end
+    end
+    assert_match(/literal default/, error.message)
+  end
+
+  def test_keyword_predicates_ignore_block_parameter
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x:| x > 0 }
+        ensures { |x:, result:| result == x }
+      end
+      def run(x: 1, &blk) = x
+    end
+    assert_equal 2, klass.new.run(x: 2) { raise "unused block" }
+    assert_raises(Trustmark::PreconditionError) { klass.new.run(x: 0) {} }
+  end
+
+  def test_required_parameter_after_optional_is_rejected
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |a, b| true } }
+        def sample(a = 1, b) = [a, b]
+      end
+    end
+    assert_match(/required parameters after optional parameters/, error.message)
+  end
+
+  def test_repeated_underscore_positional_parameters_are_supported
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |first, second, b| first == second && b > 0 } }
+      def pair(_a, _a, b = 2) = b
+    end
+    assert_equal 2, klass.new.pair(1, 1)
+    assert_equal 3, klass.new.pair(1, 1, 3)
+    assert_raises(Trustmark::PreconditionError) { klass.new.pair(1, 1, 0) }
+  end
+
+  def test_pending_contract_on_alias_of_wrapped_defaulted_method_recovers_defaults
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |a| a > 0 } }
+      def add(a = 1) = a
+      contract { requires { |a| a > 0 } }
+      alias_method :copy, :add
+    end
+    assert_equal 1, klass.new.copy
+    assert_equal 4, klass.new.copy(4)
+    assert_raises(Trustmark::PreconditionError) { klass.new.copy(-1) }
+  end
+
+  def test_same_line_redefinition_is_rejected_as_ambiguous
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_same_line_default.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      class TrustmarkSameLineDefault
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        def sample(x = 1) = x; def sample(x = 2) = x
+      end
+    RUBY
+    error = assert_raises(Trustmark::DeclarationError) { load path }
+    assert_match(/cannot recover literal defaults without method source/, error.message)
+  ensure
+    Object.send(:remove_const, :TrustmarkSameLineDefault) if Object.const_defined?(:TrustmarkSameLineDefault)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_emacs_style_frozen_string_literal_magic_comment
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_emacs_frozen.rb")
+    File.write(path, <<~RUBY)
+      # -*- frozen_string_literal: true -*-
+      require "trustmark"
+      class TrustmarkEmacsFrozen
+        extend Trustmark
+        contract { requires { |value| value.frozen? } }
+        def sample(value = "hi") = value
+      end
+    RUBY
+    load path
+    assert_predicate TrustmarkEmacsFrozen.new.sample, :frozen?
+  ensure
+    Object.send(:remove_const, :TrustmarkEmacsFrozen) if Object.const_defined?(:TrustmarkEmacsFrozen)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_pending_contract_rejects_a_generated_singleton_method
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_generated_singleton.rb")
+    File.write(path, generated_singleton_source("trustmark"))
+    error = assert_raises(Trustmark::DeclarationError) { load path }
+    assert_match(/does not support singleton methods/, error.message)
+  ensure
+    Object.send(:remove_const, :GeneratedSingletonContract) if Object.const_defined?(:GeneratedSingletonContract)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_pending_contract_rejects_a_generated_singleton_method
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_generated_singleton.rb")
+    File.write(path, generated_singleton_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    refute status.success?, output
+    assert_match(/does not support singleton methods/, output)
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_module_function_defaults_are_recovered
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_module_function_defaults.rb")
+    File.write(path, module_function_defaults_source("trustmark"))
+    load path
+    assert_equal 1, ModuleFunctionNamedDefault.bump
+    assert_equal 4, ModuleFunctionNamedDefault.bump(4)
+    assert_equal "k", ModuleFunctionNamedKeyword.tag
+    assert_equal 1, ModuleFunctionBareDefault.bump
+    assert_equal "k", ModuleFunctionBareKeyword.tag
+    assert_raises(Trustmark::PreconditionError) { ModuleFunctionNamedDefault.bump(-1) }
+  ensure
+    %i[ModuleFunctionNamedDefault ModuleFunctionNamedKeyword ModuleFunctionBareDefault ModuleFunctionBareKeyword].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_module_function_defaults_are_recovered
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_module_function_defaults.rb")
+    File.write(path, module_function_defaults_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_signed_module_function_defaults_match_plain_ruby
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_module_function.rb")
+    File.write(path, signed_module_function_source("trustmark"))
+    load path
+    assert_equal "k", SignedNamedKeyword.tag
+    assert_equal "z", SignedNamedKeyword.tag(label: "z")
+    assert_equal 4, SignedNamedOptional.bump
+    assert_equal 4, SignedBareOptional.bump
+    assert_equal "k", SignedBareKeyword.tag
+    assert_raises(Trustmark::PreconditionError) { SignedNamedKeyword.tag(label: "") }
+    assert_raises(TypeError) { SignedNamedKeyword.tag(label: 1) }
+    assert_raises(Trustmark::PreconditionError) { SignedNamedOptional.bump(-1) }
+    assert_raises(TypeError) { SignedNamedOptional.bump("4") }
+    assert_raises(TypeError) { SignedBareOptional.bump("4") }
+    assert_raises(TypeError) { SignedBareKeyword.tag(label: 1) }
+  ensure
+    %i[SignedNamedKeyword SignedNamedOptional SignedBareOptional SignedBareKeyword].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_signed_module_function_defaults_match_plain_ruby
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_signed_module_function.rb")
+    File.write(path, signed_module_function_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_class_eval_string_keeps_declared_singleton_contracts
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_class_eval_singleton.rb")
+    File.write(path, class_eval_singleton_source("trustmark"))
+    load path
+    assert_equal 2, ClassEvalSelfContract.inc(2)
+    assert_raises(Trustmark::PreconditionError) { ClassEvalSelfContract.inc(-1) }
+    assert_equal 2, ClassEvalEigenContract.twice(2)
+    assert_raises(Trustmark::PreconditionError) { ClassEvalEigenContract.twice(-1) }
+    assert_equal 2, ClassEvalSignedSelf.inc(2)
+    assert_raises(Trustmark::PreconditionError) { ClassEvalSignedSelf.inc(-1) }
+    assert_raises(TypeError) { ClassEvalSignedSelf.inc("2") }
+  ensure
+    %i[ClassEvalSelfContract ClassEvalEigenContract ClassEvalSignedSelf].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_class_eval_string_keeps_declared_singleton_contracts
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_class_eval_singleton.rb")
+    File.write(path, class_eval_singleton_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_class_method_and_singleton_class_method
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x + 1 }
+      end
+      def self.inc(x)
+        x + 1
+      end
+
+      class << self
+        contract do
+          ensures { |x, result| result == x * 2 }
+        end
+        def twice(x)
+          x * 2
+        end
+      end
+    end
+    assert_equal 3, klass.inc(2)
+    assert_equal 8, klass.twice(4)
+    klass.define_singleton_method(:twice) { |x| x }
+    assert_raises(Trustmark::PostconditionError) { klass.twice(4) }
+  end
+
+  def test_eigenclass_extend_supports_a_class_method_contract
+    klass = Class.new do
+      class << self
+        extend Trustmark
+        contract do
+          requires { |x| x > 0 }
+        end
+        def only(x) = x
+      end
+    end
+    assert_equal 2, klass.only(2)
+    assert_raises(Trustmark::PreconditionError) { klass.only(0) }
+  end
+
+  def test_signed_shapes_in_both_orders_before_and_after_the_first_call
+    each_signed_shape do |klass, invoke, bad_contract, bad_type, expected|
+      assert_equal expected, invoke.call(klass)
+      assert_raises(Trustmark::PreconditionError) { bad_contract.call(klass) }
+      assert_raises(TypeError) { bad_type.call(klass) }
+      assert_equal expected, invoke.call(klass)
+      assert_raises(Trustmark::PreconditionError) { bad_contract.call(klass) }
+      assert_raises(TypeError) { bad_type.call(klass) }
+    end
+  end
+
+  def test_pending_contract_on_an_alias_recovers_the_original_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_alias_defaults.rb")
+    File.write(path, alias_defaults_source("trustmark"))
+    load path
+    assert_equal 1, AliasDefaultPositional.new.plus
+    assert_equal "k", AliasDefaultKeyword.new.tagged
+    assert_equal 2, AliasDefaultClass.bump
+  ensure
+    %i[AliasDefaultPositional AliasDefaultKeyword AliasDefaultClass].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_pending_contract_on_an_alias_recovers_the_original_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_alias_defaults.rb")
+    File.write(path, alias_defaults_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def alias_defaults_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+      class AliasDefaultPositional
+        extend Trustmark
+        def add(a = 1) = a
+        contract { requires { |a| true } }
+        alias plus add
+      end
+      class AliasDefaultKeyword
+        extend Trustmark
+        def tag(label: "k") = label
+        contract { requires { |label:| true } }
+        alias_method :tagged, :tag
+      end
+      class AliasDefaultClass
+        extend Trustmark
+        def self.inc(a = 2) = a
+        contract { requires { |a| true } }
+        class << self
+          alias bump inc
+        end
+      end
+      raise "positional" unless AliasDefaultPositional.new.plus == 1
+      raise "keyword" unless AliasDefaultKeyword.new.tagged == "k"
+      raise "class" unless AliasDefaultClass.bump == 2
+    RUBY
+  end
+
+  def test_runtime_only_signed_shapes
+    script = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_shapes.rb")
+    File.write(script, runtime_only_script)
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), script)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(script)) if script && File.directory?(File.dirname(script))
+  end
+
+  def test_same_named_instance_and_class_contracts_survive_redefinition_alias_sig_and_visibility
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_same_name_contracts.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+
+      class TrustmarkSameName
+        extend Trustmark
+        extend T::Sig
+
+        contract { requires { |x| x > 0 } }
+        sig { params(x: Integer).returns(Integer) }
+        def inc(x) = x + 1
+
+        contract { requires { |x| x < 0 } }
+        sig { params(x: Integer).returns(Integer) }
+        def self.inc(x) = x - 1
+      end
+
+      class TrustmarkSameName
+        def self.inc(x) = x - 100
+        def inc(x) = x + 100
+      end
+    RUBY
+    load path
+    klass = TrustmarkSameName
+    assert_equal(-105, klass.inc(-5))
+    assert_raises(Trustmark::PreconditionError) { klass.inc(5) }
+    assert_equal 105, klass.new.inc(5)
+    assert_raises(Trustmark::PreconditionError) { klass.new.inc(-5) }
+    assert_raises(TypeError) { klass.inc("x") }
+    assert_raises(TypeError) { klass.new.inc("x") }
+
+    klass.define_singleton_method(:inc) { |x| x - 50 }
+    assert_equal(-54, klass.inc(-4))
+    assert_raises(Trustmark::PreconditionError) { klass.inc(4) }
+
+    klass.singleton_class.class_eval { alias twice inc }
+    assert_equal(-53, klass.twice(-3))
+    assert_raises(Trustmark::PreconditionError) { klass.twice(3) }
+
+    klass.singleton_class.send(:private, :inc)
+    assert klass.singleton_class.private_method_defined?(:inc)
+    assert_raises(NoMethodError) { klass.inc(-1) }
+    assert_equal(-51, klass.send(:inc, -1))
+    assert_equal 102, klass.new.inc(2)
+  ensure
+    Object.send(:remove_const, :TrustmarkSameName) if Object.const_defined?(:TrustmarkSameName)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_same_named_class_method_redefinition
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      Trustmark.enable!
+      klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        def inc(x) = x + 1
+        contract { requires { |x| x < 0 } }
+        def self.inc(x) = x - 1
+      end
+      klass.class_eval { def self.inc(x) = :redefined }
+      raise unless klass.inc(-5) == :redefined
+      begin
+        klass.inc(5)
+        raise "class contract skipped"
+      rescue Trustmark::PreconditionError
+      end
+      klass.define_singleton_method(:inc) { |x| :again }
+      raise unless klass.inc(-2) == :again
+      raise unless klass.new.inc(2) == 3
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+  end
+
+  def test_interpolated_and_non_literal_defaults_are_rejected
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_interpolated_defaults.rb")
+    {
+      "string" => 'def greet(s = "#{PREFIX}-x") = s',
+      "rand" => 'def greet(s = "#{rand}") = s',
+      "symbol" => 'def greet(s = :"#{rand}") = s',
+      "xstring" => "def greet(s = `echo hi`) = s",
+      "regexp" => "def greet(s = /x/) = s"
+    }.each do |label, definition|
+      File.write(path, <<~RUBY)
+        require "trustmark"
+        class TrustmarkBadDefault#{label.capitalize}
+          extend Trustmark
+          contract { requires { |s| true } }
+          #{definition}
+        end
+      RUBY
+      error = assert_raises(Trustmark::DeclarationError, label) { load path }
+      assert_match(/literal default/, error.message, label)
+    end
+
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      class TrustmarkLiteralDefaults
+        extend Trustmark
+        contract { requires { |s, y| true } }
+        def greet(s = "a\\"b", y = 2) = [s, y]
+        def add x, y = 2
+          x + y
+        end
+      end
+    RUBY
+    load path
+    assert_equal ["a\"b", 2], TrustmarkLiteralDefaults.new.greet
+    assert_equal 5, TrustmarkLiteralDefaults.new.add(3)
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+    %w[String Rand Symbol Xstring Regexp].each do |suffix|
+      name = "TrustmarkBadDefault#{suffix}"
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    Object.send(:remove_const, :TrustmarkLiteralDefaults) if Object.const_defined?(:TrustmarkLiteralDefaults)
+  end
+
+  def test_mixed_keyword_postcondition_predicate
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |a, b:, result:| result == a + b }
+      end
+      def add(a, b: 1) = a + b
+    end
+    assert_equal 4, klass.new.add(3)
+    assert_raises(Trustmark::PostconditionError) do
+      klass.class_eval { def add(a, b: 1) = a }
+      klass.new.add(3)
+    end
+  end
+
+  def test_predicate_signatures_are_checked_at_declaration
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_predicate_signatures.rb")
+    File.write(path, predicate_signature_source("trustmark"))
+    load path
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_predicate_signatures_are_checked_at_declaration
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_predicate_signatures.rb")
+    File.write(path, predicate_signature_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_same_line_definitions_keep_their_own_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_same_line_defaults.rb")
+    File.write(path, same_line_defaults_source("trustmark"))
+    load path
+    assert_equal [2, 2], SameLineClassAndInstance.m(2)
+    assert_equal [2, 1], SameLineClassAndInstance.new.m(2)
+    assert_equal [:left, 2, 2], SameLineSingletonMethods.left(2)
+    assert_equal [:right, 2, 4], SameLineSingletonMethods.right(2)
+    assert_equal [2, 2], SameLineSingletonAndInstance.m(2)
+    assert_equal [2, 1], SameLineSingletonAndInstance.new.m(2)
+    assert_equal [3, 1], SameLineAlias.new.plus(3)
+    assert_equal [3, 2], SameLineAlias.bump(3)
+    assert_equal [4, 1], SameLineNamedLeft.new.m(4)
+    assert_equal [4, 2], SameLineNamedRight.new.m(4)
+  ensure
+    %i[SameLineClassAndInstance SameLineSingletonMethods SameLineSingletonAndInstance SameLineAlias SameLineNamedLeft SameLineNamedRight].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_same_line_definitions_keep_their_own_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_same_line_defaults.rb")
+    File.write(path, same_line_defaults_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_verifier_reports_new_shapes_unsupported
+    require "trustmark/verifier"
+    checker = Trustmark::Verifier::Check.new
+    {
+      "optional" => "def add(x, y = 1)\n  x + y\nend",
+      "keyword" => "def add(x:)\n  x\nend",
+      "class_method" => "def self.add(x)\n  x + 1\nend"
+    }.each do |label, method|
+      source = <<~RUBY
+        class ShapeProof
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, result| result >= x }
+            pure
+          end
+          #{method}
+        end
+      RUBY
+      result = checker.source(source).first
+      assert_equal :unsupported, result.status, label
+    end
+  end
+
+  def generated_singleton_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+      class GeneratedSingletonContract
+        extend Trustmark
+        def self.helper(name) = define_singleton_method(name) { |x| x }
+        contract { requires { |x| x > 0 } }
+        helper :generated
+        def real(x) = x
+      end
+    RUBY
+  end
+
+  def module_function_defaults_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+
+      module ModuleFunctionNamedDefault
+        extend Trustmark
+        contract { requires { |x| x >= 0 } }
+        def bump(x = 1) = x
+        module_function :bump
+      end
+
+      module ModuleFunctionNamedKeyword
+        extend Trustmark
+        contract { requires { |label:| true } }
+        def tag(label: "k") = label
+        module_function :tag
+      end
+
+      module ModuleFunctionBareDefault
+        extend Trustmark
+        module_function
+        contract { requires { |x| x >= 0 } }
+        def bump(x = 1) = x
+      end
+
+      module ModuleFunctionBareKeyword
+        extend Trustmark
+        module_function
+        contract { requires { |label:| true } }
+        def tag(label: "k") = label
+      end
+
+      raise "named" unless ModuleFunctionNamedDefault.bump == 1
+      raise "named keyword" unless ModuleFunctionNamedKeyword.tag == "k"
+      raise "bare" unless ModuleFunctionBareDefault.bump == 1
+      raise "bare keyword" unless ModuleFunctionBareKeyword.tag == "k"
+    RUBY
+  end
+
+  def signed_module_function_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      require "sorbet-runtime"
+      #{enable}
+
+      module SignedNamedKeyword
+        extend Trustmark
+        extend T::Sig
+        sig { params(label: String).returns(String) }
+        contract { requires { |label:| !label.empty? } }
+        def tag(label: "k") = label
+        module_function :tag
+      end
+
+      module SignedNamedOptional
+        extend Trustmark
+        extend T::Sig
+        sig { params(x: Integer).returns(Integer) }
+        contract { requires { |x| x > 0 } }
+        def bump(x = 4) = x
+        module_function :bump
+      end
+
+      module SignedBareOptional
+        extend Trustmark
+        extend T::Sig
+        module_function
+        sig { params(x: Integer).returns(Integer) }
+        contract { requires { |x| x > 0 } }
+        def bump(x = 4) = x
+      end
+
+      module SignedBareKeyword
+        extend Trustmark
+        extend T::Sig
+        module_function
+        sig { params(label: String).returns(String) }
+        contract { requires { |label:| !label.empty? } }
+        def tag(label: "k") = label
+      end
+
+      raise "named keyword" unless SignedNamedKeyword.tag == "k"
+      raise "named optional" unless SignedNamedOptional.bump == 4
+      raise "bare optional" unless SignedBareOptional.bump == 4
+      raise "bare keyword" unless SignedBareKeyword.tag == "k"
+      begin
+        SignedNamedKeyword.tag(label: "")
+        raise "contract skipped"
+      rescue Trustmark::PreconditionError
+      end
+      begin
+        SignedNamedKeyword.tag(label: 1)
+        raise "sig skipped"
+      rescue TypeError
+      end
+      begin
+        SignedBareOptional.bump("4")
+        raise "bare sig skipped"
+      rescue TypeError
+      end
+      begin
+        SignedBareKeyword.tag(label: 1)
+        raise "bare keyword sig skipped"
+      rescue TypeError
+      end
+    RUBY
+  end
+
+  def class_eval_singleton_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    sorbet = library == "trustmark-runtime" ? "require \"sorbet-runtime\"" : "require \"sorbet-runtime\""
+    <<~OUTER
+      require #{library.inspect}
+      #{sorbet}
+      #{enable}
+
+      class ClassEvalSelfContract
+        extend Trustmark
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          contract { requires { |x| x > 0 } }
+          def self.inc(x) = x
+        RUBY
+      end
+
+      class ClassEvalEigenContract
+        extend Trustmark
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          class << self
+            contract { requires { |x| x > 0 } }
+            def twice(x) = x
+          end
+        RUBY
+      end
+
+      class ClassEvalSignedSelf
+        extend Trustmark
+        extend T::Sig
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          sig { params(x: Integer).returns(Integer) }
+          contract { requires { |x| x > 0 } }
+          def self.inc(x) = x
+        RUBY
+      end
+
+      raise "self" unless ClassEvalSelfContract.inc(2) == 2
+      raise "eigen" unless ClassEvalEigenContract.twice(2) == 2
+      raise "signed" unless ClassEvalSignedSelf.inc(2) == 2
+      begin
+        ClassEvalSelfContract.inc(-1)
+        raise "self contract skipped"
+      rescue Trustmark::PreconditionError
+      end
+      begin
+        ClassEvalSignedSelf.inc("2")
+        raise "sig skipped"
+      rescue TypeError
+      end
+    OUTER
+  end
+
+  def predicate_signature_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+
+      def accept(label)
+        yield
+      rescue Exception => error
+        raise "\#{label}: \#{error.class}: \#{error.message}"
+      end
+
+      def reject(label)
+        yield
+        raise "\#{label}: accepted"
+      rescue Trustmark::DeclarationError
+      end
+
+      accept("positional requires without keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a| a == 1 } }
+          def m(a) = a
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 1
+      end
+
+      accept("positional result without keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a, result| result == a } }
+          def m(a) = a
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 1
+      end
+
+      reject("keyword requires without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |a:| a == 1 } }
+          def m(a) = a
+        end
+      end
+
+      reject("keyword result without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { ensures { |a:, result:| result == a } }
+          def m(a) = a
+        end
+      end
+
+      reject("mixed requires without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |a, result:| a == 1 } }
+          def m(a) = a
+        end
+      end
+
+      reject("mixed result without keywords") do
+        Class.new do
+          extend Trustmark
+          contract { ensures { |a, result:| result > 0 } }
+          def m(a) = a
+        end
+      end
+
+      accept("positional requires with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a, b| a + b == 2 } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      accept("positional result with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a, b, result| result == a + b } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      accept("keyword requires with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a:, b:| a + b == 2 } }
+          def m(a:, b: 1) = a + b
+        end
+        raise klass.new.m(a: 1).inspect unless klass.new.m(a: 1) == 2
+      end
+
+      accept("keyword result with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a:, b:, result:| result == a + b } }
+          def m(a:, b: 1) = a + b
+        end
+        raise klass.new.m(a: 1).inspect unless klass.new.m(a: 1) == 2
+      end
+
+      accept("mixed requires with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { requires { |a, b:| a + b == 2 } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      accept("mixed result with keywords") do
+        klass = Class.new do
+          extend Trustmark
+          contract { ensures { |a, b:, result:| result == a + b } }
+          def m(a, b: 1) = a + b
+        end
+        raise klass.new.m(1).inspect unless klass.new.m(1) == 2
+      end
+
+      reject("keyword requires with the wrong names") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |a:| a == 1 } }
+          def m(a, b: 1) = a + b
+        end
+      end
+
+      reject("mixed result missing a method keyword") do
+        Class.new do
+          extend Trustmark
+          contract { ensures { |a, result:| result > 0 } }
+          def m(a, b: 1) = a + b
+        end
+      end
+    RUBY
+  end
+
+  def same_line_defaults_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+
+      class SameLineClassAndInstance
+        extend Trustmark
+        contract { requires { |a, b| true } }
+        def self.m(a, b = 2) = [a, b]; def m(a, b = 1) = [a, b]
+      end
+
+      class SameLineSingletonMethods
+        extend Trustmark
+        class << self
+          contract { requires { |a, b| true } }
+          def left(a, b = 2) = [:left, a, b]; def right(a, b = 4) = [:right, a, b]
+        end
+      end
+
+      class SameLineSingletonAndInstance
+        extend Trustmark
+        class << self; contract { requires { |a, b| true } }; def m(a, b = 2) = [a, b]; end; contract { requires { |a, b| true } }; def m(a, b = 1) = [a, b]
+      end
+
+      class SameLineAlias
+        extend Trustmark
+        class << self; def add(a, b = 2) = [a, b]; end; def add(a, b = 1) = [a, b]
+        contract { requires { |a, b| true } }
+        alias plus add
+        class << self
+          contract { requires { |a, b| true } }
+          alias bump add
+        end
+      end
+
+      raise "class" unless SameLineClassAndInstance.m(2) == [2, 2]
+      raise "instance" unless SameLineClassAndInstance.new.m(2) == [2, 1]
+      raise "left" unless SameLineSingletonMethods.left(2) == [:left, 2, 2]
+      raise "right" unless SameLineSingletonMethods.right(2) == [:right, 2, 4]
+      raise "singleton" unless SameLineSingletonAndInstance.m(2) == [2, 2]
+      raise "singleton instance" unless SameLineSingletonAndInstance.new.m(2) == [2, 1]
+      raise "alias" unless SameLineAlias.new.plus(3) == [3, 1]
+      raise "alias class" unless SameLineAlias.bump(3) == [3, 2]
+
+      class SameLineNamedLeft; extend Trustmark; contract { requires { |a, b| true } }; def m(a, b = 1) = [a, b]; end; class SameLineNamedRight; extend Trustmark; contract { requires { |a, b| true } }; def m(a, b = 2) = [a, b]; end
+      raise "named left" unless SameLineNamedLeft.new.m(4) == [4, 1]
+      raise "named right" unless SameLineNamedRight.new.m(4) == [4, 2]
+    RUBY
+  end
+
+  private
+
+  def each_signed_shape
+    [true, false].product([true, false]).each do |trustmark_first, sig_first|
+      yield load_signed(:optional, trustmark_first, sig_first),
+        ->(klass) { klass.new.add(3) },
+        ->(klass) { klass.new.add(-1) },
+        ->(klass) { klass.new.add("3") },
+        5
+      yield load_signed(:keywords, trustmark_first, sig_first),
+        ->(klass) { klass.new.label(name: "a") },
+        ->(klass) { klass.new.label(name: "") },
+        ->(klass) { klass.new.label(name: 1) },
+        "a:1"
+      yield load_signed(:class_method, trustmark_first, sig_first),
+        ->(klass) { klass.inc(2) },
+        ->(klass) { klass.inc(-1) },
+        ->(klass) { klass.inc("2") },
+        3
+    end
+  end
+
+  def load_signed(shape, trustmark_first, sig_first)
+    @signed_serial = (@signed_serial || 0) + 1
+    name = "TrustmarkSigned#{shape}#{@signed_serial}"
+    extends = if trustmark_first
+      "extend Trustmark\n  extend T::Sig"
+    else
+      "extend T::Sig\n  extend Trustmark"
+    end
+    declaration = case shape
+    when :optional
+      ["sig { params(x: Integer, y: Integer).returns(Integer) }", "contract { requires { |x, y| x > 0 && y >= 0 } }", "def add(x, y = 2) = x + y"]
+    when :keywords
+      ["sig { params(name: String, count: Integer).returns(String) }", "contract { requires { |name, count| !name.empty? && count >= 0 } }", "def label(name:, count: 1) = \"\#{name}:\#{count}\""]
+    else
+      ["sig { params(x: Integer).returns(Integer) }", "contract { requires { |x| x > 0 } }", "def self.inc(x) = x + 1"]
+    end
+    ordered = sig_first ? [declaration[0], declaration[1], declaration[2]] : [declaration[1], declaration[0], declaration[2]]
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_#{name}.rb")
+    File.write(path, "class #{name}\n  #{extends}\n  #{ordered.join("\n  ")}\nend\n")
+    load path
+    (@signed_paths ||= []) << path
+    Object.const_get(name)
+  end
+
+  def teardown
+    Array(@signed_paths).each { |path| FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path)) }
+  end
+
+  def runtime_only_script
+    <<~'RUBY'
+      require "trustmark/runtime"
+      require "sorbet-runtime"
+      Trustmark.enable!
+
+      [true, false].product([true, false]).each do |trustmark_first, sig_first|
+        optional = Class.new do
+          trustmark_first ? extend(Trustmark) : extend(T::Sig)
+          trustmark_first ? extend(T::Sig) : extend(Trustmark)
+          if sig_first
+            sig { params(x: Integer, y: Integer).returns(Integer) }
+            contract { requires { |x, y| x > 0 && y >= 0 } }
+          else
+            contract { requires { |x, y| x > 0 && y >= 0 } }
+            sig { params(x: Integer, y: Integer).returns(Integer) }
+          end
+          def add(x, y = 2) = x + y
+        end
+        raise optional.new.add(3).inspect unless optional.new.add(3) == 5
+        begin
+          optional.new.add(-1)
+          raise "optional contract skipped"
+        rescue Trustmark::PreconditionError
+        end
+        begin
+          optional.new.add("3")
+          raise "optional sig skipped"
+        rescue TypeError
+        end
+        raise optional.new.add(3).inspect unless optional.new.add(3) == 5
+
+        keywords = Class.new do
+          trustmark_first ? extend(Trustmark) : extend(T::Sig)
+          trustmark_first ? extend(T::Sig) : extend(Trustmark)
+          if sig_first
+            sig { params(name: String, count: Integer).returns(String) }
+            contract { requires { |name:, count:| !name.empty? && count >= 0 } }
+          else
+            contract { requires { |name:, count:| !name.empty? && count >= 0 } }
+            sig { params(name: String, count: Integer).returns(String) }
+          end
+          def label(name:, count: 1) = "#{name}:#{count}"
+        end
+        raise keywords.new.label(name: "a").inspect unless keywords.new.label(name: "a") == "a:1"
+        begin
+          keywords.new.label(name: "")
+          raise "keyword contract skipped"
+        rescue Trustmark::PreconditionError
+        end
+        begin
+          keywords.new.label(name: 1)
+          raise "keyword sig skipped"
+        rescue TypeError
+        end
+
+        klass = Class.new do
+          trustmark_first ? extend(Trustmark) : extend(T::Sig)
+          trustmark_first ? extend(T::Sig) : extend(Trustmark)
+          if sig_first
+            sig { params(x: Integer).returns(Integer) }
+            contract { requires { |x| x > 0 } }
+          else
+            contract { requires { |x| x > 0 } }
+            sig { params(x: Integer).returns(Integer) }
+          end
+          def self.inc(x) = x + 1
+        end
+        raise klass.inc(2).inspect unless klass.inc(2) == 3
+        begin
+          klass.inc(-1)
+          raise "class method contract skipped"
+        rescue Trustmark::PreconditionError
+        end
+        begin
+          klass.inc("2")
+          raise "class method sig skipped"
+        rescue TypeError
+        end
+        raise klass.inc(2).inspect unless klass.inc(2) == 3
+      end
+    RUBY
+  end
+end

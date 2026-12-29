@@ -116,18 +116,16 @@ class RuntimeTest < Minitest::Test
     assert_raises(Trustmark::DeclarationError) { klass.new.bad(1, 2) }
   end
 
-  def test_singleton_declaration_fails_without_poisoning_next_method
+  def test_class_method_contract_does_not_attach_to_the_next_instance_method
     klass = Class.new { extend Trustmark }
-    assert_raises(Trustmark::DeclarationError) do
-      klass.class_eval do
-        contract do
-          ensures { |result| result == 1 }
-        end
-        def self.bad = 0
+    klass.class_eval do
+      contract do
+        ensures { |result| result == 1 }
       end
+      def self.bad = 0
+      def normal = 2
     end
-    assert_raises(Trustmark::DeclarationError) { klass.bad }
-    klass.class_eval { def normal = 2 }
+    assert_raises(Trustmark::PostconditionError) { klass.bad }
     assert_equal 2, klass.new.normal
     assert_empty klass.trustmark_contracts
   end

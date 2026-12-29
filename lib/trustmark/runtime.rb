@@ -9,6 +9,7 @@ module Trustmark
 end
 
 require_relative "sorbet_adapter"
+require_relative "method_shape"
 require_relative "internal"
 
 # Runtime contracts for methods. Formal proof is a separate, optional check.
@@ -64,8 +65,17 @@ module Trustmark
     end
 
     def validate!(parameters)
-      unless parameters.all? { |kind, _| kind == :req }
-        raise DeclarationError, "Trustmark supports required positional parameters only"
+      positional = parameters.select { |kind, _| [:req, :opt].include?(kind) }.map(&:first)
+      seen_optional = false
+      positional.each do |kind|
+        seen_optional = true if kind == :opt
+        if seen_optional && kind == :req
+          raise DeclarationError, "Trustmark does not support required parameters after optional parameters"
+        end
+      end
+      supported = parameters.all? { |kind, name| [:req, :opt, :keyreq, :key].include?(kind) && name }
+      unless supported
+        raise DeclarationError, "Trustmark supports required and optional positional parameters and keyword parameters"
       end
 
       names = parameters.map(&:last)
@@ -73,13 +83,39 @@ module Trustmark
         raise DeclarationError, "inputs must match method parameter names and order"
       end
 
-      [[preconditions, names.length], [postconditions, names.length + 1]].each do |predicates, count|
-        predicates.each do |predicate|
-          unless predicate.parameters.length == count &&
-              predicate.parameters.all? { |kind, _| [:req, :opt].include?(kind) }
-            raise DeclarationError, "contract predicate must take exactly #{count} positional arguments"
-          end
+      preconditions.each { |predicate| validate_predicate!(predicate, parameters, false) }
+      postconditions.each { |predicate| validate_predicate!(predicate, parameters, true) }
+    end
+
+    def validate_predicate!(predicate, parameters, postcondition)
+      names = parameters.map(&:last)
+      kinds = predicate.parameters
+      if kinds.all? { |kind, _| [:req, :opt].include?(kind) }
+        count = names.length + (postcondition ? 1 : 0)
+        unless kinds.length == count
+          raise DeclarationError, "contract predicate must take exactly #{count} positional arguments"
         end
+        return
+      end
+
+      expected = names + (postcondition ? [:result] : [])
+      keys = kinds.map(&:last)
+      method_keywords = parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
+      if kinds.all? { |kind, _| [:key, :keyreq].include?(kind) }
+        unless method_keywords && keys == expected
+          raise DeclarationError, "contract predicate must take the method parameters"
+        end
+        return
+      end
+
+      positional = parameters.select { |kind, _| [:req, :opt].include?(kind) }.map(&:last)
+      keywords = parameters.select { |kind, _| [:key, :keyreq].include?(kind) }.map(&:last)
+      keywords << :result if postcondition
+      predicate_positionals = kinds.select { |kind, _| [:req, :opt].include?(kind) }.map(&:last)
+      predicate_keywords = kinds.select { |kind, _| [:key, :keyreq].include?(kind) }.map(&:last)
+      mixed = kinds.all? { |kind, _| [:req, :opt, :key, :keyreq].include?(kind) }
+      unless method_keywords && mixed && predicate_positionals == positional && predicate_keywords == keywords
+        raise DeclarationError, "contract predicate must take the method parameters"
       end
     end
 
@@ -103,6 +139,62 @@ module Trustmark
           raise PostconditionError, "#{name}: postcondition #{index + 1} failed"
         end
       end
+    end
+
+    def check_before_shaped(receiver, name, args, parameters)
+      input_types&.values&.zip(args)&.each_with_index do |(type, value), index|
+        raise PreconditionError, "#{name}: input #{index + 1} must be #{type}" unless type === value
+      end
+      preconditions.each_with_index do |predicate, index|
+        unless invoke_precondition(receiver, predicate, args, parameters)
+          raise PreconditionError, "#{name}: precondition #{index + 1} failed"
+        end
+      end
+    end
+
+    def check_after_shaped(receiver, name, args, result, parameters)
+      if return_type && !(return_type === result)
+        raise PostconditionError, "#{name}: result must be #{return_type}"
+      end
+      postconditions.each_with_index do |predicate, index|
+        unless invoke_postcondition(receiver, predicate, args, parameters, result)
+          raise PostconditionError, "#{name}: postcondition #{index + 1} failed"
+        end
+      end
+    end
+
+    def invoke_precondition(receiver, predicate, args, parameters)
+      invoke_shaped_predicate(receiver, predicate, args, parameters, false, nil)
+    end
+
+    def invoke_postcondition(receiver, predicate, args, parameters, result)
+      invoke_shaped_predicate(receiver, predicate, args, parameters, true, result)
+    end
+
+    def invoke_shaped_predicate(receiver, predicate, args, parameters, postcondition, result)
+      visible = parameters.reject { |kind, _| kind == :block }
+      if predicate.parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
+        names = visible.map(&:last)
+        values = names.zip(args).to_h
+        if keyword_predicate?(predicate)
+          values[:result] = result if postcondition
+          receiver.instance_exec(**values, &predicate)
+        else
+          positional = visible.select { |kind, _| [:req, :opt].include?(kind) }.map { |_, name| values[name] }
+          keywords = visible.select { |kind, _| [:key, :keyreq].include?(kind) }.to_h { |_, name| [name, values[name]] }
+          keywords[:result] = result if postcondition
+          receiver.instance_exec(*positional, **keywords, &predicate)
+        end
+      elsif postcondition
+        receiver.instance_exec(*args, result, &predicate)
+      else
+        receiver.instance_exec(*args, &predicate)
+      end
+    end
+
+    def keyword_predicate?(predicate)
+      parameters = predicate.parameters
+      parameters.any? && parameters.all? { |kind, _| [:key, :keyreq].include?(kind) }
     end
   end
 
@@ -136,6 +228,13 @@ module Trustmark
   module DisabledDSL
     EMPTY_CONTRACTS = {}.freeze
 
+    def self.extended(base)
+      return if base.singleton_class?
+
+      singleton = base.singleton_class
+      singleton.extend(Trustmark) unless singleton.instance_variable_defined?(:@trustmark_mode_selected)
+    end
+
     # Do not evaluate the declaration or install method-definition hooks.
     def contract(&definition)
       nil
@@ -167,9 +266,28 @@ module Trustmark
           end
           super
         end
+
+        def singleton_method_added(name)
+          unless instance_variable_get(:@trustmark_wrapping) || instance_variable_get(:@trustmark_resolving_sig)
+            singleton = singleton_class
+            unless singleton.instance_variable_get(:@trustmark_wrapping) || singleton.instance_variable_get(:@trustmark_resolving_sig)
+              pending = instance_variable_get(:@trustmark_pending) || singleton.instance_variable_get(:@trustmark_pending)
+              contracts = singleton.instance_variable_get(:@trustmark_contracts) || {}
+              if pending || contracts[name]
+                Trustmark::Internal.remember_redefined_method(singleton, name)
+                Trustmark::Internal.remember_signature(singleton, name)
+                Trustmark::Internal.restore_redefined_method(singleton, name)
+                Trustmark::Internal.remember_user_method(singleton, name)
+                Trustmark::Internal.reject_pending_signed_prepend!(singleton, name)
+              end
+            end
+          end
+          super
+        end
       end
       base.singleton_class.prepend(hook)
       Internal.attach(base)
+      Internal.prepare_class_methods(base)
     end
 
     def extend(*modules)
@@ -198,8 +316,8 @@ module Trustmark
 
     private
 
-    # Refuse a contracted singleton method explicitly, rather than accidentally
-    # binding the declaration to a subsequent instance method.
+    # Class methods (`def self.x` and `class << self`) receive a pending
+    # contract. A singleton method with no contract is left unchanged.
     def singleton_method_added(name)
       super
       Internal.on_singleton_method_added(self, name)
