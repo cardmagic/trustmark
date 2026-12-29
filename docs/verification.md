@@ -31,6 +31,8 @@ postcondition with the method body substituted for the result. Unsatisfiable
 violation query yields PROVED; satisfiable yields COUNTEREXAMPLE with model.
 Unsatisfiable preconditions yield VACUOUS. All other results fail the CLI.
 
+See [CLI verification results](cli-results.md) for each result kind with real output and exit statuses.
+
 A PROVED result is an implication, not an unconditional guarantee: declared
 input types and `requires` predicates imply the `ensures` predicates in the
 modeled semantics. It does not establish callers' preconditions, nor does it
