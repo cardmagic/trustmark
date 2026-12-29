@@ -1,14 +1,13 @@
-# First release checklist
+# Release
 
-The v0.1.0 release candidate is maintained in `cardmagic/trustmark`. The source repository and RubyGems publication are separate: pushing source alone does not publish the gem.
+RubyGems publication is separate from source pushes. A pushed `vX.Y.Z` tag triggers `.github/workflows/publish.yml`: it runs the reusable CI matrix, checks that the tagged commit is on `main` and the tested gem name and version match the tag, then publishes that artifact via RubyGems Trusted Publishing. No static RubyGems API key is used.
 
-1. Run `bundle exec rake`, `bash script/package-smoke.sh`, and `actionlint`. Confirm `trustmark` name is still available through RubyGems before publication.
-2. Create the public repository, enable private vulnerability reporting, set `main` protection, and publish the reviewed commit. Require CI on main. Check actual GitHub-hosted CI passes for Ruby 3.3/3.4/4.0/4.1.
-3. Create a restricted GitHub environment named `rubygems-release` with required maintainer review and only the `main` branch allowed. Configure a pending trusted publisher for gem `trustmark` on RubyGems with the exact owner/repository, workflow `publish.yml` and environment `rubygems-release`. Set `RUBYGEMS_OWNER_ID` repository variable to the numeric RubyGems owner ID (not an API token). See [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/).
-4. Manually run Publish to RubyGems from main, supplying exact version `0.1.0`. It reruns the reusable CI tests and package smoke, then publishes the identical tested Ruby 4.0-built artifact only after environment approval. No static API key is used. Protect and review the workflow and pinned action commits before approving.
-5. Verify the RubyGems version, clean consumer install, runtime without Z3 and CLI with Z3. Create the signed `v0.1.0` tag and GitHub release for the exact published commit. If published code has an issue, publish a corrected version rather than rewriting history.
+Before the first release, configure a pending publisher for `trustmark` on RubyGems for `cardmagic/trustmark`, workflow `publish.yml`, environment `rubygems-release`; set the non-secret `RUBYGEMS_OWNER_ID` GitHub environment variable to the RubyGems owner ID. Restrict the environment and protect release tags. Verify the publisher configuration and hosted CI before pushing a release tag. A tag is a publication request; do not reuse a published version.
 
-An actual OIDC release and hosted Linux CI cannot be verified until the repository and pending publisher exist. Do not present a local green build as published or claim proof of arbitrary Ruby.
+1. Update the version and changelog, run `bundle exec rake`, `bash script/package-smoke.sh`, and `actionlint`, and merge the reviewed changes to `main`.
+2. Tag the reviewed main commit as `vX.Y.Z` matching the gem version and push the tag. Monitor the publish workflow and verify the version on RubyGems. If publication fails, inspect the run before retrying; RubyGems versions cannot be overwritten.
+
+The OIDC release path has not been verified until a real publication succeeds. Do not present a local green build as published or claim proof of arbitrary Ruby.
 
 ## Local validation evidence
 

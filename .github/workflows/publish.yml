@@ -1,11 +1,8 @@
 name: Publish to RubyGems
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Exact version to publish, e.g. 0.1.0
-        required: true
-        type: string
+  push:
+    tags:
+      - "v*"
 permissions:
   contents: read
 concurrency:
@@ -13,10 +10,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   test:
-    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci.yml
   publish:
-    if: github.ref == 'refs/heads/main'
     needs: test
     runs-on: ubuntu-latest
     environment: rubygems-release
@@ -24,6 +19,12 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
         with:
           ruby-version: '4.0'
@@ -32,9 +33,9 @@ jobs:
           name: tested-gem
       - name: Verify tested artifact and requested version
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          ruby -rrubygems/package -e 'files = Dir["*.gem"]; abort "expected exactly one artifact" unless files.size == 1; spec = Gem::Package.new(files.first).spec; abort "wrong gem/version" unless spec.name == "trustmark" && spec.version.to_s == ENV.fetch("RELEASE_VERSION")'
+          ruby -rrubygems/package -e 'tag = ENV.fetch("RELEASE_TAG"); abort "expected vX.Y.Z tag" unless tag.match?(/\Av[0-9]+\.[0-9]+\.[0-9]+\z/); files = Dir["*.gem"]; abort "expected exactly one artifact" unless files.size == 1; spec = Gem::Package.new(files.first).spec; abort "wrong gem/version" unless spec.name == "trustmark" && spec.version.to_s == tag.delete_prefix("v")'
       - uses: rubygems/configure-rubygems-credentials@44354d1a44d128dcb972f40e303d154df1d01577
         with:
           owner: ${{ vars.RUBYGEMS_OWNER_ID }}
