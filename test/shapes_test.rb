@@ -351,8 +351,10 @@ class ShapesTest < Minitest::Test
     assert_equal [2, 1], SameLineSingletonAndInstance.new.m(2)
     assert_equal [3, 1], SameLineAlias.new.plus(3)
     assert_equal [3, 2], SameLineAlias.bump(3)
+    assert_equal [4, 1], SameLineNamedLeft.new.m(4)
+    assert_equal [4, 2], SameLineNamedRight.new.m(4)
   ensure
-    %i[SameLineClassAndInstance SameLineSingletonMethods SameLineSingletonAndInstance SameLineAlias].each do |name|
+    %i[SameLineClassAndInstance SameLineSingletonMethods SameLineSingletonAndInstance SameLineAlias SameLineNamedLeft SameLineNamedRight].each do |name|
       Object.send(:remove_const, name) if Object.const_defined?(name)
     end
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
@@ -576,6 +578,10 @@ class ShapesTest < Minitest::Test
       raise "singleton instance" unless SameLineSingletonAndInstance.new.m(2) == [2, 1]
       raise "alias" unless SameLineAlias.new.plus(3) == [3, 1]
       raise "alias class" unless SameLineAlias.bump(3) == [3, 2]
+
+      class SameLineNamedLeft; extend Trustmark; contract { requires { |a, b| true } }; def m(a, b = 1) = [a, b]; end; class SameLineNamedRight; extend Trustmark; contract { requires { |a, b| true } }; def m(a, b = 2) = [a, b]; end
+      raise "named left" unless SameLineNamedLeft.new.m(4) == [4, 1]
+      raise "named right" unless SameLineNamedRight.new.m(4) == [4, 2]
     RUBY
   end
 

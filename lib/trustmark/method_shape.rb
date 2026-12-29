@@ -93,45 +93,74 @@ module Trustmark
       return unless path && line
 
       candidates = []
-      collect_ripper_callables(sexp, method.original_name.to_s, line, false, candidates)
+      collect_ripper_callables(sexp, method.original_name.to_s, line, { singleton: false, owner: nil }, candidates)
       matches = candidates.select { |candidate| candidate[:singleton] == method.owner.singleton_class? }
-      columns = definition_columns(method)
-      if columns
-        located = matches.select { |candidate| columns.cover?(candidate[:column]) }
-        matches = located unless located.empty?
+      owner_name = definition_owner_name(method)
+      if owner_name
+        named = matches.select { |candidate| owner_matches?(candidate[:owner], owner_name) }
+        matches = named unless named.empty?
       end
       matches.first[:params] if matches.length == 1
     end
 
-    def collect_ripper_callables(node, name, line, inside_sclass, candidates)
+    def collect_ripper_callables(node, name, line, scope, candidates)
       return unless node.is_a?(Array)
 
       if node[0] == :sclass
-        collect_ripper_callables(node[1], name, line, inside_sclass, candidates)
-        collect_ripper_callables(node[2], name, line, true, candidates)
+        collect_ripper_callables(node[1], name, line, scope, candidates)
+        collect_ripper_callables(node[2], name, line, scope.merge(singleton: true), candidates)
+        return
+      end
+
+      if node[0] == :class || node[0] == :module
+        nested = scope.merge(owner: nested_owner_name(scope[:owner], ripper_const_name(node[1])), singleton: false)
+        node.drop(1).each { |child| collect_ripper_callables(child, name, line, nested, candidates) }
         return
       end
 
       if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && node[1][2]&.first == line
         params = ripper_params(node[2])
-        candidates << { singleton: inside_sclass, column: node[1][2].last, params: params } if params
+        candidates << { singleton: scope[:singleton], owner: scope[:owner], params: params } if params
       elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && node[3][2]&.first == line
         params = ripper_params(node[4])
-        candidates << { singleton: true, column: node[3][2].last, params: params } if params
+        candidates << { singleton: true, owner: scope[:owner], params: params } if params
       end
 
-      node.each { |child| collect_ripper_callables(child, name, line, inside_sclass, candidates) }
+      node.each { |child| collect_ripper_callables(child, name, line, scope, candidates) }
     end
 
-    def definition_columns(method)
-      target = method
-      if method.original_name != method.name
-        target = method.owner.instance_method(method.original_name)
+    def nested_owner_name(parent, local)
+      return parent unless local
+      return local.delete_prefix("::") if local.include?("::") || parent.nil?
+
+      "#{parent}::#{local}"
+    end
+
+    def ripper_const_name(node)
+      return unless node.is_a?(Array)
+
+      case node[0]
+      when :var_ref, :const_ref, :top_const_ref, :const_path_ref
+        if node[0] == :const_path_ref
+          [ripper_const_name(node[1]), ripper_const_name(node[2])].compact.join("::")
+        else
+          ripper_const_name(node[1])
+        end
+      when :@const
+        node[1]
       end
-      node = RubyVM::AbstractSyntaxTree.of(target)
-      node.first_column..node.last_column
-    rescue ArgumentError, NameError
+    end
+
+    def definition_owner_name(method)
+      owner = method.owner
+      object = owner.singleton_class? ? owner.attached_object : owner
+      object.name
+    rescue TypeError
       nil
+    end
+
+    def owner_matches?(candidate, owner_name)
+      candidate == owner_name || owner_name.end_with?("::#{candidate}") || candidate&.end_with?("::#{owner_name}")
     end
 
     def ripper_params(node)
