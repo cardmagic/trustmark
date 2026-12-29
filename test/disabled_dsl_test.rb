@@ -81,12 +81,13 @@ class DisabledDslTest < Minitest::Test
     %w[trustmark trustmark-runtime].each do |library|
       [false, true].each do |enabled|
         CASES.each do |name, body|
-          status, output = run_case(library, enabled, body)
-          assert status, "#{library} enabled=#{enabled} #{name}: #{output}"
+          status, stdout, stderr = run_case(library, enabled, body)
+          detail = "#{stdout}#{stderr}"
+          assert status, "#{library} enabled=#{enabled} #{name}: #{detail}"
           if enabled && name != "singleton_without_contract"
-            assert_match(/PreconditionError/, output, "#{library} enabled #{name}: #{output}")
+            assert_match(/PreconditionError/, stdout, "#{library} enabled #{name}: #{detail}")
           else
-            assert_equal "-1", output.strip, "#{library} disabled #{name}: #{output}"
+            assert_equal "-1", stdout.strip, "#{library} disabled #{name}: #{detail}"
           end
         end
       end
@@ -106,8 +107,8 @@ class DisabledDslTest < Minitest::Test
       end
       print DslDisableAfter.call(-1)
     RUBY
-    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
-    assert status.success?, output
+    output, error, status = Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, "#{output}#{error}"
     assert_equal "-1", output
   end
 
@@ -131,8 +132,8 @@ class DisabledDslTest < Minitest::Test
           print "PreconditionError"
         end
       RUBY
-      output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
-      [status.success?, output]
+      output, error, status = Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+      [status.success?, output, error]
     end
   end
 end
