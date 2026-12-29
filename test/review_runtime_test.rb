@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require_relative "tracepoint_helper"
 require "minitest/autorun"
 require "trustmark"
 require "sorbet-runtime"
@@ -966,6 +967,52 @@ class ReviewRuntimeTest < Minitest::Test
     ensure
       File.delete(path) if path && File.exist?(path)
     end
+  end
+
+  def test_named_visibility_in_a_reopened_class_updates_the_wrapper_immediately
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def hidden(x) = x
+    end
+    klass.class_eval do
+      private :hidden
+    end
+    assert_raises(NoMethodError) { klass.new.hidden(1) }
+    assert_equal 1, klass.new.send(:hidden, 1)
+  end
+
+  def test_module_function_in_a_later_reopen_keeps_the_contract
+    mod = Module.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    mod.module_eval do
+      module_function :ident
+    end
+    assert_equal 1, mod.ident(1)
+  end
+
+  def test_signed_alias_keeps_sorbet_type_checks
+    path = File.join(Dir.tmpdir, "trustmark_signed_alias_type.rb")
+    File.write(path, <<~RUBY)
+      class SignedAliasType
+        extend Trustmark
+        extend T::Sig
+        sig { params(x: Integer).returns(Integer) }
+        def ident(x) = x
+        alias_method :copy, :ident
+      end
+    RUBY
+    load path
+    assert_raises(TypeError) { SignedAliasType.new.copy("1") }
+  ensure
+    File.delete(path) if path && File.exist?(path)
   end
 
   def test_named_visibility_changes_from_outside_update_the_wrapper

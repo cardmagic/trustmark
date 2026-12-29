@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require_relative "tracepoint_helper"
 require "minitest/autorun"
 require "trustmark/verifier"
 require "trustmark"

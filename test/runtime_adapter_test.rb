@@ -1,4 +1,5 @@
 require "minitest/autorun"
+require_relative "tracepoint_helper"
 require "open3"
 require "rbconfig"
 
@@ -150,5 +151,23 @@ class RuntimeAdapterTest < Minitest::Test
     assert status.success?, output
   ensure
     File.delete(path) if path && File.exist?(path)
+  end
+
+  def test_signed_eval_string_is_rejected_on_both_require_paths
+    script = <<~'RUBY'
+      require ARGV.fetch(0)
+      require "sorbet-runtime"
+      Trustmark.enable! if ARGV.fetch(0) == "trustmark-runtime"
+      klass = Class.new { extend Trustmark; extend T::Sig }
+      begin
+        klass.class_eval("contract { ensures { |x, result| result == x } }\nsig { params(x: Integer).returns(Integer) }\ndef ident(x) = x\n")
+        raise "signed eval string accepted"
+      rescue Trustmark::DeclarationError
+      end
+    RUBY
+    %w[trustmark trustmark-runtime].each do |feature|
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script, feature)
+      assert status.success?, output
+    end
   end
 end

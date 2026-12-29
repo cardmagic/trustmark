@@ -15,11 +15,20 @@ module Trustmark
       return unless loaded?
 
       ::T::Utils.signature_for_method(method)
+    rescue RuntimeError
+      nil
     end
 
     # Sorbet records a failed sig evaluation and refuses the next successful
     # one. A forward constant can raise on the first call and exist later, so
     # Trustmark clears that flag before retrying resolution.
+    def consume_sig_wrapper(owner, name)
+      return unless defined?(::T::Private::Methods)
+
+      key = "#{owner.object_id}##{name}"
+      ::T::Private::Methods.instance_variable_get(:@sig_wrappers)&.delete(key)
+    end
+
     def drop_sig_wrapper(owner, name)
       return unless defined?(::T::Private::Methods)
 
@@ -41,12 +50,16 @@ module Trustmark
     def signature_for_instance_method(owner, name)
       return unless loaded?
 
+      stored = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
       method = owner.instance_method(name)
       wrapper = owner.instance_variable_get(:@trustmark_wrapper_module)
       while method && wrapper && method.owner.equal?(wrapper)
         method = method.super_method
       end
-      signature = signature_for_method(method || owner.instance_method(name))
+      signature = signature_for_method(stored) if stored && stored.parameters.none? { |kind, _| kind == :rest }
+      if signature.nil? && method && method.parameters.none? { |kind, _| kind == :rest }
+        signature = signature_for_method(method)
+      end
       return signature if signature
       return unless defined?(::T::Private::Methods)
 

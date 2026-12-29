@@ -154,7 +154,10 @@ module Trustmark
       hook = Module.new do
         def method_added(name)
           unless instance_variable_get(:@trustmark_resolving_sig) || instance_variable_get(:@trustmark_aliasing) || instance_variable_get(:@trustmark_wrapping)
-            Trustmark::Internal.apply_send_visibility(self, name)
+            Trustmark::Internal.apply_default_visibility(self, name)
+            Trustmark::Internal.remember_redefined_method(self, name)
+            Trustmark::Internal.remember_signature(self, name)
+            Trustmark::Internal.restore_redefined_method(self, name)
             Trustmark::Internal.remember_user_method(self, name)
             Trustmark::Internal.remove_wrapper(self, name)
             Trustmark::Internal.reject_pending_signed_prepend!(self, name)
@@ -168,55 +171,10 @@ module Trustmark
           result
         end
 
-        def send(name, *args, **kwargs, &block)
-          if args.empty? && kwargs.empty? && block.nil? && %i[private protected public].include?(name.to_sym)
-            instance_variable_set(:@trustmark_send_visibility, name.to_sym)
-            return self
-          end
-
-          result = super
-          Trustmark::Internal.remirror_visibility_call(self, name, args)
-          result
-        end
-        alias_method :__send__, :send
-
-        def public_send(name, ...)
-          result = super
-          Trustmark::Internal.remirror_visibility_call(self, name, nil)
-          result
-        end
-
-        def class_eval(...)
-          result = super
-          Trustmark::Internal.sync_contracted_visibility(self)
-          result
-        end
-
-        def module_eval(...)
-          result = super
-          Trustmark::Internal.sync_contracted_visibility(self)
-          result
-        end
-
         def private_class_method(*names)
           result = super
           Trustmark::Internal.remirror_named_singleton(self, names)
           result
-        end
-
-        def private_method_defined?(name, inherit = true)
-          Trustmark::Internal.sync_visibility_query(self)
-          super
-        end
-
-        def public_method_defined?(name, inherit = true)
-          Trustmark::Internal.sync_visibility_query(self)
-          super
-        end
-
-        def protected_method_defined?(name, inherit = true)
-          Trustmark::Internal.sync_visibility_query(self)
-          super
         end
       end
       base.singleton_class.prepend(hook)
@@ -267,7 +225,11 @@ module Trustmark
 
     def method_added(name)
       return if @trustmark_resolving_sig
-      return if @trustmark_aliasing
+
+      if @trustmark_aliasing
+        super
+        return
+      end
 
       Internal.remove_wrapper(self, name)
       super
