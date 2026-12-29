@@ -131,6 +131,142 @@ class ShapesTest < Minitest::Test
     File.delete(script) if script && File.exist?(script)
   end
 
+  def test_same_named_instance_and_class_contracts_survive_redefinition_alias_sig_and_visibility
+    path = File.join(Dir.tmpdir, "trustmark_same_name_contracts.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+
+      class TrustmarkSameName
+        extend Trustmark
+        extend T::Sig
+
+        contract { requires { |x| x > 0 } }
+        sig { params(x: Integer).returns(Integer) }
+        def inc(x) = x + 1
+
+        contract { requires { |x| x < 0 } }
+        sig { params(x: Integer).returns(Integer) }
+        def self.inc(x) = x - 1
+      end
+
+      class TrustmarkSameName
+        def self.inc(x) = x - 100
+        def inc(x) = x + 100
+      end
+    RUBY
+    load path
+    klass = TrustmarkSameName
+    assert_equal(-105, klass.inc(-5))
+    assert_raises(Trustmark::PreconditionError) { klass.inc(5) }
+    assert_equal 105, klass.new.inc(5)
+    assert_raises(Trustmark::PreconditionError) { klass.new.inc(-5) }
+    assert_raises(TypeError) { klass.inc("x") }
+    assert_raises(TypeError) { klass.new.inc("x") }
+
+    klass.define_singleton_method(:inc) { |x| x - 50 }
+    assert_equal(-54, klass.inc(-4))
+    assert_raises(Trustmark::PreconditionError) { klass.inc(4) }
+
+    klass.singleton_class.class_eval { alias twice inc }
+    assert_equal(-53, klass.twice(-3))
+    assert_raises(Trustmark::PreconditionError) { klass.twice(3) }
+
+    klass.singleton_class.send(:private, :inc)
+    assert klass.singleton_class.private_method_defined?(:inc)
+    assert_raises(NoMethodError) { klass.inc(-1) }
+    assert_equal(-51, klass.send(:inc, -1))
+    assert_equal 102, klass.new.inc(2)
+  ensure
+    Object.send(:remove_const, :TrustmarkSameName) if Object.const_defined?(:TrustmarkSameName)
+    File.delete(path) if path && File.exist?(path)
+  end
+
+  def test_runtime_only_same_named_class_method_redefinition
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      Trustmark.enable!
+      klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        def inc(x) = x + 1
+        contract { requires { |x| x < 0 } }
+        def self.inc(x) = x - 1
+      end
+      klass.class_eval { def self.inc(x) = :redefined }
+      raise unless klass.inc(-5) == :redefined
+      begin
+        klass.inc(5)
+        raise "class contract skipped"
+      rescue Trustmark::PreconditionError
+      end
+      klass.define_singleton_method(:inc) { |x| :again }
+      raise unless klass.inc(-2) == :again
+      raise unless klass.new.inc(2) == 3
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+  end
+
+  def test_interpolated_and_non_literal_defaults_are_rejected
+    path = File.join(Dir.tmpdir, "trustmark_interpolated_defaults.rb")
+    {
+      "string" => 'def greet(s = "#{PREFIX}-x") = s',
+      "rand" => 'def greet(s = "#{rand}") = s',
+      "symbol" => 'def greet(s = :"#{rand}") = s',
+      "xstring" => "def greet(s = `echo hi`) = s",
+      "regexp" => "def greet(s = /x/) = s"
+    }.each do |label, definition|
+      File.write(path, <<~RUBY)
+        require "trustmark"
+        class TrustmarkBadDefault#{label.capitalize}
+          extend Trustmark
+          contract { requires { |s| true } }
+          #{definition}
+        end
+      RUBY
+      error = assert_raises(Trustmark::DeclarationError, label) { load path }
+      assert_match(/literal default/, error.message, label)
+    end
+
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      class TrustmarkLiteralDefaults
+        extend Trustmark
+        contract { requires { |s, y| true } }
+        def greet(s = "a\\"b", y = 2) = [s, y]
+        def add x, y = 2
+          x + y
+        end
+      end
+    RUBY
+    load path
+    assert_equal ["a\"b", 2], TrustmarkLiteralDefaults.new.greet
+    assert_equal 5, TrustmarkLiteralDefaults.new.add(3)
+  ensure
+    File.delete(path) if path && File.exist?(path)
+    %w[String Rand Symbol Xstring Regexp].each do |suffix|
+      name = "TrustmarkBadDefault#{suffix}"
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    Object.send(:remove_const, :TrustmarkLiteralDefaults) if Object.const_defined?(:TrustmarkLiteralDefaults)
+  end
+
+  def test_mixed_keyword_postcondition_predicate
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |a, b:, result:| result == a + b }
+      end
+      def add(a, b: 1) = a + b
+    end
+    assert_equal 4, klass.new.add(3)
+    assert_raises(Trustmark::PostconditionError) do
+      klass.class_eval { def add(a, b: 1) = a }
+      klass.new.add(3)
+    end
+  end
+
   def test_verifier_reports_new_shapes_unsupported
     require "trustmark/verifier"
     checker = Trustmark::Verifier::Check.new

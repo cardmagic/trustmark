@@ -66,8 +66,9 @@ the error is raised on the next call. Sig types are not solver assumptions.
 
 When enabled, runtime contracts support required and optional positional
 arguments and required and optional keyword arguments. Optional defaults must
-be literals: Integer, String, Symbol, nil, true, false, `[]`, or `{}`. A
-non-literal default raises `Trustmark::DeclarationError`. Rest, post-required,
+be literals: Integer, String, Symbol, nil, true, false, `[]`, or `{}`.
+Interpolated strings and symbols, xstrings, and regular expressions are not
+literals. A non-literal default raises `Trustmark::DeclarationError`. Rest, post-required,
 destructured, and `**nil` parameters are rejected. Contracts wrap instance
 methods and class methods (`def self.x` and methods defined in `class << self`)
 when those methods are defined, preserve normal return values, and pass the

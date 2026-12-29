@@ -205,8 +205,7 @@ module Trustmark
         return
       end
 
-      instance_contract = (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
-      if module_function_copy?(owner, name) || (singleton_contract_wrapper?(owner, name) && instance_contract)
+      if module_function_entry?(owner, name)
         wrap_module_function(owner, name)
         return
       end
@@ -707,12 +706,29 @@ module Trustmark
     end
 
     def wrap_module_function(owner, name)
-      return unless module_function_copy?(owner, name) || singleton_contract_wrapper?(owner, name)
+      return unless module_function_entry?(owner, name)
 
       definition = (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
       return unless definition
 
+      remember_module_function(owner, name)
       apply_module_function(owner, name)
+    end
+
+    # A class method can share a name with a contracted instance method.
+    # Only a real module-function copy, or a name already recorded as one,
+    # may reuse the instance implementation on the singleton class.
+    def module_function_entry?(owner, name)
+      return true if module_function_copy?(owner, name)
+
+      recorded = owner.instance_variable_get(:@trustmark_module_functions)
+      recorded && recorded[name] && singleton_contract_wrapper?(owner, name)
+    end
+
+    def remember_module_function(owner, name)
+      recorded = owner.instance_variable_get(:@trustmark_module_functions) || {}
+      recorded[name] = true
+      owner.instance_variable_set(:@trustmark_module_functions, recorded)
     end
 
     def singleton_contract_wrapper?(owner, name)
@@ -746,6 +762,7 @@ module Trustmark
       :build_wrapper_proc, :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
       :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?,
+      :module_function_entry?, :remember_module_function,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults
     )
   end

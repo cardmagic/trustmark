@@ -65,6 +65,11 @@
 - The verifier still proves only the required-positional Integer model.
   Optional parameters, keyword parameters, and class methods are reported
   unsupported rather than proved.
+- A class method and an instance method with the same name keep separate
+  contracts. Redefining either one does not reuse the other method's
+  implementation. Interpolated strings and symbols, xstrings, and regular
+  expressions are rejected as defaults. Postcondition predicates may take
+  positional parameters followed by keyword parameters.
 
 ## 0.2.0
 

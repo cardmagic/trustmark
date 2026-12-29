@@ -75,11 +75,12 @@ module Trustmark
         raise DeclarationError, "inputs must match method parameter names and order"
       end
 
-      preconditions.each { |predicate| validate_predicate!(predicate, names, false) }
-      postconditions.each { |predicate| validate_predicate!(predicate, names, true) }
+      preconditions.each { |predicate| validate_predicate!(predicate, parameters, false) }
+      postconditions.each { |predicate| validate_predicate!(predicate, parameters, true) }
     end
 
-    def validate_predicate!(predicate, names, postcondition)
+    def validate_predicate!(predicate, parameters, postcondition)
+      names = parameters.map(&:last)
       kinds = predicate.parameters
       if kinds.all? { |kind, _| [:req, :opt].include?(kind) }
         count = names.length + (postcondition ? 1 : 0)
@@ -91,7 +92,17 @@ module Trustmark
 
       expected = names + (postcondition ? [:result] : [])
       keys = kinds.map(&:last)
-      unless kinds.all? { |kind, _| [:key, :keyreq].include?(kind) } && keys == expected
+      if kinds.all? { |kind, _| [:key, :keyreq].include?(kind) } && keys == expected
+        return
+      end
+
+      positional = parameters.select { |kind, _| [:req, :opt].include?(kind) }.map(&:last)
+      keywords = parameters.select { |kind, _| [:key, :keyreq].include?(kind) }.map(&:last)
+      keywords << :result if postcondition
+      predicate_positionals = kinds.select { |kind, _| [:req, :opt].include?(kind) }.map(&:last)
+      predicate_keywords = kinds.select { |kind, _| [:key, :keyreq].include?(kind) }.map(&:last)
+      mixed = kinds.all? { |kind, _| [:req, :opt, :key, :keyreq].include?(kind) }
+      unless mixed && predicate_positionals == positional && predicate_keywords == keywords
         raise DeclarationError, "contract predicate must take the method parameters"
       end
     end
@@ -125,11 +136,18 @@ module Trustmark
     end
 
     def invoke_predicate(receiver, predicate, args, parameters, result = :none)
-      if parameters && keyword_predicate?(predicate)
-        names = (parameters || []).map(&:last)
+      if parameters && predicate.parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
+        names = parameters.map(&:last)
         values = names.zip(args).to_h
-        values[:result] = result unless result == :none
-        receiver.instance_exec(**values, &predicate)
+        if keyword_predicate?(predicate)
+          values[:result] = result unless result == :none
+          receiver.instance_exec(**values, &predicate)
+        else
+          positional = parameters.select { |kind, _| [:req, :opt].include?(kind) }.map { |_, name| values[name] }
+          keywords = parameters.select { |kind, _| [:key, :keyreq].include?(kind) }.to_h { |_, name| [name, values[name]] }
+          keywords[:result] = result unless result == :none
+          receiver.instance_exec(*positional, **keywords, &predicate)
+        end
       elsif result == :none
         receiver.instance_exec(*args, &predicate)
       else
@@ -206,13 +224,17 @@ module Trustmark
         end
 
         def singleton_method_added(name)
-          unless instance_variable_get(:@trustmark_wrapping)
+          unless instance_variable_get(:@trustmark_wrapping) || instance_variable_get(:@trustmark_resolving_sig)
             singleton = singleton_class
-            unless singleton.instance_variable_get(:@trustmark_wrapping)
+            unless singleton.instance_variable_get(:@trustmark_wrapping) || singleton.instance_variable_get(:@trustmark_resolving_sig)
               pending = instance_variable_get(:@trustmark_pending) || singleton.instance_variable_get(:@trustmark_pending)
               contracts = singleton.instance_variable_get(:@trustmark_contracts) || {}
               if pending || contracts[name]
+                Trustmark::Internal.remember_redefined_method(singleton, name)
+                Trustmark::Internal.remember_signature(singleton, name)
+                Trustmark::Internal.restore_redefined_method(singleton, name)
                 Trustmark::Internal.remember_user_method(singleton, name)
+                Trustmark::Internal.reject_pending_signed_prepend!(singleton, name)
               end
             end
           end

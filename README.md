@@ -169,9 +169,10 @@ TrainingCounts.new.train(-1, 2) # raises Trustmark::PreconditionError
 ```
 
 A precondition receives the bound method arguments, including optional and
-keyword defaults. It may take those arguments positionally, or by keyword when
-the method itself uses keywords. A postcondition receives the same arguments
-followed by the result; every normal return is checked. Optional `inputs` and
+keyword defaults. It may take those arguments positionally, by keyword when
+the method itself uses keywords, or with positional parameters followed by
+keyword parameters. A postcondition receives the same arguments followed by
+the result; every normal return is checked. Optional `inputs` and
 `returns` validate Ruby types. A method raising an exception is not a normal
 return; its original exception propagates. `pure` is a declaration for
 verification, not a runtime security sandbox. Contract predicates should be
