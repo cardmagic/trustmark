@@ -2,6 +2,15 @@
 
 require_relative "version"
 
+module Trustmark
+  SOURCE = File.expand_path(__FILE__)
+  SAFE_PARAMETER_NAME = /\A[_\p{L}][_\p{L}\p{N}]*\z/
+  private_constant :SOURCE, :SAFE_PARAMETER_NAME
+end
+
+require_relative "sorbet_adapter"
+require_relative "internal"
+
 # Runtime contracts for methods. Formal proof is a separate, optional check.
 module Trustmark
   class DeclarationError < StandardError; end
@@ -141,6 +150,38 @@ module Trustmark
   private_constant :DisabledDSL
 
   module CheckedDSL
+    def self.extended(base)
+      hook = Module.new do
+        def method_added(name)
+          unless instance_variable_get(:@trustmark_wrapping)
+            unless instance_variable_get(:@trustmark_resolving_sig)
+              contracts = instance_variable_get(:@trustmark_contracts) || {}
+              if instance_variable_get(:@trustmark_pending) || contracts[name]
+                Trustmark::Internal.remember_redefined_method(self, name)
+                Trustmark::Internal.remember_signature(self, name)
+                Trustmark::Internal.restore_redefined_method(self, name)
+                Trustmark::Internal.remember_user_method(self, name)
+                Trustmark::Internal.reject_pending_signed_prepend!(self, name)
+              end
+            end
+          end
+          super
+        end
+      end
+      base.singleton_class.prepend(hook)
+      Internal.attach(base)
+    end
+
+    def extend(*modules)
+      result = super
+      if ancestors.include?(Trustmark) && modules.any? { |mod| mod.name == "T::Sig" } && !@trustmark_reordering
+        @trustmark_reordering = true
+        extend(Trustmark)
+        @trustmark_reordering = false
+      end
+      result
+    end
+
     def contract(&definition)
       raise DeclarationError, "contract needs a block" unless definition
       raise DeclarationError, "previous contract has no method" if @trustmark_pending
@@ -160,67 +201,13 @@ module Trustmark
     # Refuse a contracted singleton method explicitly, rather than accidentally
     # binding the declaration to a subsequent instance method.
     def singleton_method_added(name)
-      return if @trustmark_wrapping
-
-      if @trustmark_pending
-        @trustmark_pending = nil
-        begin
-          @trustmark_wrapping = true
-          singleton_class.send(:define_method, name) do |*|
-            raise DeclarationError, "Trustmark does not support singleton methods"
-          end
-        ensure
-          @trustmark_wrapping = false
-        end
-        raise DeclarationError, "Trustmark does not support singleton methods"
-      end
       super
+      Internal.on_singleton_method_added(self, name)
     end
 
     def method_added(name)
-      return if @trustmark_wrapping
-
-      @trustmark_contracts ||= {}
-      definition = @trustmark_pending || @trustmark_contracts[name]
-      @trustmark_pending = nil
-
-      if definition
-        original = instance_method(name)
-        visibility = if private_method_defined?(name)
-          :private
-        elsif protected_method_defined?(name)
-          :protected
-        else
-          :public
-        end
-        arity = original.parameters.length
-
-        begin
-          @trustmark_wrapping = true
-          begin
-            definition.validate!(original.parameters)
-          rescue DeclarationError => error
-            message = error.message
-            define_method(name) { |*| raise DeclarationError, message }
-            send(visibility, name)
-            raise
-          end
-          @trustmark_contracts[name] = definition
-          define_method(name) do |*args, **keywords, &block|
-            unless keywords.empty? && args.length == arity
-              raise ArgumentError, "#{name}: expected #{arity} positional arguments"
-            end
-            definition.check_before(self, name, args)
-            result = original.bind_call(self, *args, &block)
-            definition.check_after(self, name, args, result)
-            result
-          end
-          send(visibility, name)
-        ensure
-          @trustmark_wrapping = false
-        end
-      end
       super
+      Internal.on_method_added(self, name)
     end
   end
   private_constant :CheckedDSL

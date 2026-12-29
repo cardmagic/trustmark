@@ -1,4 +1,5 @@
 require "minitest/autorun"
+require_relative "tracepoint_helper"
 require "trustmark/verifier"
 require "open3"
 
@@ -103,6 +104,115 @@ class VerifierTest < Minitest::Test
   def test_counts_example_and_runtime_only_example
     assert_equal [:proved, :proved], checker.file("examples/counts.rb").map(&:status)
     assert_equal [:unsupported], checker.file("examples/best_label.rb").map(&:status)
+  end
+
+  def test_sig_between_contract_and_method_is_accepted
+    text = source.sub("  def add(x)", "  sig { params(x: Integer).returns(Integer) }\n  def add(x)")
+    refute_equal source, text
+    result = checker.source(text).first
+    assert_equal :proved, result.status
+    assert_equal "MathExample#add", result.name
+  end
+
+  def test_sig_types_are_not_solver_assumptions
+    text = source.sub("  def add(x)", "  sig { params(x: String).returns(String) }\n  def add(x)")
+    result = checker.source(text).first
+    assert_equal :unsupported, result.status
+    integer = checker.source(source.sub("  def add(x)", "  sig { params(x: Integer).returns(Integer) }\n  def add(x)")).first
+    assert_equal :proved, integer.status
+  end
+
+  def test_parenthesized_and_generic_sigs_are_unsupported
+    {
+      "sig { (void).params(x: Integer) }" => :unsupported,
+      "sig { (abstract).params(x: Integer).returns(Integer) }" => :unsupported,
+      "sig { params(x: T.nilable(Integer)).returns(T.nilable(Integer)) }" => :unsupported,
+      "sig { params(x: T::Array[Integer]).returns(T::Array[Integer]) }" => :unsupported
+    }.each do |sig, status|
+      text = source.sub("  def add(x)", "  #{sig}\n  def add(x)")
+      result = checker.source(text).first
+      assert_equal status, result.status, sig
+    end
+  end
+
+  def test_void_sig_is_not_proved
+    text = source.sub("  def add(x)", "  sig { params(x: Integer).void }\n  def add(x)")
+    refute_equal source, text
+    result = checker.source(text).first
+    assert_equal :unsupported, result.status
+    assert_match(/void|abstract|runtime return|plain params|sig layout/, result.detail)
+  end
+
+  def test_sig_association_across_positions_and_kinds
+    positions = {
+      above_contract: "  %<sig>s\n  contract do\n",
+      between_contract_and_def: nil,
+      private_gap: "  %<sig>s\n  private\n  contract do\n",
+      protected_gap: "  %<sig>s\n  protected\n  contract do\n",
+      public_gap: "  %<sig>s\n  public\n  contract do\n",
+      blank_and_comment: "  %<sig>s\n\n  # separated\n  contract do\n"
+    }
+    kinds = {
+      void: "sig { params(x: Integer).void }",
+      abstract: "sig { abstract.params(x: Integer).returns(Integer) }",
+      overridable: "sig { overridable.params(x: Integer).returns(Integer) }",
+      plain: "sig { params(x: Integer).returns(Integer) }"
+    }
+
+    positions.each do |position, template|
+      kinds.each do |kind, sig|
+        text = if position == :between_contract_and_def
+          source.sub("  def add(x)", "  #{sig}\n  private\n  def add(x)")
+        else
+          source.sub("  contract do\n", format(template, sig: sig))
+        end
+        refute_equal source, text, "#{position} #{kind}"
+        result = checker.source(text).first
+        if kind == :plain
+          assert_equal :proved, result.status, "#{position} #{kind}: #{result.detail}"
+        else
+          assert_equal :unsupported, result.status, "#{position} #{kind}: #{result.detail}"
+        end
+      end
+    end
+  end
+
+  def test_uncertain_sig_layouts_are_unsupported
+    contract = <<~RUBY
+      contract do
+        inputs x: Integer
+        returns Integer
+        ensures { |x, result| result == x + 1 }
+        pure
+      end
+      def add(x)
+        x + 1
+      end
+    RUBY
+    sources = [
+      "sig { params(x: Integer).void }\nFOO = 1\n#{contract}",
+      "if true\n  sig { params(x: Integer).void }\nend\n#{contract}",
+      "self.sig { params(x: Integer).void }\n#{contract}"
+    ]
+    sources.each do |body|
+      text = "class MathExample\n  extend Trustmark\n  #{body}end\n"
+      result = checker.source(text).first
+      assert_equal :unsupported, result.status, body
+    end
+  end
+
+  def test_void_sig_above_the_contract_is_not_proved
+    text = source.sub("  contract do", "  sig { params(x: Integer).void }\n  contract do")
+    refute_equal source, text
+    result = checker.source(text).first
+    assert_equal :unsupported, result.status
+  end
+
+  def test_abstract_sig_above_the_contract_is_not_proved
+    text = source.sub("  contract do", "  sig { abstract.params(x: Integer).returns(Integer) }\n  contract do")
+    refute_equal source, text
+    result = checker.source(text).first
+    assert_equal :unsupported, result.status
   end
 
   def test_cli_exit_codes

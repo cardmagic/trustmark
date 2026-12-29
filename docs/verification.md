@@ -9,6 +9,15 @@ A proof needs an adjacent instance method and `contract do ... end` in a
 lexical class/module with an earlier `extend Trustmark`, explicit `inputs`
 mapping required positional parameters to Integer, `returns Integer`,
 `pure`, and one or more `ensures` blocks. Preconditions are optional.
+A method is eligible for proof only when its declaration window is a
+recognized layout: at most one plain `sig { params(...).returns(...) }`,
+placed immediately above the contract or between the contract and the
+method, with only blank lines, comments, and bare visibility modifiers
+between those declarations. `void`, `abstract`, `overridable`, conditional
+sigs, `self.sig`, and any other statement in that window make the method
+unsupported. Sig types are ignored by the solver; they are not assumptions
+and do not replace Trustmark `inputs` or `returns`. The verifier proves a
+signed method only when the sig types are `Integer`.
 Predicate positional parameters correspond to method arguments; postconditions
 have an additional result parameter. The method must be a single modeled
 expression. Supported: arbitrary-precision integer literals, arithmetic
@@ -43,15 +52,29 @@ floating-point rounding, arrays/hashes, loops, IO, native extensions, Ruby
 exceptions or arbitrary method calls are modeled. A proof is not a promise
 of termination or resource availability outside the supported expressions.
 
+A Sorbet `sig` may sit on the same method as a contract. The runtime gem
+recovers a signed method's parameters from the original implementation. When
+only `trustmark-runtime` is loaded, a signed contract raises
+`Trustmark::DeclarationError` if those parameters cannot be recovered without
+source parsing. The full gem uses Prism for that recovery. The runtime accepts
+real Sorbet types, including `void` returns and `T.proc.void`. The full gem
+rejects `abstract`, `override`, and `overridable` at class load. The verifier
+still treats a `void` sig as unsupported for proof. A Sorbet `sig` on a
+contracted method raises `Trustmark::DeclarationError` when a prepended module
+defines that method. If the module is prepended after the method is defined,
+the error is raised on the next call. Sig types are not solver assumptions.
+
 When enabled, runtime contracts support required positional arguments only (Ruby keyword,
 optional/rest/destructured parameters are rejected). They wrap instance
-methods when defined, preserve normal return values and forward blocks.
+methods when defined, preserve normal return values and pass the caller's
+block through unchanged.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
 subtyping, no automatic instrumentation of subclass overrides or singleton
 methods, no runtime security boundary, no RBS/Sorbet inference or plugins yet.
 A redefinition within the same owner retains its previous contract unless a
-new one is declared. Runtime assertions do not prove universal correctness.
+new one is declared. An alias of a contracted method runs that same contract.
+Runtime assertions do not prove universal correctness.
 
 Classifier examples: `counts.rb` proves integer count-update properties of a
 small standalone model, not the full Classifier implementation.

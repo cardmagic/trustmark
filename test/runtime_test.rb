@@ -1,4 +1,5 @@
 require "minitest/autorun"
+require_relative "tracepoint_helper"
 require "trustmark"
 require_relative "../examples/counts"
 require_relative "../examples/best_label"

@@ -236,7 +236,7 @@ module Trustmark
           if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
             walk(node.body, owner_scope(scope, node.constant_path), results, definitions)
           elsif node.is_a?(Prism::CallNode) && !node.receiver && node.name == :contract
-            method = nodes[adjacent_method_index(index)]
+            method = nodes[contracted_method_index(nodes, index)]
             if method.is_a?(Prism::DefNode)
               name = [scope.join("::"), method.name].join("#")
               duplicate = definitions[[scope, method.name]] != 1
@@ -245,7 +245,12 @@ module Trustmark
               elsif duplicate
                 Result.new(name, method.location.start_line, :unsupported, "duplicate method declaration")
               else
-                verify(name, node, method)
+                method_index = nodes.index(method)
+                if !canonical_declaration_window?(nodes, index, method_index)
+                  Result.new(name, method.location.start_line, :unsupported, "sig layout is not a recognized contract declaration")
+                else
+                  verify(name, node, method, nodes, index)
+                end
               end
             else
               results << Result.new(scope.join("::"), node.location.start_line, :unsupported, "contract must immediately precede a method")
@@ -262,6 +267,137 @@ module Trustmark
         args&.length == 1 && args.first.is_a?(Prism::ConstantReadNode) && args.first.name == :Trustmark
       end
 
+      # Sorbet `sig` declarations may sit between a contract and the method.
+      # Sig types are not solver assumptions; Trustmark still requires its own
+      # inputs/returns clauses for proof.
+      def contracted_method_index(nodes, index)
+        cursor = adjacent_method_index(index)
+        cursor += 1 while cursor < nodes.length && declaration_gap?(nodes[cursor])
+        cursor
+      end
+
+      def canonical_declaration_window?(nodes, contract_index, method_index)
+        return false unless method_index && contract_index && method_index > contract_index
+
+        between = nodes[(contract_index + 1)...method_index]
+        return false unless between.all? { |node| declaration_gap?(node) }
+
+        sigs = between.select { |node| sorbet_sig?(node) }
+        cursor = contract_index - 1
+        separated = false
+        while cursor >= 0 && !method_definition?(nodes[cursor])
+          node = nodes[cursor]
+          if uncertain_sig?(node)
+            return false
+          elsif sorbet_sig?(node)
+            return false if separated
+            sigs << node
+          elsif !visibility_modifier?(node)
+            separated = true
+          end
+          cursor -= 1
+        end
+        return false if sigs.length > 1
+        return true if sigs.empty?
+
+        plain_sig?(sigs.first.block)
+      end
+
+      def uncertain_sig?(node)
+        return false if sorbet_sig?(node) || visibility_modifier?(node) || contract_declaration?(node)
+        contains_sig?(node)
+      end
+
+      def contains_sig?(node)
+        return false unless node
+        return true if node.is_a?(Prism::CallNode) && node.name == :sig
+        node.compact_child_nodes.any? { |child| contains_sig?(child) }
+      end
+
+      def method_definition?(node)
+        node.is_a?(Prism::DefNode)
+      end
+
+      def declaration_gap?(node)
+        sorbet_sig?(node) || visibility_modifier?(node)
+      end
+
+      def visibility_modifier?(node)
+        node.is_a?(Prism::CallNode) && !node.receiver && [:private, :protected, :public].include?(node.name) && node.arguments.nil? && !node.block
+      end
+
+      def sorbet_sig?(node)
+        node.is_a?(Prism::CallNode) && !node.receiver && node.name == :sig && node.block
+      end
+
+      # A void or abstract sig changes the runtime return or dispatch. The
+      # Integer model must not report those methods proved.
+      def reject_runtime_divergent_sig!(nodes, contract_index, method)
+        return unless contract_index
+
+        method_index = nodes.index(method)
+        return unless method_index
+
+        reject!("sig layout is not a recognized contract declaration") unless canonical_declaration_window?(nodes, contract_index, method_index)
+      end
+
+      def contract_declaration?(node)
+        node.is_a?(Prism::CallNode) && !node.receiver && node.name == :contract
+      end
+
+      def plain_sig?(node)
+        return false unless node
+        return false if divergent_sig?(node)
+        names = sig_call_names(node)
+        return false if names.empty?
+        return false unless names.all? { |name| [:params, :returns].include?(name) }
+
+        integer_sig_types?(node)
+      end
+
+      def integer_sig_types?(node)
+        types = []
+        collect_sig_types(node, types)
+        types.any? && types.all? { |type| type == "Integer" }
+      end
+
+      def collect_sig_types(node, types)
+        return unless node
+        if node.is_a?(Prism::CallNode) && [:params, :returns].include?(node.name)
+          node.arguments&.arguments&.each do |argument|
+            if argument.is_a?(Prism::KeywordHashNode)
+              argument.elements.each { |element| types << element.value.slice if element.is_a?(Prism::AssocNode) }
+            else
+              types << argument.slice
+            end
+          end
+        end
+        node.compact_child_nodes.each { |child| collect_sig_types(child, types) }
+      end
+
+      def sig_call_names(node)
+        return [] unless node
+        names = []
+        if node.is_a?(Prism::StatementsNode)
+          node.body.each { |child| names.concat(sig_call_names(child)) }
+        elsif node.is_a?(Prism::CallNode)
+          names << node.name
+          names.concat(sig_call_names(node.receiver)) if node.receiver
+        elsif node.is_a?(Prism::BlockNode) || node.is_a?(Prism::ParenthesesNode)
+          names.concat(sig_call_names(node.body))
+        end
+        names
+      end
+
+      def divergent_sig?(node)
+        return false unless node
+        if node.is_a?(Prism::CallNode) && [:void, :abstract].include?(node.name)
+          return true
+        end
+        return true if node.is_a?(Prism::ParenthesesNode) && divergent_sig?(node.body)
+        node.compact_child_nodes.any? { |child| divergent_sig?(child) }
+      end
+
       def report_nested(node, scope, results)
         return unless node
         if node.is_a?(Prism::CallNode) && node.name == :contract
@@ -270,9 +406,10 @@ module Trustmark
         node.compact_child_nodes.each { |child| report_nested(child, scope, results) }
       end
 
-      def verify(name, declaration, method)
+      def verify(name, declaration, method, nodes = [], contract_index = nil)
         line = method.location.start_line
         reject!("singleton methods are not supported") if method.receiver
+        reject_runtime_divergent_sig!(nodes, contract_index, method)
         reject!("contract must contain a regular block") unless declaration.block.is_a?(Prism::BlockNode) && !declaration.arguments && !declaration.block.parameters
         parameters = parameter_names(method.parameters)
         fields = declaration.block.body&.body || []

@@ -49,6 +49,44 @@ PATH=/nonexistent "$ruby_bin" -e '
   end
   raise "verifier loaded" if defined?(Trustmark::Verifier) || defined?(Prism)
 ' "$GEM_HOME/gems/trustmark-runtime-$version"
+# Sorbet smoke must run. Locate sorbet-runtime from the consumer gem path or
+# install it into the isolated gem home. A missing gem is a hard failure.
+locate_sorbet_runtime() {
+  GEM_PATH="$GEM_HOME:$original_gem_path" "$ruby_bin" -e 'gem "sorbet-runtime"' >/dev/null 2>&1
+}
+if ! locate_sorbet_runtime; then
+  echo "sorbet-runtime not found; installing it for the Sorbet smoke"
+  if ! gem install sorbet-runtime --no-document --install-dir "$GEM_HOME"; then
+    echo "package smoke failed: could not install sorbet-runtime" >&2
+    exit 1
+  fi
+fi
+if ! locate_sorbet_runtime; then
+  echo "package smoke failed: sorbet-runtime is required for the Sorbet smoke" >&2
+  exit 1
+fi
+echo "Sorbet smoke: running runtime-only signed contract"
+cat > "$tmp/runtime_signed.rb" <<'RUBY'
+  require "trustmark-runtime"
+  require "sorbet-runtime"
+  Trustmark.enable!
+  klass = Class.new do
+    extend Trustmark
+    extend T::Sig
+    contract { requires { |x| x > 0 } }
+    sig { params(x: Integer).returns(Integer) }
+    def count(x) = x + 1
+  end
+  raise unless klass.new.count(1) == 2
+  begin
+    klass.new.count(0)
+    raise "missing runtime check"
+  rescue Trustmark::PreconditionError
+  end
+  raise "verifier loaded" if defined?(Trustmark::Verifier) || defined?(Prism)
+  puts "Sorbet smoke: runtime-only signed contract passed"
+RUBY
+GEM_PATH="$GEM_HOME:$original_gem_path" PATH=/nonexistent "$ruby_bin" "$tmp/runtime_signed.rb"
 # Now install the full gem. CI bundle install provides Prism; the runtime
 # dependency must be satisfied by the artifact we just tested. RubyGems
 # local-only install cannot fetch Prism from the external CI gem directory;
@@ -58,6 +96,30 @@ gem install --local --ignore-dependencies --no-document --install-dir "$GEM_HOME
 installed="$GEM_HOME/gems/trustmark-$version"
 cd "$tmp"
 PATH=/nonexistent "$ruby_bin" -e 'require "trustmark"; raise "wrong gem location" unless File.realpath(Gem.loaded_specs.fetch("trustmark").full_gem_path) == File.realpath(ARGV.fetch(0)); raise "wrong runtime dependency" unless Gem.loaded_specs.fetch("trustmark-runtime").version == Gem.loaded_specs.fetch("trustmark").version; require File.join(ARGV.fetch(0), "examples/counts"); raise "wrong runtime result" unless TrainingCounts.new.train(1, 2) == 3; begin; TrainingCounts.new.train(-1, 2); raise "missing check"; rescue Trustmark::PreconditionError; end' "$installed"
+if ! "$ruby_bin" -e 'gem "sorbet-runtime"' >/dev/null 2>&1; then
+  echo "package smoke failed: sorbet-runtime is required for the full-gem Sorbet smoke" >&2
+  exit 1
+fi
+echo "Sorbet smoke: running full-gem signed contract"
+cat > "$tmp/full_signed.rb" <<'RUBY'
+  require "trustmark"
+  require "sorbet-runtime"
+  klass = Class.new do
+    extend Trustmark
+    extend T::Sig
+    contract { requires { |x| x > 0 } }
+    sig { params(x: Integer).returns(Integer) }
+    def count(x) = x + 1
+  end
+  raise unless klass.new.count(1) == 2
+  begin
+    klass.new.count(0)
+    raise "missing runtime check"
+  rescue Trustmark::PreconditionError
+  end
+  puts "Sorbet smoke: full-gem signed contract passed"
+RUBY
+PATH=/nonexistent "$ruby_bin" "$tmp/full_signed.rb"
 "$ruby_bin" "$GEM_HOME/bin/trustmark" --version
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' "$installed/examples/counts.rb"
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify \
