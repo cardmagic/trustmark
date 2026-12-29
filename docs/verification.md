@@ -1,4 +1,4 @@
-# Verification model (0.2)
+# Verification model (0.3)
 
 Trustmark uses Prism to parse Ruby, translates a whitelisted expression
 subset to SMT-LIB, and asks an external Z3 solver to discharge obligations.
