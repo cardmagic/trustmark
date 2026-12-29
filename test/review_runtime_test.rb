@@ -4,6 +4,7 @@ require "minitest/autorun"
 require "trustmark"
 require "sorbet-runtime"
 require "tmpdir"
+require "fileutils"
 require "weakref"
 require "open3"
 require "rbconfig"
@@ -2359,7 +2360,8 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_runtime_only_signed_and_unsigned_module_function_keeps_the_public_contract
-    path = File.join(Dir.tmpdir, "trustmark_runtime_only_module_function_sig.rb")
+    dir = Dir.mktmpdir("trustmark-runtime-only-module-function-sig")
+    path = File.join(dir, "module_function_sig.rb")
     File.write(path, <<~RUBY)
       module SignedBareSigFirst
         extend T::Sig
@@ -2453,7 +2455,7 @@ class ReviewRuntimeTest < Minitest::Test
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script, path)
     assert status.success?, output
   ensure
-    File.delete(path) if path && File.exist?(path)
+    FileUtils.remove_entry(dir) if dir && File.directory?(dir)
   end
 
   def test_unsigned_prepend_before_the_definition_keeps_a_valid_call

@@ -70,6 +70,11 @@
   implementation. Interpolated strings and symbols, xstrings, and regular
   expressions are rejected as defaults. Postcondition predicates may take
   positional parameters followed by keyword parameters.
+- The full gem and runtime-only mode accept the same literal defaults,
+  including `nil`, `true`, `false`, quoted strings, and quoted symbols.
+  The wrapper binds the recovered value. It does not splice default source
+  into generated code. A heredoc default raises
+  `Trustmark::DeclarationError`.
 
 ## 0.2.0
 

@@ -1,0 +1,151 @@
+# frozen_string_literal: true
+
+require "tmpdir"
+require "fileutils"
+
+# Shared literal-default table. The full gem and runtime-only load this file
+# and must produce identical results for every positional and keyword case.
+module LiteralDefaultCases
+  ACCEPT = [
+    { id: "integer", source: "2", value: 2 },
+    { id: "negative_integer", source: "-3", value: -3 },
+    { id: "string", source: '"s"', value: "s" },
+    { id: "symbol", source: ":k", value: :k },
+    { id: "nil", source: "nil", value: nil },
+    { id: "true", source: "true", value: true },
+    { id: "false", source: "false", value: false },
+    { id: "empty_array", source: "[]", value: [], fresh: true },
+    { id: "empty_hash", source: "{}", value: {}, fresh: true },
+    { id: "single_quoted", source: "'q'", value: "q" },
+    { id: "percent_q", source: "%q(hi)", value: "hi" },
+    { id: "percent_Q", source: "%Q(hi)", value: "hi" },
+    { id: "escaped_quotes", source: '"a\\"b"', value: "a\"b" },
+    { id: "quoted_symbol", source: ':"a b"', value: :"a b" },
+    { id: "empty_string", source: '""', value: "" },
+    { id: "empty_percent_q", source: "%q()", value: "" }
+  ].freeze
+
+  REJECT = [
+    { id: "call", source: "foo" },
+    { id: "constant", source: "FOO" },
+    { id: "interpolation", source: '"#{1}"' },
+    { id: "symbol_interpolation", source: ':"#{1}"' },
+    { id: "xstring", source: "`echo hi`" },
+    { id: "regexp", source: "/x/" },
+    { id: "heredoc", source: :heredoc },
+    { id: "range", source: "1..2" },
+    { id: "float", source: "1.5" },
+    { id: "array", source: "[1]" },
+    { id: "hash", source: "{a: 1}" },
+    { id: "percent_Q_interpolation", source: '%Q(hi#{1})' }
+  ].freeze
+
+  module_function
+
+  def results
+    Dir.mktmpdir("trustmark-literal-defaults") do |dir|
+      table = {}
+      ACCEPT.each do |entry|
+        table["positional/#{entry[:id]}"] = accept(dir, entry, :positional)
+        table["keyword/#{entry[:id]}"] = accept(dir, entry, :keyword)
+      end
+      REJECT.each do |entry|
+        table["positional/#{entry[:id]}"] = reject(dir, entry, :positional)
+        table["keyword/#{entry[:id]}"] = reject(dir, entry, :keyword)
+      end
+      table["keyword/probe"] = keyword_probe(dir)
+      table
+    end
+  end
+
+  def accept(dir, entry, shape)
+    path = File.join(dir, "#{shape}_#{entry[:id]}.rb")
+    File.write(path, class_source(entry, shape))
+    load path
+    receiver = Object.const_get(class_name(entry, shape)).new
+    first = receiver.sample
+    second = receiver.sample
+    outcome = { "status" => "accept", "value" => first.is_a?(Array) || first.is_a?(Hash) ? first.dup : first }
+    if entry[:fresh]
+      outcome["fresh"] = !first.equal?(second) && first == entry[:value] && second == entry[:value]
+      first << :mutated if first.is_a?(Array)
+      first[:mutated] = true if first.is_a?(Hash)
+      outcome["isolated"] = receiver.sample == entry[:value]
+    end
+    outcome
+  rescue Exception => error
+    { "status" => "error", "class" => error.class.name, "message" => error.message }
+  ensure
+    name = class_name(entry, shape)
+    Object.send(:remove_const, name) if Object.const_defined?(name)
+  end
+
+  def reject(dir, entry, shape)
+    path = File.join(dir, "#{shape}_#{entry[:id]}.rb")
+    File.write(path, class_source(entry, shape))
+    load path
+    { "status" => "accepted" }
+  rescue Trustmark::DeclarationError => error
+    { "status" => "reject", "message" => error.message }
+  rescue Exception => error
+    { "status" => "error", "class" => error.class.name, "message" => error.message }
+  ensure
+    name = class_name(entry, shape)
+    Object.send(:remove_const, name) if Object.const_defined?(name)
+  end
+
+  def keyword_probe(dir)
+    path = File.join(dir, "keyword_probe.rb")
+    File.write(path, <<~RUBY)
+      class LiteralDefaultKeywordProbe
+        extend Trustmark
+        contract { requires { |x:, y:, z:, n:, t:, f:, a:, h:| true } }
+        def lits(x: 2, y: "s", z: :k, n: nil, t: true, f: false, a: [], h: {})
+          [x, y, z, n, t, f, a, h]
+        end
+      end
+    RUBY
+    load path
+    { "status" => "accept", "value" => LiteralDefaultKeywordProbe.new.lits }
+  rescue Exception => error
+    { "status" => "error", "class" => error.class.name, "message" => error.message }
+  ensure
+    Object.send(:remove_const, :LiteralDefaultKeywordProbe) if Object.const_defined?(:LiteralDefaultKeywordProbe)
+  end
+
+  def class_name(entry, shape)
+    "LiteralDefault#{shape.to_s.capitalize}#{entry[:id].split("_").map(&:capitalize).join}"
+  end
+
+  def class_source(entry, shape)
+    parameter = shape == :keyword ? "a: #{default_source(entry)}" : "a = #{default_source(entry)}"
+    body = if entry[:source] == :heredoc
+      <<~RUBY
+        class #{class_name(entry, shape)}
+          extend Trustmark
+          contract { requires { |a| true } }
+          def sample(#{shape == :keyword ? "a:" : "a ="} <<~TEXT)
+            hi
+          TEXT
+            a
+          end
+        end
+      RUBY
+    else
+      <<~RUBY
+        class #{class_name(entry, shape)}
+          extend Trustmark
+          contract { requires { |a| true } }
+          def sample(#{parameter})
+            a
+          end
+        end
+      RUBY
+    end
+    body
+  end
+
+  def default_source(entry)
+    entry[:source]
+  end
+end

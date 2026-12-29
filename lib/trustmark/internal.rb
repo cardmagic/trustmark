@@ -273,7 +273,9 @@ module Trustmark
       visibility = preserved_visibility(owner, name, previous)
       shaped = shaped_parameters?(parameters)
       names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
-      header, locals, block_name, owner_name = shaped ? shaped_header(parameters, defaults) : wrapper_header(names)
+      used_header = locals_for_header(parameters, shaped)
+      missing_name = unused_local("__trustmark_missing", used_header)
+      header, locals, block_name, owner_name = shaped ? shaped_header(parameters, missing_name) : wrapper_header(names)
       args = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
       owner.instance_variable_set(:@trustmark_wrapping, true)
       implementation = current_implementation(owner, name, previous)
@@ -282,23 +284,28 @@ module Trustmark
       original = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || previous_original
       state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: previous&.[](:signature), implementation: implementation, visibility: visibility, defaults: defaults, frozen_strings: frozen_strings }
       owner.instance_variable_set(:@trustmark_wrapper_state, state)
-      used = locals + [block_name, owner_name]
+      used = locals + [block_name, owner_name, missing_name]
       definition_name = unused_local("__trustmark_definition", used)
       used << definition_name
       captured_name = unused_local("__trustmark_captured", used)
       used << captured_name
       parameters_name = unused_local("__trustmark_parameters", used)
       used << parameters_name
+      defaults_name = unused_local("__trustmark_defaults", used)
+      used << defaults_name
+      frozen_name = unused_local("__trustmark_frozen", used)
+      used << frozen_name
       result_name = unused_local("__trustmark_result", used)
       forwarded = shaped ? forwarded_arguments(parameters, locals) : "*#{args}"
+      fill = shaped ? default_fill(parameters, locals, missing_name, defaults_name, frozen_name) : ""
       call = if signed
-        "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, #{captured_name}, #{definition_name})"
+        "#{fill}Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, #{captured_name}, #{definition_name})"
       elsif shaped
-        "#{definition_name}.check_before(self, #{name.inspect}, #{args}, #{parameters_name}); #{result_name} = #{captured_name}.bind_call(self, #{forwarded}, &#{block_name}); #{definition_name}.check_after(self, #{name.inspect}, #{args}, #{result_name}, #{parameters_name}); #{result_name}"
+        "#{fill}#{definition_name}.check_before(self, #{name.inspect}, #{args}, #{parameters_name}); #{result_name} = #{captured_name}.bind_call(self, #{forwarded}, &#{block_name}); #{definition_name}.check_after(self, #{name.inspect}, #{args}, #{result_name}, #{parameters_name}); #{result_name}"
       else
         "#{definition_name}.check_before(self, #{name.inspect}, #{args}); #{result_name} = #{captured_name}.bind_call(self, *#{args}, &#{block_name}); #{definition_name}.check_after(self, #{name.inspect}, #{args}, #{result_name}); #{result_name}"
       end
-      wrapper = build_wrapper_proc(header, call, { owner_name => owner, definition_name => definition, captured_name => implementation, parameters_name => parameters }, frozen_strings)
+      wrapper = build_wrapper_proc(header, call, { owner_name => owner, definition_name => definition, captured_name => implementation, parameters_name => parameters, missing_name => MethodShape::MISSING, defaults_name => defaults, frozen_name => frozen_strings }, frozen_strings)
       SorbetAdapter.without_method_hooks { owner.send(:define_method, name, wrapper) }
       owner.send(visibility, name)
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
@@ -412,16 +419,27 @@ module Trustmark
           shaped = shaped_parameters?(parameters)
           names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
           if shaped
-            header, locals, block_name, owner_name = shaped_header(parameters, state[:defaults] || {})
+            missing_name = unused_local("__trustmark_missing", parameters.filter_map { |kind, parameter| parameter.to_s unless kind == :block })
+            header, locals, block_name, owner_name = shaped_header(parameters, missing_name)
           else
             locals = names.each_index.map { |index| "tmarg#{index}" }
             header, _generated, block_name, owner_name = wrapper_header(locals.map(&:to_sym))
+            missing_name = nil
           end
           list = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
-          current_name = unused_local("__trustmark_current", locals + [block_name, owner_name])
+          defaults_name = unused_local("__trustmark_defaults", locals + [block_name, owner_name, missing_name].compact)
+          frozen_name = unused_local("__trustmark_frozen", locals + [block_name, owner_name, missing_name, defaults_name].compact)
+          current_name = unused_local("__trustmark_current", locals + [block_name, owner_name, missing_name, defaults_name, frozen_name].compact)
           forwarded = shaped ? forwarded_arguments(parameters, locals) : "*#{list}"
-          call = "#{current_name} = Trustmark::Internal.callable_implementation(#{owner_name}, #{name.inspect}); Trustmark::Internal.run_contract(self, #{owner_name}, #{name.inspect}, #{list}, #{block_name}) { #{current_name}.bind_call(self, #{forwarded}, &#{block_name}) }"
-          wrapper = build_wrapper_proc(header, call, { owner_name => owner }, state[:frozen_strings])
+          fill = shaped ? default_fill(parameters, locals, missing_name, defaults_name, frozen_name) : ""
+          call = "#{fill}#{current_name} = Trustmark::Internal.callable_implementation(#{owner_name}, #{name.inspect}); Trustmark::Internal.run_contract(self, #{owner_name}, #{name.inspect}, #{list}, #{block_name}) { #{current_name}.bind_call(self, #{forwarded}, &#{block_name}) }"
+          values = { owner_name => owner }
+          if shaped
+            values[missing_name] = MethodShape::MISSING
+            values[defaults_name] = state[:defaults] || {}
+            values[frozen_name] = state[:frozen_strings]
+          end
+          wrapper = build_wrapper_proc(header, call, values, state[:frozen_strings])
           hidden.define_method(name, wrapper)
           SorbetAdapter.wrap_method(hidden, signature, hidden.instance_method(name))
           state[:validator] = hidden.instance_method(name)
@@ -545,7 +563,27 @@ module Trustmark
       parameters.any? { |kind, _| [:opt, :key, :keyreq].include?(kind) }
     end
 
-    def shaped_header(parameters, defaults)
+    def locals_for_header(parameters, shaped)
+      names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
+      shaped ? names.map(&:to_s) : names.each_index.map { |index| "tmarg#{index}" }
+    end
+
+    def default_fill(parameters, locals, missing_name, defaults_name, frozen_name)
+      index = 0
+      statements = []
+      parameters.each do |kind, name|
+        next if kind == :block
+
+        local = locals[index]
+        index += 1
+        next unless kind == :opt || kind == :key
+
+        statements << "#{local} = Trustmark::MethodShape.apply_default(#{local}, #{missing_name}, #{defaults_name}, #{name.inspect}, #{frozen_name})"
+      end
+      statements.empty? ? "" : "#{statements.join("; ")}; "
+    end
+
+    def shaped_header(parameters, missing_name)
       visible = parameters.reject { |kind, _| kind == :block }
       names = visible.map(&:last)
       unless names.compact.uniq.length == names.length && names.all? { |parameter| parameter.to_s.match?(PARAMETER_NAME) }
@@ -557,9 +595,9 @@ module Trustmark
         local = name.to_s
         case kind
         when :req then local
-        when :opt then "#{local} = #{defaults.fetch(name)}"
+        when :opt then "#{local} = #{missing_name}"
         when :keyreq then "#{local}:"
-        when :key then "#{local}: #{defaults.fetch(name)}"
+        when :key then "#{local}: #{missing_name}"
         end
       end
       used = locals.dup
@@ -763,7 +801,8 @@ module Trustmark
       :reject_later_modifiers!, :source_parameters,
       :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?,
       :module_function_entry?, :remember_module_function,
-      :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults
+      :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
+      :locals_for_header, :default_fill
     )
   end
 end

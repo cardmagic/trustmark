@@ -2,10 +2,17 @@
 
 module Trustmark
   # Recovers literal default values for optional parameters. Literal-ness is
-  # decided from syntax nodes, not from the default's source text. The full gem
-  # uses Prism. Runtime-only mode uses Ripper, which is part of the standard
+  # decided from syntax nodes, not from the default's source text. The
+  # classifier returns a Ruby value: a frozen literal, or a marker that the
+  # wrapper replaces with a fresh [] or {} on each call. The full gem uses
+  # Prism. Runtime-only mode uses Ripper, which is part of the standard
   # library, so the runtime gem stays dependency-free.
   module MethodShape
+    MISSING = Object.new.freeze
+    EMPTY_ARRAY = Object.new.freeze
+    EMPTY_HASH = Object.new.freeze
+    NOT_LITERAL = Object.new.freeze
+
     module_function
 
     def defaults(method, parameters)
@@ -23,14 +30,28 @@ module Trustmark
       end
 
       values = {}
-      needed.each do |kind, name|
+      needed.each do |_kind, name|
+        unless found.key?(name)
+          raise DeclarationError, "Trustmark supports literal default values only"
+        end
         literal = found[name]
-        unless literal
+        if literal.equal?(NOT_LITERAL)
           raise DeclarationError, "Trustmark supports literal default values only"
         end
         values[name] = literal
       end
       [values, frozen_string_file?(path)]
+    end
+
+    def apply_default(value, missing, defaults, name, frozen_strings)
+      return value unless value.equal?(missing)
+
+      stored = defaults.fetch(name)
+      return [] if stored.equal?(EMPTY_ARRAY)
+      return {} if stored.equal?(EMPTY_HASH)
+      return stored.dup if stored.is_a?(String) && !frozen_strings
+
+      stored
     end
 
     def frozen_string_file?(path)
@@ -82,32 +103,43 @@ module Trustmark
 
     def prism_literal(node)
       case node
-      when Prism::IntegerNode, Prism::StringNode, Prism::SymbolNode,
-           Prism::NilNode, Prism::TrueNode, Prism::FalseNode
-        node.slice
+      when Prism::IntegerNode
+        node.value
+      when Prism::StringNode
+        node.heredoc? ? NOT_LITERAL : node.unescaped.dup.freeze
+      when Prism::SymbolNode
+        node.unescaped.to_sym
+      when Prism::NilNode
+        nil
+      when Prism::TrueNode
+        true
+      when Prism::FalseNode
+        false
       when Prism::ArrayNode
-        node.elements.empty? ? node.slice : nil
+        node.elements.empty? ? EMPTY_ARRAY : NOT_LITERAL
       when Prism::HashNode
-        node.elements.empty? ? node.slice : nil
+        node.elements.empty? ? EMPTY_HASH : NOT_LITERAL
+      else
+        NOT_LITERAL
       end
     end
 
     def ripper_defaults(path, line, name)
       require "ripper"
-      sexp = Ripper.sexp(File.read(path))
+      source = File.read(path)
+      sexp = Ripper.sexp(source)
       callable = find_ripper_callable(sexp, name.to_s, line)
       return unless callable
 
-      params = callable
       found = {}
-      Array(params[2]).each do |parameter|
-        found[parameter[0][1].to_sym] = ripper_literal(parameter[1], path)
+      Array(callable[2]).each do |parameter|
+        found[parameter[0][1].to_sym] = ripper_literal(parameter[1], source, parameter[0])
       end
-      Array(params[5]).each do |parameter|
+      Array(callable[5]).each do |parameter|
         label = parameter[0]
         next unless label.is_a?(Array) && parameter[1]
 
-        found[label[1].to_s.delete_suffix(":").to_sym] = ripper_literal(parameter[1], path)
+        found[label[1].to_s.delete_suffix(":").to_sym] = ripper_literal(parameter[1], source, label)
       end
       found
     end
@@ -135,48 +167,168 @@ module Trustmark
       nil
     end
 
-    def ripper_literal(node, path)
-      return unless node.is_a?(Array)
+    def ripper_literal(node, source, anchor)
+      return NOT_LITERAL unless node.is_a?(Array)
 
       case node[0]
-      when :@int, :symbol_literal, :nil, :true, :false
-        ripper_source(node)
+      when :@int
+        Integer(node[1])
+      when :var_ref
+        ripper_keyword(node[1])
       when :@kw
-        node[1] if %w[nil true false].include?(node[1])
-      when :string_literal
-        ripper_quoted_source(path, node) if ripper_plain_string?(node[1])
-      when :symbol
-        inner = node[1]
-        ripper_source(node) if inner.is_a?(Array) && inner[0] == :symbol_literal
+        ripper_keyword(node)
       when :unary
-        ripper_source(node) if node[1] == :-@ && node[2].is_a?(Array) && node[2][0] == :@int
+        ripper_unary_integer(node)
+      when :symbol_literal
+        ripper_bare_symbol(node[1])
+      when :dyna_symbol
+        ripper_quoted_symbol(node, source, anchor)
+      when :string_literal
+        ripper_string(node, source, anchor)
       when :array
-        ripper_source(node) if node[1].nil? || node[1] == []
+        node[1].nil? || node[1] == [] ? EMPTY_ARRAY : NOT_LITERAL
       when :hash
-        ripper_source(node) if node[1].nil?
+        node[1].nil? ? EMPTY_HASH : NOT_LITERAL
+      else
+        NOT_LITERAL
       end
     end
 
-    def ripper_quoted_source(path, node)
-      part = node[1].drop(1).find { |child| child.is_a?(Array) && child[0] == :@tstring_content }
-      return node[1] == [:string_content] || node[1].drop(1).empty? ? '""' : nil unless part
+    def ripper_keyword(node)
+      return NOT_LITERAL unless node.is_a?(Array) && node[0] == :@kw
 
-      line_no, column = part[2]
-      line = File.readlines(path)[line_no - 1]
-      start = column
-      start -= 1 while start.positive? && line[start] != '"' && line[start] != "'"
-      quote = line[start]
-      finish = start + 1
-      while finish < line.length
-        if line[finish] == "\\"
-          finish += 2
+      case node[1]
+      when "nil" then nil
+      when "true" then true
+      when "false" then false
+      else NOT_LITERAL
+      end
+    end
+
+    def ripper_unary_integer(node)
+      return NOT_LITERAL unless node[2].is_a?(Array) && node[2][0] == :@int
+
+      value = Integer(node[2][1])
+      case node[1]
+      when :-@ then -value
+      when :+@ then value
+      else NOT_LITERAL
+      end
+    end
+
+    def ripper_bare_symbol(node)
+      return NOT_LITERAL unless node.is_a?(Array) && node[0] == :symbol
+
+      ident = node[1]
+      return NOT_LITERAL unless ident.is_a?(Array) && [:@ident, :@const, :@op, :@kw, :@gvar, :@ivar, :@cvar].include?(ident[0])
+
+      ident[1].to_sym
+    end
+
+    def ripper_quoted_symbol(node, source, anchor)
+      return NOT_LITERAL unless ripper_plain_string?(node[1])
+
+      text = ripper_string_value(node[1], source, anchor, symbol: true)
+      text.equal?(NOT_LITERAL) ? NOT_LITERAL : text.to_sym
+    end
+
+    def ripper_string(node, source, anchor)
+      return NOT_LITERAL unless ripper_plain_string?(node[1])
+      return NOT_LITERAL if ripper_heredoc?(node, source, anchor)
+
+      ripper_string_value(node[1], source, anchor, symbol: false)
+    end
+
+    def ripper_heredoc?(node, source, anchor)
+      position = ripper_content_position(node[1])
+      return true if position && position[0] != anchor[2][0]
+
+      index = ripper_default_index(source, anchor)
+      index && source[index, 2] == "<<"
+    end
+
+    def ripper_string_value(content, source, anchor, symbol:)
+      index = ripper_default_index(source, anchor)
+      return NOT_LITERAL unless index
+
+      index += 1 if symbol && source[index] == ":"
+      slice = scan_quoted(source, index)
+      return NOT_LITERAL unless slice
+
+      value = eval(slice)
+      value.is_a?(String) ? value.freeze : NOT_LITERAL
+    rescue SyntaxError
+      NOT_LITERAL
+    end
+
+    def ripper_default_index(source, anchor)
+      line_no, column = anchor[2]
+      line_start = 0
+      (line_no - 1).times do
+        newline = source.index("\n", line_start)
+        return unless newline
+
+        line_start = newline + 1
+      end
+      index = line_start + column + anchor[1].to_s.length
+      index += 1 while index < source.length && source[index] =~ /\s/
+      if source[index] == "="
+        index += 1
+        index += 1 while index < source.length && source[index] =~ /\s/
+      end
+      index
+    end
+
+    def ripper_content_position(node)
+      return unless node.is_a?(Array)
+
+      node.drop(1).each do |part|
+        return part[2] if part.is_a?(Array) && part[0] == :@tstring_content
+      end
+      nil
+    end
+
+    def scan_quoted(source, index)
+      return if index >= source.length
+
+      if source[index] == "'" || source[index] == '"'
+        return scan_delimited(source, index, source[index], source[index])
+      end
+      if source[index, 2] == "%q" || source[index, 2] == "%Q"
+        opener = source[index + 2]
+        return unless opener
+
+        closer = { "(" => ")", "[" => "]", "{" => "}", "<" => ">" }[opener] || opener
+        slice = scan_delimited(source, index + 2, opener, closer)
+        return unless slice
+
+        return source[index, 2] + slice
+      end
+      nil
+    end
+
+    def scan_delimited(source, index, opener, closer)
+      return unless source[index] == opener
+
+      cursor = index + 1
+      depth = 1
+      while cursor < source.length
+        char = source[cursor]
+        if char == "\\"
+          cursor += 2
           next
         end
-        break if line[finish] == quote
-
-        finish += 1
+        if opener != closer && char == opener
+          depth += 1
+        elsif char == closer
+          depth -= 1
+          return source[index..cursor] if depth.zero?
+        elsif char == "\n" && opener == closer
+          return
+        end
+        cursor += 1
       end
-      line[start..finish]
+      nil
     end
 
     def ripper_plain_string?(node)
@@ -184,20 +336,6 @@ module Trustmark
       return false unless node.is_a?(Array) && node[0] == :string_content
 
       node.drop(1).all? { |part| part.is_a?(Array) && part[0] == :@tstring_content }
-    end
-
-    def ripper_source(node)
-      case node[0]
-      when :@int, :@kw then node[1]
-      when :symbol_literal then ":#{node[1][1]}"
-      when :nil then "nil"
-      when :true then "true"
-      when :false then "false"
-      when :unary then "-#{node[2][1]}"
-      when :array then "[]"
-      when :hash then "{}"
-      when :symbol then ":#{node[1][1][1]}"
-      end
     end
   end
 end
