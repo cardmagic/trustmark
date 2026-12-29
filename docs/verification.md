@@ -1,0 +1,50 @@
+# Verification model (0.1)
+
+Trustmark uses Prism to parse Ruby, translates a whitelisted expression
+subset to SMT-LIB, and asks an external Z3 solver to discharge obligations.
+It does not run the source file. Runtime and proof consume the same contract
+declaration but use different interpreters.
+
+A proof needs an adjacent instance method and `contract do ... end` in a
+lexical class/module with an earlier `extend Trustmark`, explicit `inputs`
+mapping required positional parameters to Integer, `returns Integer`,
+`pure`, and one or more `ensures` blocks. Preconditions are optional.
+Predicate positional parameters correspond to method arguments; postconditions
+have an additional result parameter. The method must be a single modeled
+expression. Supported: arbitrary-precision integer literals, arithmetic
+`+`, `-`, `*`, unary negation, integer comparisons, typed equality, boolean
+operations, and an explicit `if ... else ... end` expression. Nonlinear
+arithmetic may be undecidable; solver unknown or timeout is not a proof.
+
+The solver checks the conjunction of input predicates for satisfiability, then
+checks the existence of an input satisfying those predicates and violating any
+postcondition with the method body substituted for the result. Unsatisfiable
+violation query yields PROVED; satisfiable yields COUNTEREXAMPLE with model.
+Unsatisfiable preconditions yield VACUOUS. All other results fail the CLI.
+
+The trust boundary includes the parser, translation, solver and modeled
+semantics. Integer math is unbounded. Standard Ruby Integer operators, normal
+lexical resolution of Integer and Trustmark, and no monkey-patching,
+metaprogramming, overrides, refinements, or altered runtime dispatch are
+assumed. These are source-level, mathematical model results, not proof
+certificates for arbitrary executing Ruby. No verified compiler, Lean proof,
+floating-point rounding, arrays/hashes, loops, IO, native extensions, Ruby
+exceptions or arbitrary method calls are modeled. A proof is not a promise
+of termination or resource availability outside the supported expressions.
+
+Runtime contracts support required positional arguments only (Ruby keyword,
+optional/rest/destructured parameters are rejected). They wrap instance
+methods when defined, preserve normal return values and forward blocks.
+Postconditions get the original argument references, not immutable snapshots
+of mutable state. No purity enforcement at runtime, no inherited-contract
+subtyping, no automatic instrumentation of subclass overrides or singleton
+methods, no runtime security boundary, no RBS/Sorbet inference or plugins yet.
+A redefinition within the same owner retains its previous contract unless a
+new one is declared. Runtime assertions do not prove universal correctness.
+
+Classifier examples: `counts.rb` proves integer count-update properties of a
+small standalone model, not the full Classifier implementation.
+`best_label.rb` demonstrates runtime checks for real-shaped score selection
+and specifically returns UNSUPPORTED from static verification. Bridging actual
+Classifier math and PackedArena requires a defined numeric model, structural
+proofs for collections and native code, and validated correspondence.

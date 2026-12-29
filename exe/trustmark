@@ -1,0 +1,22 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+require "trustmark/verifier"
+
+unless ARGV.shift == "verify" && !ARGV.empty?
+  warn "Usage: trustmark verify FILE..."
+  exit 2
+end
+
+success = true
+ARGV.each do |path|
+  begin
+    Trustmark::Verifier::Check.new.file(path).each do |result|
+      puts "#{path}:#{result.line}: #{result.status.to_s.upcase} #{result.name}: #{result.detail}"
+      success &&= result.status == :proved
+    end
+  rescue SystemCallError => error
+    warn error.message
+    success = false
+  end
+end
+exit(success ? 0 : 1)

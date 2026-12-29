@@ -1,0 +1,89 @@
+# Trustmark
+
+Executable contracts and optional formal verification for Ruby. Describe what a
+method promises immediately above the method, alongside RBS-inline or Sorbet
+annotations. The same declaration can be enforced at runtime and, for a
+deliberately restricted subset, checked without executing the Ruby program.
+
+**Early local prototype (0.1.0).** The verifier is not a general-purpose Ruby
+verifier. It proves supported integer expressions under explicit assumptions;
+Ruby methods outside the subset are runtime-checked only, never reported proved.
+
+## Runtime example
+
+```ruby
+require "trustmark"
+
+class TrainingCounts
+  extend Trustmark
+
+  contract do
+    inputs count: Integer, amount: Integer
+    returns Integer
+    requires { |count, amount| count >= 0 && amount >= 0 }
+    ensures { |count, amount, result| result == count + amount && result >= count }
+    pure
+  end
+  def train(count, amount)
+    count + amount
+  end
+end
+
+TrainingCounts.new.train(8, 2)  # => 10
+TrainingCounts.new.train(-1, 2) # raises Trustmark::PreconditionError
+```
+
+A precondition receives all positional arguments. A postcondition receives those
+same arguments followed by the result; every normal return is checked. Optional
+`inputs` and `returns` validate Ruby types. A method raising an exception is not
+a normal return; its original exception propagates. `pure` is a declaration for
+verification, not a runtime security sandbox. Contract predicates should be pure.
+
+For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
+
+```ruby
+# @rbs (Hash[String, Float]) -> String
+contract do
+  requires { |scores| !scores.empty? && scores.values.all?(&:finite?) }
+  ensures do |scores, result|
+    scores.key?(result) && scores.values.all? { |score| score <= scores.fetch(result) }
+  end
+end
+def best_label(scores)
+  scores.max_by { |_, score| score }.first
+end
+```
+
+This has runtime enforcement, not a static proof of floating-point behavior.
+
+## Verification
+
+Install Z3 separately and put it on PATH. The normal runtime does not invoke Z3.
+Run the solver against a source file without loading or evaluating that file:
+
+```sh
+bundle exec trustmark verify examples/counts.rb
+# or, from a source checkout:
+ruby -Ilib exe/trustmark verify examples/counts.rb
+```
+
+A successful result means no counterexample exists to the postcondition in the
+supported integer model, assuming standard built-in Ruby Integer behavior. The
+checker first tests that the preconditions are satisfiable; a vacuous contract,
+counterexample, unsupported syntax, unavailable solver, or unknown result all
+exit nonzero. This does not certify general Ruby execution or a whole classifier.
+
+See [the verification model](docs/verification.md) for supported constructs,
+assumptions and limitations, and [prior art](docs/prior-art.md) for reuse decisions.
+
+## Development
+
+Ruby 3.3+ and Prism 1.8+; Z3 required for verifier integration tests.
+
+```sh
+bundle install
+bundle exec rake
+gem build trustmark.gemspec
+```
+
+MIT licensed. This local prototype has not yet been published.
