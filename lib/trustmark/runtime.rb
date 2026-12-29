@@ -2,6 +2,12 @@
 
 require_relative "version"
 
+begin
+  require "trustmark_native"
+rescue LoadError
+  require File.expand_path("../../ext/trustmark_native/trustmark_native", __dir__)
+end
+
 module Trustmark
   SOURCE = File.expand_path(__FILE__)
   SAFE_PARAMETER_NAME = /\A[_\p{L}][_\p{L}\p{N}]*\z/
@@ -154,7 +160,6 @@ module Trustmark
       hook = Module.new do
         def method_added(name)
           unless instance_variable_get(:@trustmark_resolving_sig) || instance_variable_get(:@trustmark_aliasing) || instance_variable_get(:@trustmark_wrapping)
-            Trustmark::Internal.apply_default_visibility(self, name)
             Trustmark::Internal.remember_redefined_method(self, name)
             Trustmark::Internal.remember_signature(self, name)
             Trustmark::Internal.restore_redefined_method(self, name)
@@ -172,7 +177,7 @@ module Trustmark
         end
 
         def private_class_method(*names)
-          result = super
+          result = super(*names)
           Trustmark::Internal.remirror_named_singleton(self, names)
           result
         end
@@ -209,9 +214,7 @@ module Trustmark
 
     def alias_method(new_name, old_name)
       @trustmark_aliasing = true
-      result = super
-      Internal.rebind_alias(self, result)
-      result
+      Internal.alias_without_wrapper(self, old_name) { super }
     ensure
       @trustmark_aliasing = false
     end

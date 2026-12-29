@@ -14,34 +14,6 @@ module Trustmark
       install_visibility_hooks(owner)
     end
 
-    def class_body_frame?
-      frame = caller_locations(2, 8)&.find do |location|
-        label = location.base_label.to_s
-        label.include?("<class:") || label.include?("<module:") || %w[new class_eval module_eval class_exec module_exec].include?(label)
-      end
-      !frame.nil?
-    end
-
-    def watch_body_close(owner)
-      existing = owner.instance_variable_get(:@trustmark_body_close_trace)
-      existing&.disable
-      trace = TracePoint.new(:end, :b_return) do |tp|
-        next unless tp.self.equal?(owner)
-        if tp.event == :b_return
-          frames = caller_locations(1, 6) || []
-          next unless frames.any? { |frame| %w[new class_eval module_eval class_exec module_exec].include?(frame.base_label) }
-        end
-
-        sync_contracted_visibility(owner)
-        owner.instance_variable_set(:@trustmark_default_visibility, :public)
-        owner.instance_variable_set(:@trustmark_module_function, false)
-        trace.disable
-        owner.instance_variable_set(:@trustmark_body_close_trace, nil)
-      end
-      owner.instance_variable_set(:@trustmark_body_close_trace, trace)
-      trace.enable
-    end
-
     def remove_wrapper(owner, name)
       mod = owner.instance_variable_get(:@trustmark_wrapper_module)
       return unless mod
@@ -80,7 +52,6 @@ module Trustmark
       return if name.to_s.start_with?("__trustmark_")
 
       rebind_alias(owner, name)
-      apply_default_visibility(owner, name)
       mirror_owner_visibility(owner, name)
 
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
@@ -197,7 +168,10 @@ module Trustmark
 
     def on_singleton_method_added(owner, name)
       return if owner.instance_variable_get(:@trustmark_wrapping)
-      return if owner.instance_variable_get(:@trustmark_module_function)
+      if PRIVATE_DEFINED.bind_call(owner, name, false) && PUBLIC_DEFINED.bind_call(owner.singleton_class, name)
+        wrap_module_function(owner, name)
+        return
+      end
       return unless owner.instance_variable_get(:@trustmark_pending)
 
       owner.instance_variable_set(:@trustmark_pending, nil)
@@ -443,7 +417,7 @@ module Trustmark
       return if names.empty?
 
       sync_contracted_visibility(owner)
-      names.each { |name| mirror_singleton_visibility(owner, :private, [name.to_sym]) }
+      names.flatten.each { |name| mirror_singleton_visibility(owner, :private, [name.to_sym]) }
     end
 
     def user_method(owner, name)
@@ -475,53 +449,6 @@ module Trustmark
         method = method.super_method
       end
       method || owner.instance_method(name)
-    end
-
-    def change_visibility(owner, visibility, names)
-      return owner if names.empty?
-
-      mirror_visibility(owner, visibility, names)
-      owner
-    end
-
-    def change_module_function(owner, names)
-      return owner if names.empty?
-
-      names.each { |name| apply_module_function(owner, name.to_sym) }
-      owner
-    end
-
-    def apply_send_visibility(owner, name)
-      visibility = owner.instance_variable_get(:@trustmark_send_visibility)
-      return unless visibility
-
-      owner.instance_variable_set(:@trustmark_send_visibility, nil)
-      owner.send(visibility, name) unless visibility == :public
-    end
-
-    def remember_default_visibility(owner, visibility)
-      owner.instance_variable_set(:@trustmark_default_visibility, visibility)
-    end
-
-    def apply_default_visibility(owner, name)
-      unless class_body_frame?
-        owner.instance_variable_set(:@trustmark_default_visibility, nil)
-        owner.instance_variable_set(:@trustmark_module_function, false)
-        return
-      end
-
-      return if owner.private_method_defined?(name, false) || owner.protected_method_defined?(name, false)
-
-      if owner.instance_variable_get(:@trustmark_module_function)
-        owner.send(:private, name)
-        singleton = owner.singleton_class
-        singleton.send(:define_method, name, owner.instance_method(name))
-        singleton.send(:public, name)
-        return
-      end
-
-      visibility = owner.instance_variable_get(:@trustmark_default_visibility) || :public
-      owner.send(visibility, name) unless visibility == :public
     end
 
     def mirror_owner_visibility(owner, name)
@@ -689,10 +616,13 @@ module Trustmark
 
     def fail_closed(owner, name, error)
       message = error.message
+      visibility = owner_visibility(owner, name)
+      remove_wrapper(owner, name)
       owner.instance_variable_set(:@trustmark_wrapping, true)
       SorbetAdapter.without_method_hooks do
         owner.send(:define_method, name) { |*| raise DeclarationError, message }
       end
+      owner.send(visibility, name)
       contracts = owner.instance_variable_get(:@trustmark_contracts)
       contracts&.delete(name)
       SorbetAdapter.consume_pending_declaration
@@ -786,6 +716,10 @@ module Trustmark
       apply_module_function(owner, name)
     end
 
+    def wrap_named_module_functions(owner, names)
+      names.flatten.each { |name| wrap_module_function(owner, name.to_sym) }
+    end
+
     def sync_contracted_visibility(owner)
       return if Thread.current[:trustmark_syncing_visibility]
 
@@ -814,50 +748,8 @@ module Trustmark
       return if owner.instance_variable_get(:@trustmark_visibility_hooks)
 
       owner.instance_variable_set(:@trustmark_visibility_hooks, true)
-      hooks = Module.new do
-        def private(*names)
-          result = super
-          if names.empty?
-            Trustmark::Internal.remember_default_visibility(self, :private)
-          else
-            Trustmark::Internal.remirror_named(self, names)
-          end
-          result
-        end
-
-        def protected(*names)
-          result = super
-          if names.empty?
-            Trustmark::Internal.remember_default_visibility(self, :protected)
-          else
-            Trustmark::Internal.remirror_named(self, names)
-          end
-          result
-        end
-
-        def public(*names)
-          result = super
-          if names.empty?
-            Trustmark::Internal.remember_default_visibility(self, :public)
-          else
-            Trustmark::Internal.remirror_named(self, names)
-          end
-          result
-        end
-
-        def module_function(*names)
-          result = super
-          if names.empty?
-            Trustmark::Internal.remember_default_visibility(self, :private)
-            instance_variable_set(:@trustmark_module_function, true)
-          else
-            names.each { |name| Trustmark::Internal.wrap_module_function(self, name.to_sym) }
-          end
-          result
-        end
-
-        private :private, :protected, :public, :module_function
-      end
+      hooks = Module.new
+      TrustmarkNative.install_visibility_hooks(hooks)
       owner.singleton_class.prepend(hooks)
       owner.instance_variable_set(:@trustmark_visibility_hook_module, hooks)
     end
@@ -873,28 +765,52 @@ module Trustmark
     end
 
     def remirror_named(owner, names)
-      return if names.empty?
-
-      names.each do |name|
+      names.flatten.each do |name|
         name = name.to_sym
-        next unless (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
+        next unless PRIVATE_DEFINED.bind_call(owner, name, false) || PROTECTED_DEFINED.bind_call(owner, name, false) || PUBLIC_DEFINED.bind_call(owner, name, false)
 
         mirror_visibility(owner, owner_visibility(owner, name), [name])
       end
     end
 
+    def alias_without_wrapper(owner, old_name)
+      mod = owner.instance_variable_get(:@trustmark_wrapper_module)
+      name = old_name.to_sym
+      return yield unless mod && wrapper_defined?(mod, name)
+
+      visibility = if mod.private_method_defined?(name)
+        :private
+      elsif mod.protected_method_defined?(name)
+        :protected
+      else
+        :public
+      end
+      method = mod.instance_method(name)
+      owner.instance_variable_set(:@trustmark_wrapping, true)
+      mod.send(:remove_method, name)
+      owner.instance_variable_set(:@trustmark_wrapping, false)
+      yield
+    ensure
+      if method
+        owner.instance_variable_set(:@trustmark_wrapping, true)
+        mod.send(:define_method, name, method)
+        mod.send(visibility, name)
+        owner.instance_variable_set(:@trustmark_wrapping, false)
+      end
+    end
+
     module_function(
-      :attach, :class_body_frame?, :remember_default_visibility, :remember_redefined_method, :restore_redefined_method, :preserve_signature_after_redefinition, :remember_signature, :watch_body_close, :invoke_unsigned, :remove_wrapper, :sorbet_replacement?, :on_method_added, :remember_user_method,
+      :attach, :remember_redefined_method, :restore_redefined_method, :preserve_signature_after_redefinition, :remember_signature, :invoke_unsigned, :remove_wrapper, :sorbet_replacement?, :on_method_added, :remember_user_method,
       :on_singleton_method_added, :install, :install_wrapper, :invoke, :ensure_signature_supported, :run_contract, :build_validator,
-      :wrapper_module, :wrapper_owner, :alias_owner_method, :user_method, :callable_implementation, :owner_implementation,
-      :change_visibility, :change_module_function, :apply_send_visibility, :apply_default_visibility, :mirror_owner_visibility, :mirror_singleton_visibility,
+      :wrapper_module, :wrapper_owner, :alias_owner_method, :alias_without_wrapper, :user_method, :callable_implementation, :owner_implementation,
+      :mirror_owner_visibility, :mirror_singleton_visibility,
       :remirror_visibility_call, :remirror_named_singleton,
-      :apply_default_visibility, :apply_module_function, :alias_method?, :rebind_alias, :mirror_visibility,
+      :apply_module_function, :alias_method?, :rebind_alias, :mirror_visibility,
       :wrapper_defined?, :visibility_of, :inherited_visibility, :owner_private?, :owner_protected?,
       :wrapper_public?, :implementation_location, :method_parameters, :wrapper_header, :unused_local,
       :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
-      :sync_visibility_query, :sync_contracted_visibility_now, :owner_visibility, :invalidate_prepend, :user_prepended?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function,
+      :sync_visibility_query, :sync_contracted_visibility_now, :owner_visibility, :invalidate_prepend, :user_prepended?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :wrap_named_module_functions,
       :sync_contracted_visibility, :install_visibility_hooks, :uninstall_visibility_hooks,
       :remirror_named
     )

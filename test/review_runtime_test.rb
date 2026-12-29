@@ -1071,4 +1071,106 @@ class ReviewRuntimeTest < Minitest::Test
     ObjectSpace.each_object(TracePoint) { |trace| count += 1 if trace.enabled? }
     count
   end
+
+  def test_bare_private_does_not_carry_into_a_later_reopen
+    klass = Class.new do
+      extend Trustmark
+      private
+    end
+    klass.class_eval do
+      def later = 1
+    end
+    assert klass.public_method_defined?(:later)
+    assert_equal 1, klass.new.later
+
+    reopened = Class.new { extend Trustmark }
+    reopened.class_eval { private }
+    reopened.class_eval { def later = 1 }
+    assert reopened.public_method_defined?(:later)
+
+    sent = Class.new { extend Trustmark }
+    sent.send(:private)
+    sent.send(:define_method, :later) { 1 }
+    assert sent.public_method_defined?(:later)
+
+    evaluated = Class.new { extend Trustmark }
+    evaluated.send(:private)
+    evaluated.class_eval { def later = 1 }
+    assert evaluated.public_method_defined?(:later)
+  end
+
+  def test_bare_protected_and_module_function_do_not_carry_forward
+    klass = Class.new { extend Trustmark }
+    klass.class_eval { protected }
+    klass.class_eval { def later = 1 }
+    assert klass.public_method_defined?(:later)
+
+    mod = Module.new { extend Trustmark }
+    mod.module_eval { module_function }
+    mod.module_eval { def later = 1 }
+    assert mod.public_method_defined?(:later)
+    refute mod.respond_to?(:later)
+  end
+
+  def test_visibility_macros_accept_arrays_and_attr_helpers
+    klass = Class.new do
+      extend Trustmark
+      attr_reader :plain
+      private attr_reader :foo
+      private attr_accessor :bar
+      def baz = 1
+      def qux = 2
+      private [:baz, "qux"]
+      private def hidden = 3
+    end
+    assert klass.private_method_defined?(:foo)
+    assert klass.private_method_defined?(:bar)
+    assert klass.private_method_defined?(:baz)
+    assert klass.private_method_defined?(:qux)
+    assert klass.private_method_defined?(:hidden)
+    assert_raises(NoMethodError) { klass.new.foo }
+    assert_equal 3, klass.new.send(:hidden)
+
+    singleton = Class.new do
+      extend Trustmark
+      def self.cm = 4
+      private_class_method [:cm]
+    end
+    assert singleton.singleton_class.private_method_defined?(:cm)
+    assert_raises(NoMethodError) { singleton.cm }
+    assert_equal 4, singleton.send(:cm)
+  end
+
+  def test_rejected_private_method_stays_private
+    klass = Class.new { extend Trustmark }
+    error = assert_raises(Trustmark::DeclarationError) do
+      klass.class_eval do
+        private
+        contract do
+          requires { |a, b| true }
+        end
+        def bad(x) = x
+      end
+    end
+    assert_match(/required positional|positional/, error.message)
+    assert klass.private_method_defined?(:bad)
+    assert_raises(NoMethodError) { klass.new.bad(1) }
+    assert_raises(Trustmark::DeclarationError) { klass.new.send(:bad, 1) }
+  end
+
+  def test_alias_method_fires_method_added_once
+    seen = []
+    klass = Class.new
+    klass.extend(Trustmark)
+    klass.define_singleton_method(:method_added) do |name|
+      seen << name
+      super(name)
+    end
+    klass.class_eval do
+      def ident(x) = x
+      alias_method :copy, :ident
+    end
+    assert_equal [:ident, :copy], seen
+    assert_equal 1, klass.new.copy(1)
+  end
 end

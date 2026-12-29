@@ -21,6 +21,9 @@
   the original method, not the alias.
 - A `class_eval` string redefinition of a signed method runs the new body.
   `class_eval { private; def hidden = 1 }` keeps `hidden` private.
+- Bare `private`, `protected`, and `module_function` keep Ruby's own default
+  visibility. They do not carry into a later reopen, `class_eval`, or
+  `define_method`. Named visibility calls accept symbols, strings, and arrays.
 
 ## 0.2.0
 
