@@ -9,10 +9,6 @@
       {
         "group": "Guide",
         "pages": ["README", "docs/verification"]
-      },
-      {
-        "group": "Project",
-        "pages": ["docs/release", "docs/prior-art"]
       }
     ]
   }
