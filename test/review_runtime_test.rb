@@ -4,7 +4,9 @@ require "minitest/autorun"
 require "trustmark"
 require "sorbet-runtime"
 require "tmpdir"
-require "tmpdir"
+require "weakref"
+require "open3"
+require "rbconfig"
 
 class ReviewRuntimeTest < Minitest::Test
   def test_contracted_super_does_not_recurse
@@ -53,6 +55,14 @@ class ReviewRuntimeTest < Minitest::Test
       def keywords
         yield(k: 1)
       end
+
+      def configure(&blk)
+        instance_eval(&blk)
+      end
+
+      def capture(&blk)
+        blk
+      end
     end
     block = proc { |a = 1, b = 2| [a, b] }
     assert_equal [1, 2], klass.new.defaults(&block)
@@ -61,17 +71,17 @@ class ReviewRuntimeTest < Minitest::Test
     assert_equal 1, seen
 
     original = proc { |a = 1, b = 2| [a, b] }
-    arity = Class.new do
-      extend Trustmark
-      contract do
-        ensures { |result| true }
-      end
-      def capture
-        yield
-      end
-    end
     assert_equal 0, original.arity
-    assert_equal [1, 2], arity.new.capture(&original)
+    captured = klass.new.capture(&original)
+    assert_same original, captured
+    assert_equal 0, captured.arity
+    assert_equal [1, 2], klass.new.defaults(&original)
+
+    dsl = klass.new.configure(&proc { :dsl })
+    assert_equal :dsl, dsl
+    receiver = nil
+    klass.new.configure(&proc { receiver = self })
+    assert_instance_of klass, receiver
   end
 
   def test_repeated_underscore_parameters_keep_both_arguments
@@ -571,8 +581,8 @@ class ReviewRuntimeTest < Minitest::Test
       alias_method :copy, :original
       def later(x) = x
     end
-    assert_equal 1, klass.new.copy(1)
-    assert_raises(Trustmark::PostconditionError) { klass.new.later(1) }
+    assert_raises(Trustmark::PostconditionError) { klass.new.copy(1) }
+    assert_equal 1, klass.new.later(1)
   end
 
   def test_run_all_sig_blocks_before_the_first_call
@@ -855,8 +865,32 @@ class ReviewRuntimeTest < Minitest::Test
     SignedAfterCall.prepend(Module.new { def ident(x) = super })
     error = assert_raises(Trustmark::DeclarationError) { SignedAfterCall.new.ident(1) }
     assert_match(/prepended/, error.message)
+
+    path = File.join(Dir.tmpdir, "trustmark_signed_prepend_unrelated.rb")
+    File.write(path, <<~RUBY)
+      class SignedUnrelatedPrepend
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |x, result| result == x }
+        end
+        sig { params(x: Integer).returns(Integer) }
+        def ident(x) = x
+      end
+    RUBY
+    load path
+    SignedUnrelatedPrepend.prepend(Module.new { def helper(x) = x })
+    assert_equal 1, SignedUnrelatedPrepend.new.ident(1)
+    assert_equal 1, SignedUnrelatedPrepend.new.helper(1)
   ensure
+    %w[SignedAfterCall SignedUnrelatedPrepend SignedBefore SignedAfter].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
     File.delete(path) if path && File.exist?(path)
+    %w[trustmark_signed_prepend.rb trustmark_signed_prepend_after.rb trustmark_signed_prepend_unrelated.rb].each do |name|
+      candidate = File.join(Dir.tmpdir, name)
+      File.delete(candidate) if File.exist?(candidate)
+    end
   end
 
   def test_forward_referenced_sig_constant_loads_like_plain_sorbet
@@ -1699,5 +1733,575 @@ class ReviewRuntimeTest < Minitest::Test
     Object.send(:remove_const, :NestedOuter) if Object.const_defined?(:NestedOuter)
     Object.send(:remove_const, :NestedInner) if Object.const_defined?(:NestedInner)
     File.delete(path) if path && File.exist?(path)
+  end
+
+  def test_alias_runs_the_contract
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x| x > 0 }
+      end
+      def ident(x) = x
+      alias_method :copy, :ident
+    end
+    assert_raises(Trustmark::PreconditionError) { klass.new.copy(-1) }
+    klass.class_eval "alias copy2 ident"
+    assert_raises(Trustmark::PreconditionError) { klass.new.copy2(-1) }
+  end
+
+  def test_alias_replacement_keeps_the_contract
+    klass = Class.new do
+      extend Trustmark
+      def other(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      def save(x) = x
+      alias_method :save, :other
+    end
+    assert_raises(Trustmark::PreconditionError) { klass.new.save(-1) }
+    assert_equal 1, klass.new.save(1)
+
+    keyword = Class.new do
+      extend Trustmark
+      def other(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      def save(x) = x
+    end
+    keyword.class_eval "alias save other"
+    assert_raises(Trustmark::PreconditionError) { keyword.new.save(-1) }
+  end
+
+  def test_signed_private_and_protected_methods_keep_visibility_after_the_first_call
+    [true, false].product(%i[private protected]).each do |trustmark_first, visibility|
+      path = File.join(Dir.tmpdir, "trustmark_signed_vis_#{trustmark_first}_#{visibility}.rb")
+      File.write(path, <<~RUBY)
+        class SignedVis
+          extend #{trustmark_first ? "Trustmark" : "T::Sig"}
+          extend #{trustmark_first ? "T::Sig" : "Trustmark"}
+          #{visibility}
+          contract do
+            ensures { |x, result| result == x }
+          end
+          sig { params(x: Integer).returns(Integer) }
+          def hidden(x) = x
+        end
+      RUBY
+      load path
+      klass = SignedVis
+      predicate = visibility == :private ? :private_method_defined? : :protected_method_defined?
+      assert klass.public_send(predicate, :hidden)
+      assert_equal 1, klass.new.send(:hidden, 1)
+      assert klass.public_send(predicate, :hidden)
+      refute klass.public_method_defined?(:hidden)
+    ensure
+      Object.send(:remove_const, :SignedVis) if Object.const_defined?(:SignedVis)
+      File.delete(path) if path && File.exist?(path)
+    end
+  end
+
+  def test_contract_wrapper_keeps_the_implementation_off_the_owner
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    refute_includes klass.private_instance_methods(false), :__trustmark_impl_ident
+    refute klass.instance_methods(false).grep(/trustmark/).any?
+    assert_equal 1, klass.new.ident(1)
+  end
+
+  def test_unsigned_anonymous_contracted_class_can_be_garbage_collected
+    script = <<~'RUBY'
+      require "trustmark"
+      require "weakref"
+
+      def weak_anonymous_contracted_classes(count)
+        classes = count.times.map do
+          Class.new do
+            extend Trustmark
+            contract do
+              ensures { |x, result| result == x }
+            end
+            def ident(x) = x
+          end
+        end
+        classes.each { |klass| raise "contract missing" unless klass.new.ident(1) == 1 }
+        classes.map { |klass| WeakRef.new(klass) }
+      end
+
+      refs = nil
+      Thread.new { refs = weak_anonymous_contracted_classes(40) }.join
+      8.times { GC.start(full_mark: true, immediate_sweep: true) }
+      collected = refs.count { |ref| !ref.weakref_alive? }
+      abort "collected #{collected} of 40 anonymous contracted classes" if collected < 30
+      puts collected
+    RUBY
+    child_env = {
+      "RUBYOPT" => nil,
+      "RUBYLIB" => nil,
+      "BUNDLE_GEMFILE" => nil,
+      "BUNDLE_PATH" => nil,
+      "BUNDLE_BIN_PATH" => nil
+    }
+    output, status = Open3.capture2e(child_env, RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+  end
+
+  def test_contract_dispatch_does_not_need_objectspace_id2ref
+    hidden = ObjectSpace.respond_to?(:_id2ref)
+    if hidden
+      ObjectSpace.singleton_class.class_eval do
+        alias_method :__trustmark_removed_id2ref, :_id2ref
+        remove_method :_id2ref
+      end
+    end
+
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x| x >= 0 }
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    assert_equal 1, klass.new.ident(1)
+    assert_raises(Trustmark::PreconditionError) { klass.new.ident(-1) }
+  ensure
+    if hidden && ObjectSpace.respond_to?(:__trustmark_removed_id2ref)
+      ObjectSpace.singleton_class.class_eval do
+        alias_method :_id2ref, :__trustmark_removed_id2ref
+        remove_method :__trustmark_removed_id2ref
+      end
+    end
+  end
+
+  def test_signed_and_unsigned_overrides_keep_the_owner_body
+    [false, true].product([false, true]).each do |signed, contracted|
+      parent = Class.new do
+        def foo(x) = :parent
+      end
+      child = Class.new(parent)
+      child.extend(T::Sig) if signed
+      child.extend(Trustmark)
+      child.class_eval do
+        if contracted
+          contract do
+            ensures { |_x, result| result == :child }
+          end
+        end
+        sig { params(x: Integer).returns(Symbol) } if signed
+        def foo(x) = :child
+      end
+      instance = child.new
+      3.times { assert_equal :child, instance.foo(1), [signed, contracted] }
+      if signed
+        assert_raises(TypeError) { instance.foo("a") }
+      end
+    end
+
+    [false, true].product([false, true]).each do |signed, contracted|
+      mod = Module.new do
+        def foo(x) = :mod
+      end
+      child = Class.new
+      child.include(mod)
+      child.extend(T::Sig) if signed
+      child.extend(Trustmark)
+      child.class_eval do
+        if contracted
+          contract do
+            ensures { |_x, result| result == :child }
+          end
+        end
+        sig { params(x: Integer).returns(Symbol) } if signed
+        def foo(x) = :child
+      end
+      instance = child.new
+      3.times { assert_equal :child, instance.foo(1), [signed, contracted, :include] }
+      if signed
+        assert_raises(TypeError) { instance.foo("a") }
+      end
+    end
+  end
+
+  def test_runtime_only_signed_override_keeps_the_owner_body
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      require "sorbet-runtime"
+      Trustmark.enable!
+
+      parent = Class.new { def foo(x) = :parent }
+      child = Class.new(parent) do
+        extend T::Sig
+        extend Trustmark
+        sig { params(x: Integer).returns(Symbol) }
+        def foo(x) = :child
+      end
+      instance = child.new
+      3.times { raise instance.foo(1).inspect unless instance.foo(1) == :child }
+      begin
+        instance.foo("a")
+        raise "missing TypeError"
+      rescue TypeError
+      end
+
+      mod = Module.new { def foo(x) = :mod }
+      included = Class.new do
+        include mod
+        extend T::Sig
+        extend Trustmark
+        sig { params(x: Integer).returns(Symbol) }
+        def foo(x) = :child
+      end
+      instance = included.new
+      3.times { raise instance.foo(1).inspect unless instance.foo(1) == :child }
+      begin
+        instance.foo("a")
+        raise "missing TypeError"
+      rescue TypeError
+      end
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+  end
+
+  def test_user_singleton_method_is_not_treated_as_module_function
+    service = Class.new do
+      extend Trustmark
+      def self.call = 2
+      private
+      contract do
+        ensures { |result| result == 1 }
+      end
+      def call = 1
+    end
+    assert_equal 2, service.call
+    assert_equal 1, service.new.send(:call)
+
+    mod = Module.new do
+      extend Trustmark
+      def self.call = :user
+      private
+      contract do
+        ensures { |result| result == 1 }
+      end
+      def call = 1
+    end
+    assert_equal :user, mod.call
+
+    helper = Module.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+      module_function :ident
+    end
+    assert_equal 3, helper.ident(3)
+    assert helper.private_method_defined?(:ident)
+    broken = Module.new do
+      extend Trustmark
+      contract do
+        requires { |x| x > 0 }
+      end
+      def ident(x) = x
+      module_function :ident
+    end
+    assert_raises(Trustmark::PreconditionError) { broken.ident(-1) }
+  end
+
+  def test_rescued_wrapper_error_does_not_skip_later_contracts
+    owner = Class.new { extend Trustmark }
+    begin
+      owner.class_eval do
+        def self.call = 2
+        private
+        contract do
+          ensures { |result| result == 1 }
+        end
+        def call = 1
+      end
+    rescue TypeError
+    end
+
+    owner.class_eval do
+      contract do
+        requires { |x| x >= 0 }
+      end
+      def ident(x) = x
+    end
+    assert_equal 1, owner.new.ident(1)
+    assert_raises(Trustmark::PreconditionError) { owner.new.ident(-1) }
+  end
+
+  def weak_contracted_implementation(klass)
+    token = Object.new
+    ref = WeakRef.new(token)
+    captured = token
+    klass.send(:define_method, :ident) { |x| captured; x }
+    ref
+  end
+
+  def test_redefinition_releases_the_previous_implementation
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+    end
+    ref = weak_contracted_implementation(klass)
+    20.times do
+      klass.class_eval do
+        def ident(x) = x
+      end
+    end
+    4.times { GC.start }
+    refute ref.weakref_alive?
+    assert_equal 4, klass.new.ident(4)
+  end
+
+  def test_signed_and_unsigned_parameter_names_do_not_collide_with_validator_locals
+    names = %w[owner current block impl contract previous hidden names header list wrapper signature implementation visible state name]
+    names.each do |parameter|
+      path = File.join(Dir.tmpdir, "trustmark_param_#{parameter}.rb")
+      File.write(path, <<~RUBY)
+        class Param#{parameter.capitalize}
+          extend Trustmark
+          extend T::Sig
+          contract do
+            ensures { |#{parameter}, result| result == #{parameter} }
+          end
+          sig { params(#{parameter}: Integer).returns(Integer) }
+          def ident(#{parameter}) = #{parameter}
+        end
+      RUBY
+      load path
+      klass = Object.const_get("Param#{parameter.capitalize}")
+      assert_equal 3, klass.new.ident(3), parameter
+      assert_raises(TypeError) { klass.new.ident("3") }
+
+      unsigned = Class.new do
+        extend Trustmark
+        contract do
+          ensures { |value, result| result == value }
+        end
+        define_method(:ident) { |value| value }
+      end
+      unsigned.class_eval("def ident(#{parameter}) = #{parameter}")
+      assert_equal 4, unsigned.new.ident(4), parameter
+    ensure
+      Object.send(:remove_const, "Param#{parameter.capitalize}") if Object.const_defined?("Param#{parameter.capitalize}")
+      File.delete(path) if path && File.exist?(path)
+    end
+  end
+
+  def test_pending_contract_attaches_to_alias_and_define_method
+    aliased = Class.new do
+      extend Trustmark
+      def original(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      alias_method :copy, :original
+      def later(x) = x
+    end
+    assert_raises(Trustmark::PreconditionError) { aliased.new.copy(-1) }
+    assert_equal(-1, aliased.new.later(-1))
+
+    defined = Class.new do
+      extend Trustmark
+      def original(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      define_method(:copy, instance_method(:original))
+      def later(x) = x
+    end
+    assert_raises(Trustmark::PreconditionError) { defined.new.copy(-1) }
+    assert_equal(-1, defined.new.later(-1))
+  end
+
+  def test_runtime_only_signed_owner_parameter_and_proc_sig
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      require "sorbet-runtime"
+      Trustmark.enable!
+      path = ARGV.fetch(0)
+      load path
+      raise unless OwnerParamRuntime.new.ident(3) == 3
+      raise unless ProcSigRuntime.new.ident(proc {}) == 1
+    RUBY
+    path = File.join(Dir.tmpdir, "trustmark_runtime_only_names.rb")
+    File.write(path, <<~RUBY)
+      class OwnerParamRuntime
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |owner, result| result == owner }
+        end
+        sig { params(owner: Integer).returns(Integer) }
+        def ident(owner) = owner
+      end
+      class ProcSigRuntime
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |_blk, result| result == 1 }
+        end
+        sig { params(blk: T.proc.void).returns(Integer) }
+        def ident(blk) = 1
+      end
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script, path)
+    assert status.success?, output
+  ensure
+    File.delete(path) if path && File.exist?(path)
+  end
+
+  def test_full_gem_runtime_accepts_a_proc_sig
+    path = File.join(Dir.tmpdir, "trustmark_proc_sig.rb")
+    File.write(path, <<~RUBY)
+      class ProcSig
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |_blk, result| result == 1 }
+        end
+        sig { params(blk: T.proc.void).returns(Integer) }
+        def ident(blk) = 1
+      end
+    RUBY
+    load path
+    assert_equal 1, ProcSig.new.ident(proc {})
+  ensure
+    Object.send(:remove_const, :ProcSig) if Object.const_defined?(:ProcSig)
+    File.delete(path) if path && File.exist?(path)
+  end
+
+  def test_pending_contract_before_a_singleton_method_raises
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        private
+        def call(x) = x
+        public
+        contract do
+          requires { |x| x > 0 }
+        end
+        def self.call(x) = :self_call
+        def later(x) = x
+      end
+    end
+    assert_match(/singleton methods/, error.message)
+
+    owner = Class.new { extend Trustmark }
+    begin
+      owner.class_eval do
+        private
+        def call(x) = x
+        public
+        contract do
+          requires { |x| x > 0 }
+        end
+        def self.call(x) = :self_call
+      end
+      flunk "pending singleton contract was accepted"
+    rescue Trustmark::DeclarationError => error
+      assert_match(/singleton methods/, error.message)
+    end
+    owner.class_eval do
+      def later(x) = x
+    end
+    assert_equal(-1, owner.new.later(-1))
+    error = assert_raises(Trustmark::DeclarationError) { owner.call(-1) }
+    assert_match(/singleton methods/, error.message)
+
+    untouched = Class.new do
+      extend Trustmark
+      private
+      def call(x) = x
+      public
+      def self.call(x) = :self_call
+      def later(x) = x
+    end
+    assert_equal :self_call, untouched.call(-1)
+    assert_equal(-1, untouched.new.later(-1))
+  end
+
+  def test_runtime_only_pending_contract_before_a_singleton_method_raises
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      Trustmark.enable!
+
+      begin
+        Class.new do
+          extend Trustmark
+          private
+          def call(x) = x
+          public
+          contract { requires { |x| x > 0 } }
+          def self.call(x) = :self_call
+          def later(x) = x
+        end
+        raise "pending singleton contract was accepted"
+      rescue Trustmark::DeclarationError => error
+        raise error.message unless error.message.include?("singleton methods")
+      end
+
+      owner = Class.new { extend Trustmark }
+      begin
+        owner.class_eval do
+          private
+          def call(x) = x
+          public
+          contract { requires { |x| x > 0 } }
+          def self.call(x) = :self_call
+        end
+        raise "pending singleton contract was accepted"
+      rescue Trustmark::DeclarationError => error
+        raise error.message unless error.message.include?("singleton methods")
+      end
+      owner.class_eval { def later(x) = x }
+      raise unless owner.new.later(-1) == -1
+      begin
+        owner.call(-1)
+        raise "rejected singleton method still ran"
+      rescue Trustmark::DeclarationError => error
+        raise error.message unless error.message.include?("singleton methods")
+      end
+
+      untouched = Class.new do
+        extend Trustmark
+        private
+        def call(x) = x
+        public
+        def self.call(x) = :self_call
+        def later(x) = x
+      end
+      raise unless untouched.call(-1) == :self_call
+      raise unless untouched.new.later(-1) == -1
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+  end
+
+  def test_unsigned_prepend_before_the_definition_keeps_a_valid_call
+    extra = Module.new do
+      def ident(x) = super
+    end
+    klass = Class.new do
+      prepend extra
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+    end
+    assert_equal 1, klass.new.ident(1)
   end
 end

@@ -52,10 +52,6 @@ module Trustmark
 
       stored = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
       method = owner.instance_method(name)
-      wrapper = owner.instance_variable_get(:@trustmark_wrapper_module)
-      while method && wrapper && method.owner.equal?(wrapper)
-        method = method.super_method
-      end
       signature = signature_for_method(stored) if stored && stored.parameters.none? { |kind, _| kind == :rest }
       if signature.nil? && method && method.parameters.none? { |kind, _| kind == :rest }
         signature = signature_for_method(method)
@@ -110,17 +106,5 @@ module Trustmark
       end
     end
 
-    def method_has_sig?(method)
-      return false unless defined?(::T::Private::Methods)
-
-      key = ::T::Private::Methods.send(:method_to_key, method)
-      ::T::Private::Methods.send(:has_sig_block_for_key, key)
-    rescue StandardError
-      false
-    end
-
-    def void_return?(signature)
-      signature.respond_to?(:return_type) && defined?(::T::Private::Types::Void) && signature.return_type.is_a?(::T::Private::Types::Void)
-    end
   end
 end

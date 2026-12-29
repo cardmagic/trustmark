@@ -22,8 +22,8 @@ module Trustmark
       # modes, matching runtime-only behavior.
       return if names.nil?
 
-      forbidden = [:void, :abstract, :override, :overridable]
-      return if (names & forbidden).empty? && names.any?
+      forbidden = [:abstract, :override, :overridable]
+      return if (names & forbidden).empty?
 
       raise DeclarationError, "Trustmark supports only a plain params/returns Sorbet sig"
     end

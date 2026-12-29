@@ -6,8 +6,8 @@
   `extend` order and with Sorbet runtime checks enabled or disabled. A Sorbet
   type violation still raises Sorbet's error; a contract violation still raises
   `Trustmark::PreconditionError` or `Trustmark::PostconditionError`.
-- Contract wrappers live in the dependency-free runtime gem. They are installed
-  directly on the owner and call the current implementation.
+- Contract wrappers live in the dependency-free runtime gem. The wrapper is the
+  owner's own method entry and calls the stored implementation.
   Disabled runtime mode still installs no wrapper and no TracePoint.
 - Runtime-only signed contracts recover parameters from the original method.
   If Sorbet has already replaced that method and the original parameters were
@@ -17,8 +17,28 @@
   Sorbet types are not treated as solver assumptions. The verifier proves a
   signed method only when the sig types are `Integer`.
 - `sorbet-runtime` is a development dependency only.
-- `alias_method` captures the owner's implementation. The contract applies to
-  the original method, not the alias.
+- An alias of a contracted method runs the same contract, matching a direct call.
+- Contract dispatch keeps the owner and the captured implementation in the
+  wrapper. It does not use `ObjectSpace._id2ref`, which Ruby 4.1 removed.
+  An alias keeps the implementation it captured. A later redefinition stores
+  only the current implementation on the owner.
+- A contracted method receives the caller's block as the same Proc, with the
+  same arity and the same `instance_eval` behavior.
+- The wrapper is a `define_method` entry, so `source_location` and
+  `parameters` describe that wrapper rather than the original `def`.
+- Trustmark only wraps a method that has a contract on that owner. A signed
+  or unsigned override with no contract keeps its own body and its Sorbet
+  check. A user-defined singleton method is left unchanged when a private
+  instance method of the same name has a contract.
+- A wrapper proc keeps only the current implementation.
+- A pending contract attaches to the next method added on that owner, including
+  an alias or `define_method`. A pending contract followed by a singleton
+  method raises `Trustmark::DeclarationError` and does not attach to a later
+  method. Signed parameter names do not collide with Trustmark locals. The
+  runtime accepts Sorbet types such as `T.proc.void` and `void` returns.
+- A Sorbet `sig` on a contracted method is rejected only when a prepended
+  module defines that method. If the module is prepended after the definition,
+  the rejection happens on the next call.
 - A `class_eval` string redefinition of a signed method runs the new body.
   `class_eval { private; def hidden = 1 }` keeps `hidden` private.
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default
@@ -29,9 +49,8 @@
 - Signed and unsigned contracts reject destructured, argument-forwarding, and
   `**nil` parameter shapes with the documented `Trustmark::DeclarationError`
   instead of raising `NoMethodError`, and signed parameter source recovery stays
-  within the enclosing class or module body. Sorbet signatures whose type
-  expressions contain calls such as `T.proc.void`, and signed definitions inside
-  `class_eval` or `module_eval` strings, load as plain signed contracts.
+  within the enclosing class or module body. Signed definitions inside
+  `class_eval` or `module_eval` strings load as plain signed contracts.
 
 ## 0.2.0
 
