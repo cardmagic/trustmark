@@ -66,6 +66,9 @@ Install the [published RubyGem](https://rubygems.org/gems/trustmark):
 gem install trustmark
 ```
 
+The published 0.2.0 release does not include the unreleased method-shape
+changes now on `main`; see the [changelog](CHANGELOG.md).
+
 To try the current source instead:
 
 ```sh
@@ -201,6 +204,13 @@ end
 
 This has runtime enforcement, not a static proof of floating-point behavior.
 
+## Sorbet
+
+When contract checks are enabled, a contract and a Sorbet `sig` can be placed
+on the same method, with `extend Trustmark` and `extend T::Sig` in either
+order. See [the verification model](docs/verification.md) for the supported
+declaration layouts and restrictions.
+
 ## Verification
 
 Install Z3 separately and put it on PATH. The normal runtime does not invoke Z3.
@@ -248,6 +258,7 @@ Ruby 3.3+ and Prism 1.8+; CI tests Ruby 3.3, 3.4, 4.0 and 4.1. Z3 is required fo
 ```sh
 bundle install
 bundle exec rake
+gem build trustmark-runtime.gemspec
 gem build trustmark.gemspec
 ```
 
@@ -260,8 +271,8 @@ exact filenames, versions and dependency relationship, publishes the runtime
 first, and publishes the full gem only after runtime succeeds. Re-run failed
 jobs rather than re-publishing a runtime that already succeeded.
 
-Before the first runtime release, register a separate [pending trusted
-publisher](https://guides.rubygems.org/trusted-publishing/adding-a-publisher/)
-for `trustmark-runtime` using owner `cardmagic`, repository `trustmark`,
-workflow `publish.yml` and environment `rubygems-release`. Keep the existing
-publisher for `trustmark` unchanged. Do not tag until both publishers are ready.
+Both `trustmark-runtime` and `trustmark` use [RubyGems trusted
+publishing](https://guides.rubygems.org/trusted-publishing/adding-a-publisher/)
+with owner `cardmagic`, repository `trustmark`, workflow `publish.yml` and
+environment `rubygems-release`. Use a new version for the next release;
+published versions cannot be overwritten.
