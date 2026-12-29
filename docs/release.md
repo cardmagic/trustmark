@@ -9,7 +9,13 @@ Ensure RubyGems Trusted Publishers for `trustmark-runtime` and `trustmark` are c
 
 The OIDC release path successfully published `trustmark-runtime` and `trustmark` 0.2.0. Do not present a local green build as published or claim proof of arbitrary Ruby.
 
-## Local validation evidence
+The `v0.2.0` tag points to `759079f`. Changes merged after that commit,
+including optional and keyword parameters and contracts on class methods, are
+listed under Unreleased in the [changelog](../CHANGELOG.md). Before the next
+release, bump the shared version in `lib/trustmark/version.rb` and move those
+entries into a section for the new version.
+
+## Historical local validation evidence (0.1.0)
 
 - Ruby 3.3.6, 3.4.7, 4.0.10 and 4.1.0: 46 tests and 373 assertions each; no failures/errors/skips.
 - Prism 1.8.2 explicitly activated: same 46 tests and 373 assertions; no failures/errors/skips.
