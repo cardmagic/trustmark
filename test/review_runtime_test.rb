@@ -1248,15 +1248,33 @@ class ReviewRuntimeTest < Minitest::Test
         sig { params(args: Integer).returns(Integer) }
         def ident(args) = args
       end
+      class TrustmarkParamNameCaptured
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { params(captured: Integer).returns(Integer) }
+        def ident(captured) = captured
+      end
     RUBY
     begin
       load path
       %i[
         TrustmarkParamNameBlock TrustmarkParamNameCurrent TrustmarkParamNameOwner
-        TrustmarkParamNameName TrustmarkParamNameArgs
+        TrustmarkParamNameName TrustmarkParamNameArgs TrustmarkParamNameCaptured
       ].each do |klass_name|
         assert_equal 7, Object.const_get(klass_name).new.ident(7), klass_name.to_s
       end
+
+      unsigned = Class.new do
+        extend Trustmark
+        contract do
+          ensures { |value, result| result == value }
+        end
+        def ident(captured) = captured
+      end
+      assert_equal 7, unsigned.new.ident(7)
     ensure
       File.delete(path) if File.exist?(path)
     end
@@ -1398,6 +1416,125 @@ class ReviewRuntimeTest < Minitest::Test
       )
     ensure
       File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_source_parameters_stop_at_the_innermost_class_body
+    path = File.join(Dir.tmpdir, "trustmark_scoped_source.rb")
+    File.write(path, <<~RUBY)
+      class TrustmarkScopeOuter
+        class TrustmarkScopeInner
+          class_eval <<~'SOURCE', __FILE__, __LINE__ + 1
+            def ident(value) = value
+          SOURCE
+        end
+        def ident(outer_placeholder, other) = outer_placeholder + other
+      end
+    RUBY
+    begin
+      line = File.read(path).lines.index { |text| text.include?("class_eval") } + 1
+      stub = Struct.new(:source_location).new([path, line])
+      assert_nil Trustmark::SorbetSource.source_parameters(:ident, stub)
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_parentheses_in_sorbet_sig_call_chains
+    path = File.join(Dir.tmpdir, "trustmark_parenthesized_sig.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+      class TrustmarkParenPlain
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { (params(value: Integer).returns(Integer)) }
+        def ident(value) = value
+      end
+      class TrustmarkParenAbstract
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { (abstract).params(value: Integer).returns(Integer) }
+        def missing(value) = value
+      end
+    RUBY
+    begin
+      error = assert_raises(Trustmark::DeclarationError) { load path }
+      assert_equal "Trustmark supports only a plain params/returns Sorbet sig", error.message
+      assert_equal 7, TrustmarkParenPlain.new.ident(7)
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_later_modifier_scope_respects_eval_blocks
+    path = File.join(Dir.tmpdir, "trustmark_modifier_scopes.rb")
+    File.write(path, <<~RUBY)
+      class TrustmarkModifierTarget
+      end
+      class TrustmarkModifierEvalSubject
+        TrustmarkModifierTarget.class_eval do
+          abstract :ident
+        end
+      end
+      class TrustmarkModifierOuterDecoy
+        TrustmarkModifierTarget.class_eval do
+          # signature line marker
+        end
+        override :ident
+      end
+    RUBY
+    begin
+      lines = File.read(path).lines
+      eval_line = lines.index { |text| text.include?("abstract :ident") } + 1
+      decoy_line = lines.index { |text| text.include?("# signature line marker") } + 1
+      stub = Struct.new(:source_location)
+      error = assert_raises(Trustmark::DeclarationError) do
+        Trustmark::SorbetSource.reject_later_modifiers!(nil, :ident, stub.new([path, eval_line]))
+      end
+      assert_equal "Trustmark supports only a plain params/returns Sorbet sig", error.message
+      Trustmark::SorbetSource.reject_later_modifiers!(nil, :ident, stub.new([path, decoy_line]))
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_later_modifier_inside_same_class_blocks_is_rejected
+    calls = {
+      "Iteration" => "        [nil].each { override :ident }",
+      "ClassEval" => "        class_eval do\n          override :ident\n        end"
+    }
+    calls.each do |label, call|
+      path = File.join(Dir.tmpdir, "trustmark_later_block_#{label}.rb")
+      File.write(path, <<~RUBY)
+        require "trustmark"
+        require "sorbet-runtime"
+        class TrustmarkBlockModifier#{label}
+          extend Trustmark
+          extend T::Sig
+          class << self
+            def override(name) = name
+          end
+          contract do
+            ensures { |value, result| result == value }
+          end
+          sig { params(value: Integer).returns(Integer) }
+#{call}
+          def ident(value) = value
+        end
+      RUBY
+      begin
+        error = assert_raises(Trustmark::DeclarationError) { load path }
+        assert_equal "Trustmark supports only a plain params/returns Sorbet sig", error.message
+      ensure
+        File.delete(path) if File.exist?(path)
+      end
     end
   end
 

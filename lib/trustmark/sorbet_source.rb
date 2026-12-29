@@ -28,13 +28,18 @@ module Trustmark
       raise DeclarationError, "Trustmark supports only a plain params/returns Sorbet sig"
     end
 
+    EVAL_BLOCK_CALLS = %i[
+      class_eval module_eval class_exec module_exec instance_eval instance_exec
+    ].freeze
+
     def reject_later_modifiers!(owner, name, sig_proc)
       path, line = sig_proc.source_location
       return unless path && File.file?(path)
 
       root = parsed_source(path).value
       scope = enclosing_scope(root, line)
-      return unless later_modifier?(scope, name, line)
+      target = scope.is_a?(Prism::CallNode) ? scope.block : scope
+      return unless later_modifier?(target, name, line)
 
       raise DeclarationError, "Trustmark supports only a plain params/returns Sorbet sig"
     end
@@ -94,25 +99,46 @@ module Trustmark
     # not signature modifiers.
     def sig_call_chain_names(node)
       names = []
-      while node.is_a?(Prism::CallNode)
-        names << node.name
-        node = node.receiver
+      current = node
+      while current
+        case current
+        when Prism::CallNode
+          names << current.name
+          current = current.receiver
+        when Prism::ParenthesesNode
+          body = current.body
+          statements = body.is_a?(Prism::StatementsNode) ? body.body : [body].compact
+          break unless statements.length == 1
+
+          current = statements.first
+        else
+          break
+        end
       end
       names
     end
 
     def enclosing_scope(root, line)
-      containing_scopes(root, line).reverse.find { |scope| scope_node?(scope) } || root
+      containing_scopes(root, line).reverse.find do |scope|
+        scope_node?(scope) || (scope.is_a?(Prism::CallNode) && foreign_block_call?(scope))
+      end || root
     end
 
     def later_modifier?(node, name, line)
       return false unless node
-      if node.is_a?(Prism::CallNode) && [:abstract, :override, :overridable].include?(node.name) && node.location.start_line >= line
+      if node.is_a?(Prism::CallNode) && [:abstract, :override, :overridable].include?(node.name) &&
+         (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)) &&
+         node.location.start_line >= line
         argument = node.arguments&.arguments&.first
         return true if argument.is_a?(Prism::SymbolNode) && argument.unescaped.to_sym == name
       end
-      node.compact_child_nodes.any? do |child|
-        next false if scope_node?(child) || child.is_a?(Prism::DefNode) || child.is_a?(Prism::BlockNode)
+
+      children = node.compact_child_nodes
+      if node.is_a?(Prism::CallNode) && foreign_block_call?(node)
+        children = children.reject { |child| child.equal?(node.block) }
+      end
+      children.any? do |child|
+        next false if scope_node?(child) || child.is_a?(Prism::DefNode)
 
         later_modifier?(child, name, line)
       end
@@ -135,11 +161,7 @@ module Trustmark
     # matching name must come from the same class/module body: later classes or
     # nested classes with the same method name are separate definitions.
     def find_def_after(root, name, line)
-      containing_scopes(root, line).reverse_each do |scope|
-        found = find_def_in_body(scope, name, line)
-        return found if found
-      end
-      find_def_in_body(root, name, line)
+      find_def_in_body(enclosing_scope(root, line), name, line)
     end
 
     def containing_scopes(node, line)
@@ -147,7 +169,7 @@ module Trustmark
       return [] unless node.location.start_line <= line && line <= node.location.end_line
 
       scopes = []
-      scopes << node if scope_node?(node) || node.is_a?(Prism::BlockNode)
+      scopes << node if scope_node?(node) || node.is_a?(Prism::BlockNode) || (node.is_a?(Prism::CallNode) && foreign_block_call?(node))
       node.compact_child_nodes.each do |child|
         scopes.concat(containing_scopes(child, line))
       end
@@ -174,17 +196,17 @@ module Trustmark
       nil
     end
 
-    # Calls with an explicit receiver or constructor calls execute their blocks
-    # in another class/module body (class_eval, module_eval, Class.new, and
-    # similar). Definitions inside those blocks belong to that body, not to the
-    # class body being searched.
+    # Blocks that execute in another class/module body (`Inner.class_eval`,
+    # `Class.new`, `Struct.new`) belong to that body, not to the lexical class
+    # body being searched. Ordinary iteration/tap blocks keep the current self
+    # and are part of the same body.
     def foreign_block_call?(node)
       return false unless node.is_a?(Prism::CallNode) && node.block
 
       return true if node.name == :new
-      return true unless node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)
+      return false if node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)
 
-      false
+      EVAL_BLOCK_CALLS.include?(node.name)
     end
 
     def parsed_source(path)

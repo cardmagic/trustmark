@@ -7,7 +7,7 @@
   type violation still raises Sorbet's error; a contract violation still raises
   `Trustmark::PreconditionError` or `Trustmark::PostconditionError`.
 - Contract wrappers live in the dependency-free runtime gem. They are installed
-  in a module prepended to the owner and call the current implementation.
+  directly on the owner and call the current implementation.
   Disabled runtime mode still installs no wrapper and no TracePoint.
 - Runtime-only signed contracts recover parameters from the original method.
   If Sorbet has already replaced that method and the original parameters were

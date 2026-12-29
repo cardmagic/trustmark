@@ -255,7 +255,8 @@ module Trustmark
       names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
       header, locals, block_name, owner_name = wrapper_header(names)
       args = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
-      call = signed ? "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, captured)" : "Trustmark::Internal.invoke_unsigned(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, captured)"
+      capture_name = unused_local("__trustmark_captured", locals + [block_name, owner_name])
+      call = signed ? "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, #{capture_name})" : "Trustmark::Internal.invoke_unsigned(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, __callee__, #{capture_name})"
       source = "proc { |#{header}| #{call} }"
       file = SOURCE
       line = 1
@@ -264,7 +265,7 @@ module Trustmark
       owner.instance_variable_set(:@trustmark_wrapping, true)
       hide_implementation(owner, name)
       captured = owner.instance_method(hidden_name(name))
-      wrapper_binding.local_variable_set(:captured, captured)
+      wrapper_binding.local_variable_set(capture_name.to_sym, captured)
       wrapper = eval(source, wrapper_binding, file, line)
       SorbetAdapter.without_method_hooks { owner.send(:define_method, name, wrapper) }
       owner.send(visibility, name)
@@ -663,6 +664,7 @@ module Trustmark
       safe = unique && names.all? { |parameter| parameter && parameter.to_s.match?(PARAMETER_NAME) }
       locals = safe ? names.map(&:to_s) : names.each_index.map { |index| "tmarg#{index}" }
       used = locals.dup
+      used << "captured"
       block = unused_local("__trustmark_block", used)
       used << block
       owner = unused_local("__trustmark_owner", used)
