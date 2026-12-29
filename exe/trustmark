@@ -1,22 +1,50 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
+require "optparse"
 require "trustmark/verifier"
+require "trustmark/version"
 
-unless ARGV.shift == "verify" && !ARGV.empty?
-  warn "Usage: trustmark verify FILE..."
+if ARGV == ["--version"]
+  puts Trustmark::VERSION
+  exit 0
+end
+
+expected = []
+options = OptionParser.new do |parser|
+  parser.banner = "Usage: trustmark verify [--expect OWNER#METHOD]... FILE..."
+  parser.on("--expect NAME", "Require exactly these proof names (repeatable)") { |name| expected << name }
+end
+begin
+  raise OptionParser::InvalidArgument, "expected verify" unless ARGV.shift == "verify"
+  options.parse!(ARGV)
+  raise OptionParser::MissingArgument, "FILE" if ARGV.empty?
+  raise OptionParser::InvalidArgument, "duplicate expected proof name" unless expected.uniq == expected
+rescue OptionParser::ParseError => error
+  warn error.message, options
   exit 2
 end
 
 success = true
+results = []
 ARGV.each do |path|
   begin
     Trustmark::Verifier::Check.new.file(path).each do |result|
       puts "#{path}:#{result.line}: #{result.status.to_s.upcase} #{result.name}: #{result.detail}"
+      results << result
       success &&= result.status == :proved
     end
   rescue SystemCallError => error
     warn error.message
     success = false
   end
+end
+names = results.map(&:name)
+if names.uniq.length != names.length
+  warn "Duplicate proof names: refusing ambiguous results"
+  success = false
+end
+unless expected.empty? || expected.sort == names.sort
+  warn "Proof inventory mismatch: missing #{(expected - names).inspect}; unexpected #{(names - expected).inspect}"
+  success = false
 end
 exit(success ? 0 : 1)

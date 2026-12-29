@@ -22,6 +22,8 @@ postcondition with the method body substituted for the result. Unsatisfiable
 violation query yields PROVED; satisfiable yields COUNTEREXAMPLE with model.
 Unsatisfiable preconditions yield VACUOUS. All other results fail the CLI.
 
+Use `--expect 'Owner#method'` once per required proof; the CLI compares the exact proof names across all requested files. Duplicate names, missing or extra proofs fail the command. Owners use lexical `Module::Class#method` notation. Obvious same-file method redefinitions, literal aliases/removals, conflicting generated accessors, refinements and direct redefinitions of model constants or contract hooks are rejected; this does not detect all dynamic or cross-file changes. The independent subprocess wall-clock deadline allows one second beyond the configured Z3 solve timeout for startup/I/O; timeout, unavailable solver and unexpected output are UNKNOWN. Only the trusted local Z3 binary is supported.
+
 The trust boundary includes the parser, translation, solver and modeled
 semantics. Integer math is unbounded. Standard Ruby Integer operators, normal
 lexical resolution of Integer and Trustmark, and no monkey-patching,

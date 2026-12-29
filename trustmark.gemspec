@@ -7,8 +7,18 @@ Gem::Specification.new do |spec|
   spec.summary = "Executable Ruby contracts with bounded formal verification"
   spec.description = "Declare preconditions, postconditions, and purity above a Ruby method. Optionally prove supported integer functions with Z3."
   spec.license = "MIT"
+  spec.homepage = "https://github.com/cardmagic/trustmark"
+  spec.metadata = {
+    "source_code_uri" => spec.homepage,
+    "changelog_uri" => "#{spec.homepage}/blob/main/CHANGELOG.md",
+    "rubygems_mfa_required" => "true"
+  }
   spec.required_ruby_version = ">= 3.3"
-  spec.files = Dir["lib/**/*.rb", "exe/*", "sig/**/*.rbs", "examples/*.rb", "docs/*.md", "README.md", "LICENSE"]
+  spec.files = %w[
+    lib/trustmark.rb lib/trustmark/verifier.rb lib/trustmark/version.rb
+    exe/trustmark examples/counts.rb examples/best_label.rb
+    docs/prior-art.md docs/verification.md README.md LICENSE CHANGELOG.md SECURITY.md
+  ]
   spec.bindir = "exe"
   spec.executables = ["trustmark"]
   spec.require_paths = ["lib"]

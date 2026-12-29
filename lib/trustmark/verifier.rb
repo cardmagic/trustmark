@@ -2,6 +2,7 @@
 
 require "prism"
 require "open3"
+require "timeout"
 
 module Trustmark
   # Translate a deliberately tiny, typed Ruby subset to SMT-LIB; Z3 solves the
@@ -86,7 +87,7 @@ module Trustmark
       def initialize(z3: "z3", timeout_ms: 2_000)
         @z3 = z3
         @timeout_ms = Integer(timeout_ms)
-        raise ArgumentError, "timeout must be positive" unless @timeout_ms.positive?
+        raise ArgumentError, "timeout must be between 1 and 60,000 ms" unless (1..60_000).cover?(@timeout_ms)
         @expressions = Expressions.new
       end
 
@@ -97,14 +98,104 @@ module Trustmark
       def source(text)
         parsed = Prism.parse(text)
         return [Result.new("<source>", 1, :unsupported, "invalid Ruby syntax")] unless parsed.success?
+        if (hazard = obvious_model_violation(parsed.value))
+          return [Result.new("<source>", hazard.location.start_line, :unsupported, "explicit refinement or redefinition of modeled semantics")]
+        end
         results = []
-        walk(parsed.value.statements, [], results)
+        definitions = Hash.new(0)
+        inventory(parsed.value.statements, [], definitions)
+        walk(parsed.value.statements, [], results, definitions)
         results.empty? ? [Result.new("<source>", 1, :unsupported, "no contracts found")] : results
+      rescue Unsupported => error
+        [Result.new("<source>", 1, :unsupported, error.message)]
       end
 
       private
 
-      def walk(statements, scope, results)
+      # Refuse visible violations of the model assumptions. This deliberately
+      # does not promise detection of indirect or cross-file metaprogramming.
+      def obvious_model_violation(node)
+        return unless node
+        names = [:Integer, :Trustmark]
+        case node
+        when Prism::ClassNode, Prism::ModuleNode
+          return node if names.include?(node.constant_path.name)
+        when Prism::ConstantWriteNode, Prism::ConstantAndWriteNode,
+             Prism::ConstantOrWriteNode, Prism::ConstantOperatorWriteNode,
+             Prism::ConstantTargetNode, Prism::ConstantPathTargetNode
+          return node if names.include?(node.name)
+        when Prism::ConstantPathWriteNode, Prism::ConstantPathAndWriteNode,
+             Prism::ConstantPathOrWriteNode, Prism::ConstantPathOperatorWriteNode
+          return node if names.include?(node.target.name)
+        when Prism::SingletonClassNode
+          expression = node.expression
+          if expression.is_a?(Prism::ConstantReadNode) || expression.is_a?(Prism::ConstantPathNode)
+            return node if names.include?(expression.name)
+          end
+        when Prism::CallNode
+          return node if [:using, :refine].include?(node.name)
+        when Prism::DefNode
+          return node if [:contract, :method_added, :singleton_method_added].include?(node.name)
+        end
+        node.compact_child_nodes.each do |child|
+          found = obvious_model_violation(child)
+          return found if found
+        end
+        nil
+      end
+
+      # Catch ordinary redefinitions even in reopened class/module bodies.
+      # This is a lexical inventory, not Ruby's dynamic constant resolution.
+      def inventory(node, scope, definitions)
+        return unless node
+        if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+          inventory(node.body, owner_scope(scope, node.constant_path), definitions)
+        elsif node.is_a?(Prism::DefNode)
+          definitions[[scope, node.name]] += 1 unless node.receiver
+        elsif node.is_a?(Prism::AliasMethodNode)
+          definitions[[scope, literal_method_name(node.new_name)]] += 1
+        elsif node.is_a?(Prism::UndefNode)
+          node.names.each { |name| definitions[[scope, literal_method_name(name)]] += 1 }
+        else
+          if node.is_a?(Prism::CallNode) && (!node.receiver || node.receiver.is_a?(Prism::SelfNode))
+            record_method_changes(node, scope, definitions)
+          end
+          node.compact_child_nodes.each { |child| inventory(child, scope, definitions) }
+        end
+      end
+
+      def literal_method_name(node)
+        unless node.is_a?(Prism::SymbolNode) || node.is_a?(Prism::StringNode)
+          reject!("dynamic method declaration or removal")
+        end
+        node.unescaped.to_sym
+      end
+
+      def record_method_changes(node, scope, definitions)
+        args = node.arguments&.arguments || []
+        case node.name
+        when :alias_method, :define_method
+          definitions[[scope, literal_method_name(args.first)]] += 1
+        when :remove_method, :undef_method, :attr_reader, :attr_writer, :attr_accessor, :attr
+          args.each do |argument|
+            name = literal_method_name(argument)
+            definitions[[scope, name]] += 1 unless node.name == :attr_writer
+            definitions[[scope, :"#{name}="]] += 1 if [:attr_writer, :attr_accessor].include?(node.name)
+          end
+        end
+      end
+
+      def owner_scope(scope, path)
+        case path
+        when Prism::ConstantReadNode then scope + [path.name.to_s]
+        when Prism::ConstantPathNode
+          parent = path.parent ? owner_scope(scope, path.parent) : []
+          parent + [path.name.to_s]
+        else reject!("dynamic class or module owner")
+        end
+      end
+
+      def walk(statements, scope, results, definitions)
         unless statements.nil? || statements.is_a?(Prism::StatementsNode)
           report_nested(statements, scope, results)
           return
@@ -117,12 +208,12 @@ module Trustmark
             next
           end
           if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
-            walk(node.body, scope + [node.constant_path.slice], results)
+            walk(node.body, owner_scope(scope, node.constant_path), results, definitions)
           elsif node.is_a?(Prism::CallNode) && !node.receiver && node.name == :contract
             method = nodes[index + 1]
             if method.is_a?(Prism::DefNode)
-              name = (scope + [method.name]).join("#")
-              duplicate = nodes.count { |item| item.is_a?(Prism::DefNode) && item.name == method.name } != 1
+              name = [scope.join("::"), method.name].join("#")
+              duplicate = definitions[[scope, method.name]] != 1
               results << if !enabled
                 Result.new(name, method.location.start_line, :unsupported, "requires preceding extend Trustmark in the same lexical scope")
               elsif duplicate
@@ -205,8 +296,8 @@ module Trustmark
         end
       rescue Unsupported => error
         Result.new(name, line, :unsupported, error.message)
-      rescue Errno::ENOENT => error
-        Result.new(name, line, :unknown, "Z3 unavailable: #{error.message}")
+      rescue SystemCallError, IOError => error
+        Result.new(name, line, :unknown, "Z3 unavailable or failed: #{error.class}")
       end
 
       def predicate(clause, values)
@@ -242,11 +333,44 @@ module Trustmark
       def solve(prefix, variables: nil)
         query = prefix + ["(check-sat)"]
         query << "(get-value (#{variables.map(&:text).join(' ')}))" if variables && !variables.empty?
-        output, error, process = Open3.capture3(@z3, "-in", "-smt2", stdin_data: query.join("\n") + "\n")
+        output, error, process = run_solver(query.join("\n") + "\n")
+        return ["unknown", "solver exceeded wall-clock deadline"] unless process
         lines = output.lines.map(&:strip)
         status = lines.first
-        return ["unknown", (error.empty? ? output : error).strip] unless process.success? && lines.none? { |line| line.start_with?("(error") } && ["sat", "unsat", "unknown"].include?(status)
+        valid = process.success? && error.strip.empty? &&
+          ["sat", "unsat", "unknown"].include?(status) &&
+          lines.none? { |line| line.start_with?("(error") }
+        valid &&= lines.length == 1 unless variables && status == "sat"
+        return ["unknown", "unexpected solver output or nonzero exit"] unless valid
         [status, lines.drop(1).join(" ").empty? ? status : lines.drop(1).join(" ")]
+      end
+
+      # Z3's own timeout covers solving, not startup or I/O. Bound the entire
+      # interaction independently, and reap the child even on timeout.
+      def run_solver(input)
+        Open3.popen3(@z3, "-in", "-smt2") do |stdin, stdout, stderr, wait|
+          readers = [stdout, stderr].map { |io| Thread.new { io.read } }
+          begin
+            Timeout.timeout(@timeout_ms / 1000.0 + 1.0) do
+              stdin.write(input)
+              stdin.close
+              [*readers.map(&:value), wait.value]
+            end
+          rescue Timeout::Error
+            ["", "", nil]
+          ensure
+            if wait.alive?
+              begin
+                Process.kill("KILL", wait.pid)
+              rescue Errno::ESRCH
+                # Child exited between the liveness check and signal.
+              end
+            end
+            stdin.close unless stdin.closed?
+            readers.each { |thread| thread.kill if thread.alive? }
+            readers.each(&:join)
+          end
+        end
       end
 
       def reject!(message) = raise(Unsupported, message)

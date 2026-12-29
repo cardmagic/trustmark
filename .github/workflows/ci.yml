@@ -2,21 +2,34 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         ruby: ["3.3", "3.4", "4.0"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: ruby/setup-ruby@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
         with:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
       - run: sudo apt-get update && sudo apt-get install -y z3
+      - run: z3 --version
       - run: bundle exec rake
-      - run: bundle exec ruby -Ilib exe/trustmark verify examples/counts.rb
-      - run: gem build trustmark.gemspec
+      - run: |
+          TRUSTMARK_DEPENDENCY_GEM_PATH="$(bundle exec ruby -rprism -e 'print Gem.loaded_specs.fetch("prism").base_dir')"
+          export TRUSTMARK_DEPENDENCY_GEM_PATH
+          bash script/package-smoke.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.ruby == '4.0'
+        with:
+          name: tested-gem
+          path: pkg/trustmark-*.gem
+          if-no-files-found: error

@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.1.0 (initial experimental release)
+
+- Executable instance-method contracts: inputs, returns, requires and ensures.
+- Optional Z3 verification of a restricted, pure Integer expression model.
+- Named proof inventory, non-vacuity check, counterexamples, and fail-closed solver errors/deadlines.
+- Runtime contracts do not invoke Z3; verification uses Prism and a separately installed trusted Z3 executable.
+- Explicit limitations for mutable state, floating-point arithmetic, effects, dynamic Ruby dispatch and native extensions.

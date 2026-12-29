@@ -5,9 +5,17 @@ method promises immediately above the method, alongside RBS-inline or Sorbet
 annotations. The same declaration can be enforced at runtime and, for a
 deliberately restricted subset, checked without executing the Ruby program.
 
-**Early local prototype (0.1.0).** The verifier is not a general-purpose Ruby
+**Experimental v0.1.0.** The verifier is not a general-purpose Ruby
 verifier. It proves supported integer expressions under explicit assumptions;
 Ruby methods outside the subset are runtime-checked only, never reported proved.
+
+## Installation
+
+```sh
+gem install trustmark
+```
+
+Ruby 3.3+ and Prism 1.8+ are required. Install the external solver only for verification (`brew install z3` on macOS; `sudo apt-get install z3` on Debian/Ubuntu). Runtime contracts do not run the solver.
 
 ## Runtime example
 
@@ -62,7 +70,7 @@ Install Z3 separately and put it on PATH. The normal runtime does not invoke Z3.
 Run the solver against a source file without loading or evaluating that file:
 
 ```sh
-bundle exec trustmark verify examples/counts.rb
+bundle exec trustmark verify --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' examples/counts.rb
 # or, from a source checkout:
 ruby -Ilib exe/trustmark verify examples/counts.rb
 ```
@@ -71,7 +79,7 @@ A successful result means no counterexample exists to the postcondition in the
 supported integer model, assuming standard built-in Ruby Integer behavior. The
 checker first tests that the preconditions are satisfiable; a vacuous contract,
 counterexample, unsupported syntax, unavailable solver, or unknown result all
-exit nonzero. This does not certify general Ruby execution or a whole classifier.
+exit nonzero. Repeat `--expect OWNER#METHOD` to check the exact list of proof obligations in CI, so removing a declaration cannot silently produce a green build. This does not certify general Ruby execution or a whole classifier.
 
 See [the verification model](docs/verification.md) for supported constructs,
 assumptions and limitations, and [prior art](docs/prior-art.md) for reuse decisions.
@@ -86,4 +94,4 @@ bundle exec rake
 gem build trustmark.gemspec
 ```
 
-MIT licensed. This local prototype has not yet been published.
+MIT licensed. See [release notes](CHANGELOG.md) and [security policy](SECURITY.md).
