@@ -177,6 +177,8 @@ module Trustmark
     end
 
     def prepare_class_methods(base)
+      return unless base.is_a?(Module)
+
       if base.singleton_class?
         attached = base.attached_object
         return if attached.instance_variable_get(:@trustmark_singleton_hook)
@@ -913,7 +915,7 @@ module Trustmark
     end
 
     def module_function_signature(owner, name)
-      return unless owner.singleton_class?
+      return unless owner.is_a?(Module) && owner.singleton_class?
 
       attached = owner.attached_object
       return unless attached.is_a?(Module)

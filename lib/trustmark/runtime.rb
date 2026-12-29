@@ -229,6 +229,7 @@ module Trustmark
     EMPTY_CONTRACTS = {}.freeze
 
     def self.extended(base)
+      return unless base.is_a?(Module)
       return if base.singleton_class?
 
       singleton = base.singleton_class
@@ -292,6 +293,8 @@ module Trustmark
 
     def extend(*modules)
       result = super
+      return result unless is_a?(Module)
+
       if ancestors.include?(Trustmark) && modules.any? { |mod| mod.name == "T::Sig" } && !@trustmark_reordering
         @trustmark_reordering = true
         extend(Trustmark)
