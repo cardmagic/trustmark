@@ -95,7 +95,7 @@ class SorbetCoexistenceTest < Minitest::Test
   end
 
   def test_rejected_shapes_do_not_leave_a_pending_sorbet_signature
-    [true, false].product([:keyword, :singleton]).each do |trustmark_first, shape|
+    [true, false].each do |trustmark_first|
       klass = Class.new do
         if trustmark_first
           extend Trustmark
@@ -110,16 +110,11 @@ class SorbetCoexistenceTest < Minitest::Test
           contract do
             ensures { |result| result == 1 }
           end
-          if shape == :keyword
-            sig { params(x: Integer).returns(Integer) }
-            def label(x:) = x
-          else
-            sig { returns(Integer) }
-            def self.answer = 1
-          end
+          sig { params(x: Integer).returns(Integer) }
+          def label(*x) = x
         end
       end
-      assert_match(/required positional|singleton/, error.message)
+      assert_match(/positional|keyword/, error.message)
       klass.class_eval { def later(x) = x }
       assert_nil T::Utils.signature_for_instance_method(klass, :later)
       assert_equal "x", klass.new.later("x")

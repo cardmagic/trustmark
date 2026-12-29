@@ -408,7 +408,7 @@ module Trustmark
 
       def verify(name, declaration, method, nodes = [], contract_index = nil)
         line = method.location.start_line
-        reject!("singleton methods are not supported") if method.receiver
+        reject!("class methods are runtime-checked and unsupported for proof") if method.receiver
         reject_runtime_divergent_sig!(nodes, contract_index, method)
         reject!("contract must contain a regular block") unless declaration.block.is_a?(Prism::BlockNode) && !declaration.arguments && !declaration.block.parameters
         parameters = parameter_names(method.parameters)
@@ -479,7 +479,7 @@ module Trustmark
       end
       def parameter_names(parameters)
         return [] unless parameters
-        reject!("only required positional parameters supported") unless parameters.optionals.empty? && !parameters.rest && parameters.posts.empty? && parameters.keywords.empty? && !parameters.keyword_rest && !parameters.block
+        reject!("optional and keyword parameters are runtime-checked and unsupported for proof") unless parameters.optionals.empty? && !parameters.rest && parameters.posts.empty? && parameters.keywords.empty? && !parameters.keyword_rest && !parameters.block
         reject!("destructuring not supported") unless parameters.requireds.all? { |p| p.is_a?(Prism::RequiredParameterNode) }
         names = parameters.requireds.map(&:name)
         reject!("duplicate parameter names are not supported") unless names.uniq == names

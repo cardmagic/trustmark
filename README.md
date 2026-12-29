@@ -168,11 +168,15 @@ TrainingCounts.new.train(8, 2)  # => 10
 TrainingCounts.new.train(-1, 2) # raises Trustmark::PreconditionError
 ```
 
-A precondition receives all positional arguments. A postcondition receives those
-same arguments followed by the result; every normal return is checked. Optional
-`inputs` and `returns` validate Ruby types. A method raising an exception is not
-a normal return; its original exception propagates. `pure` is a declaration for
-verification, not a runtime security sandbox. Contract predicates should be pure.
+A precondition receives the bound method arguments, including optional and
+keyword defaults. It may take those arguments positionally, or by keyword when
+the method itself uses keywords. A postcondition receives the same arguments
+followed by the result; every normal return is checked. Optional `inputs` and
+`returns` validate Ruby types. A method raising an exception is not a normal
+return; its original exception propagates. `pure` is a declaration for
+verification, not a runtime security sandbox. Contract predicates should be
+pure. Runtime contracts also apply to class methods. The verifier does not
+prove optional arguments, keyword arguments, or class methods.
 
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 

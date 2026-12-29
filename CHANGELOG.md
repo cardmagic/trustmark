@@ -34,8 +34,8 @@
   Sorbet `sig`.
 - A wrapper proc keeps only the current implementation.
 - A pending contract attaches to the next method added on that owner, including
-  an alias or `define_method`. A pending contract followed by a singleton
-  method raises `Trustmark::DeclarationError` and does not attach to a later
+  an alias or `define_method`. A pending contract followed by a class method
+  attaches to that class method and does not attach to a later instance
   method. Signed parameter names do not collide with Trustmark locals. The
   runtime accepts Sorbet types such as `T.proc.void` and `void` returns.
 - A Sorbet `sig` on a contracted method is rejected only when a prepended
@@ -53,6 +53,18 @@
   instead of raising `NoMethodError`, and signed parameter source recovery stays
   within the enclosing class or module body. Signed definitions inside
   `class_eval` or `module_eval` strings load as plain signed contracts.
+- Runtime contracts support optional positional parameters and required or
+  optional keyword parameters when every default is a literal. Predicates see
+  the bound values, including defaults. A non-literal default raises
+  `Trustmark::DeclarationError`. Rest, post-required, destructured, and
+  `**nil` parameters are still rejected.
+- Contracts on class methods (`def self.x` and `class << self`) are enforced
+  and can sit beside a Sorbet `sig`. A class-method contract does not attach
+  to a later instance method. A class method with no contract is left
+  unchanged.
+- The verifier still proves only the required-positional Integer model.
+  Optional parameters, keyword parameters, and class methods are reported
+  unsupported rather than proved.
 
 ## 0.2.0
 

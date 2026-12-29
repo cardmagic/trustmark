@@ -1130,7 +1130,7 @@ class ReviewRuntimeTest < Minitest::Test
         def ident((left, right)) = left
       end
     end
-    assert_equal "Trustmark supports required positional parameters only", error.message
+    assert_equal "Trustmark supports required and optional positional parameters and keyword parameters", error.message
   end
 
   def test_signed_contracts_reject_destructured_forwarding_and_no_keyword_parameters
@@ -1159,7 +1159,7 @@ class ReviewRuntimeTest < Minitest::Test
       RUBY
       begin
         error = assert_raises(Trustmark::DeclarationError, label) { load path }
-        assert_equal "Trustmark supports required positional parameters only", error.message, label
+        assert_equal "Trustmark supports required and optional positional parameters and keyword parameters", error.message, label
         called = assert_raises(Trustmark::DeclarationError, label) { Object.const_get(klass_name).new.ident(1) }
         assert_equal error.message, called.message, label
       ensure
@@ -1199,7 +1199,7 @@ class ReviewRuntimeTest < Minitest::Test
     RUBY
     begin
       error = assert_raises(Trustmark::DeclarationError) { load path }
-      assert_equal "Trustmark supports required positional parameters only", error.message
+      assert_equal "Trustmark supports required and optional positional parameters and keyword parameters", error.message
       called = assert_raises(Trustmark::DeclarationError) { TrustmarkScopedSource.new.ident(1) }
       assert_equal error.message, called.message
     ensure
@@ -1333,7 +1333,7 @@ class ReviewRuntimeTest < Minitest::Test
     error = assert_raises(Trustmark::DeclarationError) do
       destructured.class_eval { def ident((left, right)) = left }
     end
-    assert_equal "Trustmark supports required positional parameters only", error.message
+    assert_equal "Trustmark supports required and optional positional parameters and keyword parameters", error.message
 
     renamed = Class.new do
       extend Trustmark
@@ -2179,43 +2179,37 @@ class ReviewRuntimeTest < Minitest::Test
     File.delete(path) if path && File.exist?(path)
   end
 
-  def test_pending_contract_before_a_singleton_method_raises
-    error = assert_raises(Trustmark::DeclarationError) do
-      Class.new do
-        extend Trustmark
-        private
-        def call(x) = x
-        public
-        contract do
-          requires { |x| x > 0 }
-        end
-        def self.call(x) = :self_call
-        def later(x) = x
+  def test_pending_contract_before_a_class_method_does_not_attach_to_a_later_method
+    klass = Class.new do
+      extend Trustmark
+      private
+      def call(x) = x
+      public
+      contract do
+        requires { |x| x > 0 }
       end
+      def self.call(x) = :self_call
+      def later(x) = x
     end
-    assert_match(/singleton methods/, error.message)
+    assert_raises(Trustmark::PreconditionError) { klass.call(-1) }
+    assert_equal :self_call, klass.call(1)
+    assert_equal(-1, klass.new.later(-1))
 
     owner = Class.new { extend Trustmark }
-    begin
-      owner.class_eval do
-        private
-        def call(x) = x
-        public
-        contract do
-          requires { |x| x > 0 }
-        end
-        def self.call(x) = :self_call
+    owner.class_eval do
+      private
+      def call(x) = x
+      public
+      contract do
+        requires { |x| x > 0 }
       end
-      flunk "pending singleton contract was accepted"
-    rescue Trustmark::DeclarationError => error
-      assert_match(/singleton methods/, error.message)
+      def self.call(x) = :self_call
     end
     owner.class_eval do
       def later(x) = x
     end
     assert_equal(-1, owner.new.later(-1))
-    error = assert_raises(Trustmark::DeclarationError) { owner.call(-1) }
-    assert_match(/singleton methods/, error.message)
+    assert_raises(Trustmark::PreconditionError) { owner.call(-1) }
 
     untouched = Class.new do
       extend Trustmark
@@ -2229,46 +2223,42 @@ class ReviewRuntimeTest < Minitest::Test
     assert_equal(-1, untouched.new.later(-1))
   end
 
-  def test_runtime_only_pending_contract_before_a_singleton_method_raises
+  def test_runtime_only_pending_contract_before_a_class_method_does_not_attach_to_a_later_method
     script = <<~'RUBY'
       require "trustmark/runtime"
       Trustmark.enable!
 
-      begin
-        Class.new do
-          extend Trustmark
-          private
-          def call(x) = x
-          public
-          contract { requires { |x| x > 0 } }
-          def self.call(x) = :self_call
-          def later(x) = x
-        end
-        raise "pending singleton contract was accepted"
-      rescue Trustmark::DeclarationError => error
-        raise error.message unless error.message.include?("singleton methods")
+      klass = Class.new do
+        extend Trustmark
+        private
+        def call(x) = x
+        public
+        contract { requires { |x| x > 0 } }
+        def self.call(x) = :self_call
+        def later(x) = x
       end
+      begin
+        klass.call(-1)
+        raise "class method contract was skipped"
+      rescue Trustmark::PreconditionError
+      end
+      raise unless klass.call(1) == :self_call
+      raise unless klass.new.later(-1) == -1
 
       owner = Class.new { extend Trustmark }
-      begin
-        owner.class_eval do
-          private
-          def call(x) = x
-          public
-          contract { requires { |x| x > 0 } }
-          def self.call(x) = :self_call
-        end
-        raise "pending singleton contract was accepted"
-      rescue Trustmark::DeclarationError => error
-        raise error.message unless error.message.include?("singleton methods")
+      owner.class_eval do
+        private
+        def call(x) = x
+        public
+        contract { requires { |x| x > 0 } }
+        def self.call(x) = :self_call
       end
       owner.class_eval { def later(x) = x }
       raise unless owner.new.later(-1) == -1
       begin
         owner.call(-1)
-        raise "rejected singleton method still ran"
-      rescue Trustmark::DeclarationError => error
-        raise error.message unless error.message.include?("singleton methods")
+        raise "class method contract was skipped"
+      rescue Trustmark::PreconditionError
       end
 
       untouched = Class.new do

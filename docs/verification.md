@@ -64,14 +64,22 @@ contracted method raises `Trustmark::DeclarationError` when a prepended module
 defines that method. If the module is prepended after the method is defined,
 the error is raised on the next call. Sig types are not solver assumptions.
 
-When enabled, runtime contracts support required positional arguments only (Ruby keyword,
-optional/rest/destructured parameters are rejected). They wrap instance
-methods when defined, preserve normal return values and pass the caller's
-block through unchanged.
+When enabled, runtime contracts support required and optional positional
+arguments and required and optional keyword arguments. Optional defaults must
+be literals: Integer, String, Symbol, nil, true, false, `[]`, or `{}`. A
+non-literal default raises `Trustmark::DeclarationError`. Rest, post-required,
+destructured, and `**nil` parameters are rejected. Contracts wrap instance
+methods and class methods (`def self.x` and methods defined in `class << self`)
+when those methods are defined, preserve normal return values, and pass the
+caller's block through unchanged.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
-subtyping, no automatic instrumentation of subclass overrides or singleton
-methods, no runtime security boundary, no RBS/Sorbet inference or plugins yet.
+subtyping, no automatic instrumentation of subclass overrides, no runtime
+security boundary, no RBS/Sorbet inference or plugins yet.
+The verifier proves a method only when it is an instance method with required
+positional Integer parameters and a body in the Integer model. Optional
+parameters, keyword parameters, and class methods are reported unsupported.
+A proof is not a claim about general Ruby.
 A redefinition within the same owner retains its previous contract unless a
 new one is declared. An alias of a contracted method runs that same contract.
 Runtime assertions do not prove universal correctness.

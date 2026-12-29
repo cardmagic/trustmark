@@ -1,0 +1,292 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require_relative "tracepoint_helper"
+require "trustmark"
+require "sorbet-runtime"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+
+class ShapesTest < Minitest::Test
+  def test_optional_positional_defaults_are_bound_before_predicates
+    seen = nil
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x, y| seen = [x, y]; y >= 0 }
+        ensures { |x, y, result| result == x + y }
+      end
+      def add(x, y = 2)
+        x + y
+      end
+    end
+    assert_equal 5, klass.new.add(3)
+    assert_equal [3, 2], seen
+    assert_equal 7, klass.new.add(3, 4)
+    assert_raises(Trustmark::PreconditionError) { klass.new.add(3, -1) }
+  end
+
+  def test_required_and_optional_keywords
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |name:, count:| !name.empty? && count >= 0 }
+        ensures { |name:, count:, result:| result == "#{name}:#{count}" }
+      end
+      def label(name:, count: 1)
+        "#{name}:#{count}"
+      end
+    end
+    assert_equal "a:1", klass.new.label(name: "a")
+    assert_equal "a:3", klass.new.label(name: "a", count: 3)
+    assert_raises(Trustmark::PreconditionError) { klass.new.label(name: "") }
+    assert_raises(ArgumentError) { klass.new.label }
+  end
+
+  def test_positional_predicates_see_bound_keyword_values
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |name, count| !name.empty? && count >= 0 }
+      end
+      def label(name:, count: 1)
+        "#{name}:#{count}"
+      end
+    end
+    assert_equal "a:1", klass.new.label(name: "a")
+  end
+
+  def test_non_literal_default_is_rejected
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract do
+          requires { |x| true }
+        end
+        def add(x = Object.new)
+          x
+        end
+      end
+    end
+    assert_match(/literal default/, error.message)
+  end
+
+  def test_class_method_and_singleton_class_method
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x + 1 }
+      end
+      def self.inc(x)
+        x + 1
+      end
+
+      class << self
+        contract do
+          ensures { |x, result| result == x * 2 }
+        end
+        def twice(x)
+          x * 2
+        end
+      end
+    end
+    assert_equal 3, klass.inc(2)
+    assert_equal 8, klass.twice(4)
+    klass.define_singleton_method(:twice) { |x| x }
+    assert_raises(Trustmark::PostconditionError) { klass.twice(4) }
+  end
+
+  def test_eigenclass_extend_supports_a_class_method_contract
+    klass = Class.new do
+      class << self
+        extend Trustmark
+        contract do
+          requires { |x| x > 0 }
+        end
+        def only(x) = x
+      end
+    end
+    assert_equal 2, klass.only(2)
+    assert_raises(Trustmark::PreconditionError) { klass.only(0) }
+  end
+
+  def test_signed_shapes_in_both_orders_before_and_after_the_first_call
+    each_signed_shape do |klass, invoke, bad_contract, bad_type, expected|
+      assert_equal expected, invoke.call(klass)
+      assert_raises(Trustmark::PreconditionError) { bad_contract.call(klass) }
+      assert_raises(TypeError) { bad_type.call(klass) }
+      assert_equal expected, invoke.call(klass)
+      assert_raises(Trustmark::PreconditionError) { bad_contract.call(klass) }
+      assert_raises(TypeError) { bad_type.call(klass) }
+    end
+  end
+
+  def test_runtime_only_signed_shapes
+    script = File.join(Dir.tmpdir, "trustmark_runtime_shapes.rb")
+    File.write(script, runtime_only_script)
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), script)
+    assert status.success?, output
+  ensure
+    File.delete(script) if script && File.exist?(script)
+  end
+
+  def test_verifier_reports_new_shapes_unsupported
+    require "trustmark/verifier"
+    checker = Trustmark::Verifier::Check.new
+    {
+      "optional" => "def add(x, y = 1)\n  x + y\nend",
+      "keyword" => "def add(x:)\n  x\nend",
+      "class_method" => "def self.add(x)\n  x + 1\nend"
+    }.each do |label, method|
+      source = <<~RUBY
+        class ShapeProof
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, result| result >= x }
+            pure
+          end
+          #{method}
+        end
+      RUBY
+      result = checker.source(source).first
+      assert_equal :unsupported, result.status, label
+    end
+  end
+
+  private
+
+  def each_signed_shape
+    [true, false].product([true, false]).each do |trustmark_first, sig_first|
+      yield load_signed(:optional, trustmark_first, sig_first),
+        ->(klass) { klass.new.add(3) },
+        ->(klass) { klass.new.add(-1) },
+        ->(klass) { klass.new.add("3") },
+        5
+      yield load_signed(:keywords, trustmark_first, sig_first),
+        ->(klass) { klass.new.label(name: "a") },
+        ->(klass) { klass.new.label(name: "") },
+        ->(klass) { klass.new.label(name: 1) },
+        "a:1"
+      yield load_signed(:class_method, trustmark_first, sig_first),
+        ->(klass) { klass.inc(2) },
+        ->(klass) { klass.inc(-1) },
+        ->(klass) { klass.inc("2") },
+        3
+    end
+  end
+
+  def load_signed(shape, trustmark_first, sig_first)
+    @signed_serial = (@signed_serial || 0) + 1
+    name = "TrustmarkSigned#{shape}#{@signed_serial}"
+    extends = if trustmark_first
+      "extend Trustmark\n  extend T::Sig"
+    else
+      "extend T::Sig\n  extend Trustmark"
+    end
+    declaration = case shape
+    when :optional
+      ["sig { params(x: Integer, y: Integer).returns(Integer) }", "contract { requires { |x, y| x > 0 && y >= 0 } }", "def add(x, y = 2) = x + y"]
+    when :keywords
+      ["sig { params(name: String, count: Integer).returns(String) }", "contract { requires { |name, count| !name.empty? && count >= 0 } }", "def label(name:, count: 1) = \"\#{name}:\#{count}\""]
+    else
+      ["sig { params(x: Integer).returns(Integer) }", "contract { requires { |x| x > 0 } }", "def self.inc(x) = x + 1"]
+    end
+    ordered = sig_first ? [declaration[0], declaration[1], declaration[2]] : [declaration[1], declaration[0], declaration[2]]
+    path = File.join(Dir.tmpdir, "trustmark_signed_#{name}.rb")
+    File.write(path, "class #{name}\n  #{extends}\n  #{ordered.join("\n  ")}\nend\n")
+    load path
+    (@signed_paths ||= []) << path
+    Object.const_get(name)
+  end
+
+  def teardown
+    Array(@signed_paths).each { |path| File.delete(path) if File.exist?(path) }
+  end
+
+  def runtime_only_script
+    <<~'RUBY'
+      require "trustmark/runtime"
+      require "sorbet-runtime"
+      Trustmark.enable!
+
+      [true, false].product([true, false]).each do |trustmark_first, sig_first|
+        optional = Class.new do
+          trustmark_first ? extend(Trustmark) : extend(T::Sig)
+          trustmark_first ? extend(T::Sig) : extend(Trustmark)
+          if sig_first
+            sig { params(x: Integer, y: Integer).returns(Integer) }
+            contract { requires { |x, y| x > 0 && y >= 0 } }
+          else
+            contract { requires { |x, y| x > 0 && y >= 0 } }
+            sig { params(x: Integer, y: Integer).returns(Integer) }
+          end
+          def add(x, y = 2) = x + y
+        end
+        raise optional.new.add(3).inspect unless optional.new.add(3) == 5
+        begin
+          optional.new.add(-1)
+          raise "optional contract skipped"
+        rescue Trustmark::PreconditionError
+        end
+        begin
+          optional.new.add("3")
+          raise "optional sig skipped"
+        rescue TypeError
+        end
+        raise optional.new.add(3).inspect unless optional.new.add(3) == 5
+
+        keywords = Class.new do
+          trustmark_first ? extend(Trustmark) : extend(T::Sig)
+          trustmark_first ? extend(T::Sig) : extend(Trustmark)
+          if sig_first
+            sig { params(name: String, count: Integer).returns(String) }
+            contract { requires { |name:, count:| !name.empty? && count >= 0 } }
+          else
+            contract { requires { |name:, count:| !name.empty? && count >= 0 } }
+            sig { params(name: String, count: Integer).returns(String) }
+          end
+          def label(name:, count: 1) = "#{name}:#{count}"
+        end
+        raise keywords.new.label(name: "a").inspect unless keywords.new.label(name: "a") == "a:1"
+        begin
+          keywords.new.label(name: "")
+          raise "keyword contract skipped"
+        rescue Trustmark::PreconditionError
+        end
+        begin
+          keywords.new.label(name: 1)
+          raise "keyword sig skipped"
+        rescue TypeError
+        end
+
+        klass = Class.new do
+          trustmark_first ? extend(Trustmark) : extend(T::Sig)
+          trustmark_first ? extend(T::Sig) : extend(Trustmark)
+          if sig_first
+            sig { params(x: Integer).returns(Integer) }
+            contract { requires { |x| x > 0 } }
+          else
+            contract { requires { |x| x > 0 } }
+            sig { params(x: Integer).returns(Integer) }
+          end
+          def self.inc(x) = x + 1
+        end
+        raise klass.inc(2).inspect unless klass.inc(2) == 3
+        begin
+          klass.inc(-1)
+          raise "class method contract skipped"
+        rescue Trustmark::PreconditionError
+        end
+        begin
+          klass.inc("2")
+          raise "class method sig skipped"
+        rescue TypeError
+        end
+        raise klass.inc(2).inspect unless klass.inc(2) == 3
+      end
+    RUBY
+  end
+end
