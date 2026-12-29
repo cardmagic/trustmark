@@ -3,7 +3,7 @@
 [![CI](https://github.com/cardmagic/trustmark/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cardmagic/trustmark/actions/workflows/ci.yml)
 [![Gem Version](https://img.shields.io/gem/v/trustmark)](https://rubygems.org/gems/trustmark)
 [![Downloads](https://img.shields.io/gem/dt/trustmark)](https://rubygems.org/gems/trustmark)
-[![License](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Frubygems.org%2Fapi%2Fv1%2Fgems%2Ftrustmark.json&query=%24.licenses%5B0%5D&label=license)](LICENSE)
+[![License](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Frubygems.org%2Fapi%2Fv1%2Fgems%2Ftrustmark.json&query=%24.licenses%5B0%5D&label=license)](https://github.com/cardmagic/trustmark/blob/main/LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/cardmagic/trustmark/badge)](https://scorecard.dev/viewer/?uri=github.com/cardmagic/trustmark)
 
 Executable contracts and optional formal verification for Ruby. Describe what a

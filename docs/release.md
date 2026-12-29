@@ -1,13 +1,13 @@
 # Release
 
-RubyGems publication is separate from source pushes. A pushed `vX.Y.Z` tag triggers `.github/workflows/publish.yml`: it runs the reusable CI matrix, checks that the tagged commit is on `main` and the tested gem name and version match the tag, then publishes that artifact via RubyGems Trusted Publishing. No static RubyGems API key is used.
+RubyGems publication is separate from source pushes. A pushed `vX.Y.Z` tag triggers `.github/workflows/publish.yml`: it runs the reusable CI matrix, checks the tagged commit is on `main` and validates both gem artifacts against the tag, then publishes `trustmark-runtime` and `trustmark` in that order via RubyGems Trusted Publishing. No static RubyGems API key is used.
 
-Before the first release, configure a pending publisher for `trustmark` on RubyGems for `cardmagic/trustmark`, workflow `publish.yml`, environment `rubygems-release`; set the non-secret `RUBYGEMS_OWNER_ID` GitHub environment variable to the RubyGems owner ID. Restrict the environment and protect release tags. Verify the publisher configuration and hosted CI before pushing a release tag. A tag is a publication request; do not reuse a published version.
+Ensure RubyGems Trusted Publishers for `trustmark-runtime` and `trustmark` are configured for `cardmagic/trustmark`, workflow `publish.yml`, and environment `rubygems-release`. Set the non-secret `RUBYGEMS_OWNER_ID` GitHub environment variable to the RubyGems owner ID. Restrict the environment and protect release tags. Verify the publisher configuration and hosted CI before pushing a release tag. A tag is a publication request; do not reuse a published version.
 
 1. Update the version and changelog, run `bundle exec rake`, `bash script/package-smoke.sh`, and `actionlint`, and merge the reviewed changes to `main`.
 2. Tag the reviewed main commit as `vX.Y.Z` matching the gem version and push the tag. Monitor the publish workflow and verify the version on RubyGems. If publication fails, inspect the run before retrying; RubyGems versions cannot be overwritten.
 
-The OIDC release path has not been verified until a real publication succeeds. Do not present a local green build as published or claim proof of arbitrary Ruby.
+The OIDC release path successfully published `trustmark-runtime` and `trustmark` 0.2.0. Do not present a local green build as published or claim proof of arbitrary Ruby.
 
 ## Local validation evidence
 
