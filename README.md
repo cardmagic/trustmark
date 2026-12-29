@@ -11,8 +11,14 @@ Ruby methods outside the subset are runtime-checked only, never reported proved.
 
 ## Installation
 
+The initial RubyGems release is not published yet. To try the current source:
+
 ```sh
-gem install trustmark
+git clone https://github.com/cardmagic/trustmark.git
+cd trustmark
+bundle install
+gem build trustmark.gemspec
+gem install --local trustmark-0.1.0.gem
 ```
 
 Ruby 3.3+ and Prism 1.8+ are required. Install the external solver only for verification (`brew install z3` on macOS; `sudo apt-get install z3` on Debian/Ubuntu). Runtime contracts do not run the solver.

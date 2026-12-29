@@ -1,6 +1,6 @@
-# First release handoff (maintainer only)
+# First release checklist
 
-This is a local release candidate. Planned repository: `cardmagic/trustmark` (confirm ownership/name before publishing; update metadata if a different owner is chosen). No tag, remote, RubyGems registration or credential exists yet for this candidate.
+The v0.1.0 release candidate is maintained in `cardmagic/trustmark`. The source repository and RubyGems publication are separate: pushing source alone does not publish the gem.
 
 1. Run `bundle exec rake`, `bash script/package-smoke.sh`, and `actionlint`. Confirm `trustmark` name is still available through RubyGems before publication.
 2. Create the public repository, enable private vulnerability reporting, set `main` protection, and publish the reviewed commit. Require CI on main. Check actual GitHub-hosted CI passes for Ruby 3.3/3.4/4.0/4.1.

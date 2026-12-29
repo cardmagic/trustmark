@@ -18,10 +18,8 @@
 The prototype reuses Prism and Z3 rather than inventing a parser or SMT solver.
 It adopts the general refinement/verification approach demonstrated by RTR
 without copying the legacy implementation or requiring an unverified Ruby 2.x
-stack in Ruby 3.3/4.0 projects. No third-party contracts implementation has
+stack in Ruby 3.3–4.1 projects. No third-party contracts implementation has
 been vendored. The small runtime layer is only the companion to the shared
 declaration surface.
 
-Before a general release: evaluate current Rigor interoperability and a verified
-Ruby semantics backend; demonstrate genuine source correspondence on actual
-Classifier methods; add broader Ruby compatibility/behavior tests.
+Future work beyond the experimental integer model: evaluate Rigor interoperability and a verified Ruby semantics backend; broaden supported constructs and validate their source correspondence. The current release candidate has a Classifier count-transition pilot and cross-version proof and runtime tests.
