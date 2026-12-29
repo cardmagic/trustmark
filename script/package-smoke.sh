@@ -49,6 +49,30 @@ PATH=/nonexistent "$ruby_bin" -e '
   end
   raise "verifier loaded" if defined?(Trustmark::Verifier) || defined?(Prism)
 ' "$GEM_HOME/gems/trustmark-runtime-$version"
+# A Sorbet-signed contract must work for a runtime-only install when
+# sorbet-runtime is already available to the consumer.
+if GEM_PATH="$GEM_HOME:$original_gem_path" "$ruby_bin" -e 'gem "sorbet-runtime"' >/dev/null 2>&1; then
+  cat > "$tmp/runtime_signed.rb" <<'RUBY'
+    require "trustmark-runtime"
+    require "sorbet-runtime"
+    Trustmark.enable!
+    klass = Class.new do
+      extend Trustmark
+      extend T::Sig
+      contract { requires { |x| x > 0 } }
+      sig { params(x: Integer).returns(Integer) }
+      def count(x) = x + 1
+    end
+    raise unless klass.new.count(1) == 2
+    begin
+      klass.new.count(0)
+      raise "missing runtime check"
+    rescue Trustmark::PreconditionError
+    end
+    raise "verifier loaded" if defined?(Trustmark::Verifier) || defined?(Prism)
+RUBY
+  GEM_PATH="$GEM_HOME:$original_gem_path" PATH=/nonexistent "$ruby_bin" "$tmp/runtime_signed.rb"
+fi
 # Now install the full gem. CI bundle install provides Prism; the runtime
 # dependency must be satisfied by the artifact we just tested. RubyGems
 # local-only install cannot fetch Prism from the external CI gem directory;
@@ -58,6 +82,26 @@ gem install --local --ignore-dependencies --no-document --install-dir "$GEM_HOME
 installed="$GEM_HOME/gems/trustmark-$version"
 cd "$tmp"
 PATH=/nonexistent "$ruby_bin" -e 'require "trustmark"; raise "wrong gem location" unless File.realpath(Gem.loaded_specs.fetch("trustmark").full_gem_path) == File.realpath(ARGV.fetch(0)); raise "wrong runtime dependency" unless Gem.loaded_specs.fetch("trustmark-runtime").version == Gem.loaded_specs.fetch("trustmark").version; require File.join(ARGV.fetch(0), "examples/counts"); raise "wrong runtime result" unless TrainingCounts.new.train(1, 2) == 3; begin; TrainingCounts.new.train(-1, 2); raise "missing check"; rescue Trustmark::PreconditionError; end' "$installed"
+if "$ruby_bin" -e 'gem "sorbet-runtime"' >/dev/null 2>&1; then
+  cat > "$tmp/full_signed.rb" <<'RUBY'
+    require "trustmark"
+    require "sorbet-runtime"
+    klass = Class.new do
+      extend Trustmark
+      extend T::Sig
+      contract { requires { |x| x > 0 } }
+      sig { params(x: Integer).returns(Integer) }
+      def count(x) = x + 1
+    end
+    raise unless klass.new.count(1) == 2
+    begin
+      klass.new.count(0)
+      raise "missing runtime check"
+    rescue Trustmark::PreconditionError
+    end
+RUBY
+  PATH=/nonexistent "$ruby_bin" "$tmp/full_signed.rb"
+fi
 "$ruby_bin" "$GEM_HOME/bin/trustmark" --version
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' "$installed/examples/counts.rb"
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify \

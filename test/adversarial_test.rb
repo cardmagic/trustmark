@@ -99,9 +99,12 @@ class AdversarialTest < Minitest::Test
       expected = (-3..3).all? { |x| predicate.call(x, reference.call(x)) } ? :proved : :counterexample
       source = fixture(body: body, pre: "x >= -3 && x <= 3", post: post)
       assert_equal [expected], check(source), "#{body}; #{post}"
-      scope = Module.new
-      scope.module_eval(source)
-      instance = scope.const_get(:Example).new
+      Object.send(:remove_const, :Example) if Object.const_defined?(:Example)
+      path = File.join(Dir.tmpdir, "trustmark_adversarial_#{body.hash}_#{post.hash}.rb")
+      File.write(path, source)
+      load path
+      File.delete(path)
+      instance = Example.new
       (-3..3).each do |x|
         result = reference.call(x)
         if predicate.call(x, result)

@@ -9,6 +9,15 @@ A proof needs an adjacent instance method and `contract do ... end` in a
 lexical class/module with an earlier `extend Trustmark`, explicit `inputs`
 mapping required positional parameters to Integer, `returns Integer`,
 `pure`, and one or more `ensures` blocks. Preconditions are optional.
+A method is eligible for proof only when its declaration window is a
+recognized layout: at most one plain `sig { params(...).returns(...) }`,
+placed immediately above the contract or between the contract and the
+method, with only blank lines, comments, and bare visibility modifiers
+between those declarations. `void`, `abstract`, `overridable`, conditional
+sigs, `self.sig`, and any other statement in that window make the method
+unsupported. Sig types are ignored by the solver; they are not assumptions
+and do not replace Trustmark `inputs` or `returns`. The verifier proves a
+signed method only when the sig types are `Integer`.
 Predicate positional parameters correspond to method arguments; postconditions
 have an additional result parameter. The method must be a single modeled
 expression. Supported: arbitrary-precision integer literals, arithmetic
@@ -42,6 +51,14 @@ certificates for arbitrary executing Ruby. No verified compiler, Lean proof,
 floating-point rounding, arrays/hashes, loops, IO, native extensions, Ruby
 exceptions or arbitrary method calls are modeled. A proof is not a promise
 of termination or resource availability outside the supported expressions.
+
+A Sorbet `sig` may sit on the same method as a contract. The runtime gem
+recovers a signed method's parameters from the original implementation. When
+only `trustmark-runtime` is loaded, a signed contract raises
+`Trustmark::DeclarationError` if those parameters cannot be recovered without
+source parsing. The full gem uses Prism for that recovery and for rejecting
+`void`, `abstract`, `override`, and `overridable` sigs at class load. Sig types
+are not solver assumptions.
 
 When enabled, runtime contracts support required positional arguments only (Ruby keyword,
 optional/rest/destructured parameters are rejected). They wrap instance
