@@ -15,6 +15,49 @@ deliberately restricted subset, checked without executing the Ruby program.
 verifier. It proves supported integer expressions under explicit assumptions;
 Ruby methods outside the subset are runtime-checked only, never reported proved.
 
+## Why Trustmark
+
+Coding agents tend to overfit to the example tests they can see and can break
+invariants nobody wrote down. A contract is a mechanical check at the method
+boundary: a failed precondition or postcondition raises on that call, in tests
+or at runtime. Writing code is cheap and review is expensive, so reviewers can
+focus on what must always be true instead of reading every line.
+
+It pays off for billing, quotas, ledgers and counters; state machines;
+multi-tenant or authorization scoping, written as postconditions; and
+service-object and API boundaries. Plain CRUD, controllers, and views are
+usually a poor fit.
+
+```ruby
+require "trustmark"
+
+class SeatCredits
+  extend Trustmark
+
+  contract do
+    inputs remaining: Integer, used: Integer
+    returns Integer
+    requires { |remaining, used| remaining >= 0 && used >= 0 && used <= remaining }
+    ensures { |remaining, used, result| result == remaining - used && result >= 0 }
+  end
+  def consume(remaining, used)
+    remaining - used
+  end
+end
+```
+
+In Rails apps the main value is runtime and test-time contract checks. Z3
+proofs apply only to small, pure Integer functions. They do not prove general
+Ruby, floating point, or a whole program. Keep `NOT NULL`, `UNIQUE`, and
+`CHECK` on the database where they fit, and use Trustmark for behavioral
+guarantees across method calls.
+
+Treat contracts as human-owned specs and review diffs to them carefully, for
+example with CODEOWNERS or a required review on contract changes. In CI, pass
+`trustmark verify --expect OWNER#METHOD` once per intended proof. The command
+fails if a listed proof obligation disappears, and it also fails if the proof
+names found do not match that list exactly.
+
 ## Installation
 
 Install the [published RubyGem](https://rubygems.org/gems/trustmark):
