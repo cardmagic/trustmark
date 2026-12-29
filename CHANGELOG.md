@@ -26,6 +26,11 @@
   same arity and the same `instance_eval` behavior.
 - The wrapper is a `define_method` entry, so `source_location` and
   `parameters` describe that wrapper rather than the original `def`.
+- Trustmark only wraps a method that has a contract on that owner. A signed
+  or unsigned override with no contract keeps its own body and its Sorbet
+  check. A user-defined singleton method is left unchanged when a private
+  instance method of the same name has a contract.
+- A wrapper proc keeps only the current implementation.
 - A `class_eval` string redefinition of a signed method runs the new body.
   `class_eval { private; def hidden = 1 }` keeps `hidden` private.
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default

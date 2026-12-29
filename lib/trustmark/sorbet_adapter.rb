@@ -106,15 +106,6 @@ module Trustmark
       end
     end
 
-    def method_has_sig?(method)
-      return false unless defined?(::T::Private::Methods)
-
-      key = ::T::Private::Methods.send(:method_to_key, method)
-      ::T::Private::Methods.send(:has_sig_block_for_key, key)
-    rescue StandardError
-      false
-    end
-
     def void_return?(signature)
       signature.respond_to?(:return_type) && defined?(::T::Private::Types::Void) && signature.return_type.is_a?(::T::Private::Types::Void)
     end

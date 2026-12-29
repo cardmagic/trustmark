@@ -155,11 +155,14 @@ module Trustmark
         def method_added(name)
           unless instance_variable_get(:@trustmark_wrapping)
             unless instance_variable_get(:@trustmark_resolving_sig)
-              Trustmark::Internal.remember_redefined_method(self, name)
-              Trustmark::Internal.remember_signature(self, name)
-              Trustmark::Internal.restore_redefined_method(self, name)
-              Trustmark::Internal.remember_user_method(self, name)
-              Trustmark::Internal.reject_pending_signed_prepend!(self, name)
+              contracts = instance_variable_get(:@trustmark_contracts) || {}
+              if instance_variable_get(:@trustmark_pending) || contracts[name]
+                Trustmark::Internal.remember_redefined_method(self, name)
+                Trustmark::Internal.remember_signature(self, name)
+                Trustmark::Internal.restore_redefined_method(self, name)
+                Trustmark::Internal.remember_user_method(self, name)
+                Trustmark::Internal.reject_pending_signed_prepend!(self, name)
+              end
             end
           end
           super

@@ -5,6 +5,8 @@ require "trustmark"
 require "sorbet-runtime"
 require "tmpdir"
 require "weakref"
+require "open3"
+require "rbconfig"
 
 class ReviewRuntimeTest < Minitest::Test
   def test_contracted_super_does_not_recurse
@@ -1355,6 +1357,191 @@ class ReviewRuntimeTest < Minitest::Test
         remove_method :__trustmark_removed_id2ref
       end
     end
+  end
+
+  def test_signed_and_unsigned_overrides_keep_the_owner_body
+    [false, true].product([false, true]).each do |signed, contracted|
+      parent = Class.new do
+        def foo(x) = :parent
+      end
+      child = Class.new(parent)
+      child.extend(T::Sig) if signed
+      child.extend(Trustmark)
+      child.class_eval do
+        if contracted
+          contract do
+            ensures { |_x, result| result == :child }
+          end
+        end
+        sig { params(x: Integer).returns(Symbol) } if signed
+        def foo(x) = :child
+      end
+      instance = child.new
+      3.times { assert_equal :child, instance.foo(1), [signed, contracted] }
+      if signed
+        assert_raises(TypeError) { instance.foo("a") }
+      end
+    end
+
+    [false, true].product([false, true]).each do |signed, contracted|
+      mod = Module.new do
+        def foo(x) = :mod
+      end
+      child = Class.new
+      child.include(mod)
+      child.extend(T::Sig) if signed
+      child.extend(Trustmark)
+      child.class_eval do
+        if contracted
+          contract do
+            ensures { |_x, result| result == :child }
+          end
+        end
+        sig { params(x: Integer).returns(Symbol) } if signed
+        def foo(x) = :child
+      end
+      instance = child.new
+      3.times { assert_equal :child, instance.foo(1), [signed, contracted, :include] }
+      if signed
+        assert_raises(TypeError) { instance.foo("a") }
+      end
+    end
+  end
+
+  def test_runtime_only_signed_override_keeps_the_owner_body
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      require "sorbet-runtime"
+      Trustmark.enable!
+
+      parent = Class.new { def foo(x) = :parent }
+      child = Class.new(parent) do
+        extend T::Sig
+        extend Trustmark
+        sig { params(x: Integer).returns(Symbol) }
+        def foo(x) = :child
+      end
+      instance = child.new
+      3.times { raise instance.foo(1).inspect unless instance.foo(1) == :child }
+      begin
+        instance.foo("a")
+        raise "missing TypeError"
+      rescue TypeError
+      end
+
+      mod = Module.new { def foo(x) = :mod }
+      included = Class.new do
+        include mod
+        extend T::Sig
+        extend Trustmark
+        sig { params(x: Integer).returns(Symbol) }
+        def foo(x) = :child
+      end
+      instance = included.new
+      3.times { raise instance.foo(1).inspect unless instance.foo(1) == :child }
+      begin
+        instance.foo("a")
+        raise "missing TypeError"
+      rescue TypeError
+      end
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+  end
+
+  def test_user_singleton_method_is_not_treated_as_module_function
+    service = Class.new do
+      extend Trustmark
+      def self.call = 2
+      private
+      contract do
+        ensures { |result| result == 1 }
+      end
+      def call = 1
+    end
+    assert_equal 2, service.call
+    assert_equal 1, service.new.send(:call)
+
+    mod = Module.new do
+      extend Trustmark
+      def self.call = :user
+      private
+      contract do
+        ensures { |result| result == 1 }
+      end
+      def call = 1
+    end
+    assert_equal :user, mod.call
+
+    helper = Module.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def ident(x) = x
+      module_function :ident
+    end
+    assert_equal 3, helper.ident(3)
+    assert helper.private_method_defined?(:ident)
+    broken = Module.new do
+      extend Trustmark
+      contract do
+        requires { |x| x > 0 }
+      end
+      def ident(x) = x
+      module_function :ident
+    end
+    assert_raises(Trustmark::PreconditionError) { broken.ident(-1) }
+  end
+
+  def test_rescued_wrapper_error_does_not_skip_later_contracts
+    owner = Class.new { extend Trustmark }
+    begin
+      owner.class_eval do
+        def self.call = 2
+        private
+        contract do
+          ensures { |result| result == 1 }
+        end
+        def call = 1
+      end
+    rescue TypeError
+    end
+
+    owner.class_eval do
+      contract do
+        requires { |x| x >= 0 }
+      end
+      def ident(x) = x
+    end
+    assert_equal 1, owner.new.ident(1)
+    assert_raises(Trustmark::PreconditionError) { owner.new.ident(-1) }
+  end
+
+  def weak_contracted_implementation(klass)
+    token = Object.new
+    ref = WeakRef.new(token)
+    captured = token
+    klass.send(:define_method, :ident) { |x| captured; x }
+    ref
+  end
+
+  def test_redefinition_releases_the_previous_implementation
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+    end
+    ref = weak_contracted_implementation(klass)
+    20.times do
+      klass.class_eval do
+        def ident(x) = x
+      end
+    end
+    4.times { GC.start }
+    refute ref.weakref_alive?
+    assert_equal 4, klass.new.ident(4)
   end
 
   def test_unsigned_prepend_before_the_definition_keeps_a_valid_call
