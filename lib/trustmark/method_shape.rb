@@ -69,18 +69,115 @@ module Trustmark
     end
 
     def declared_singleton_method?(method)
-      frames = caller_locations(1, 64)
+      frames = caller_locations(1, 64) || []
       return false if frames.any? { |location| location.base_label == "define_singleton_method" }
 
       name = method.original_name
       return true if singleton_def_at?(method.source_location, name)
       return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
-      return true if frames.any? { |location| %w[class_eval module_eval].include?(location.base_label) }
+
+      eval_frames = frames.select { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      unless eval_frames.empty?
+        heredoc = eval_frames.any? do |eval_frame|
+          frames.any? do |location|
+            location.path == eval_frame.path && singleton_def_in_heredoc?(location.path, location.lineno, name)
+          end
+        end
+        return true if heredoc
+
+        return eval_declared_singleton_method?(method, frames)
+      end
 
       path = method.source_location&.first
       return false if path && File.file?(path)
 
       frames.none? { |location| File.file?(location.path) && !location.path.include?("/lib/trustmark/") }
+    end
+
+    EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
+    GENERATED_SINGLETON_FRAME_LABELS = %w[
+      define_singleton_method define_method attr_reader attr_writer attr_accessor
+    ].freeze
+
+    def eval_declared_singleton_method?(method, frames)
+      path, line = method.source_location
+      return false unless path && line
+
+      name = method.original_name
+      unless File.file?(path)
+        eval_call = frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+        return false unless eval_call && eval_call.path == path
+        return false if frames.any? { |location| GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label) }
+
+        return frames.any? do |location|
+          location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
+        end
+      end
+
+      in_heredoc = singleton_def_in_heredoc?(path, line, name)
+      return in_heredoc unless in_heredoc.nil?
+
+      return false if frames.any? { |location| GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label) }
+      return false if literal_callable_at?(path, line, name)
+
+      declaration = frames.find { |location| location.path == path && location.lineno == line }
+      return false unless declaration
+      return false if EVAL_FRAME_LABELS.include?(declaration.base_label)
+
+      true
+    end
+
+    def singleton_def_in_heredoc?(path, line, name)
+      return nil unless path && line && File.file?(path)
+
+      require "ripper"
+      source = read_source(path)
+      range = heredoc_content_range(source, line)
+      return nil unless range
+
+      start_line, end_line = range
+      content = source.lines[(start_line - 1)...(end_line - 1)].to_a.join
+      sexp = Ripper.sexp(content)
+      return false unless sexp
+
+      candidates = []
+      collect_ripper_callables(sexp, name.to_s, line - start_line + 1, { singleton: false, owner: nil }, candidates)
+      candidates.any? { |candidate| candidate[:singleton] }
+    rescue Errno::ENOENT, SyntaxError, SystemCallError
+      false
+    end
+
+    def heredoc_content_range(source, line)
+      require "ripper"
+      pending = []
+      Ripper.lex(source).each do |(position, event, _token, _state)|
+        case event
+        when :on_heredoc_beg
+          entry = { start: pending.empty? ? position[0] + 1 : nil, end: nil }
+          pending << entry
+        when :on_heredoc_end
+          entry = pending.shift
+          next unless entry
+          entry[:end] = position[0]
+          pending.first[:start] = position[0] + 1 if pending.first && pending.first[:start].nil?
+          return [entry[:start], entry[:end]] if entry[:start] && line >= entry[:start] && line < entry[:end]
+        end
+      end
+      nil
+    end
+
+    def literal_callable_at?(path, line, name)
+      return false unless path && line && File.file?(path)
+
+      require "ripper"
+      sexp = Ripper.sexp(read_source(path))
+      return false unless sexp
+
+      candidates = []
+      collect_ripper_callables(sexp, name.to_s, line, { singleton: false, owner: nil }, candidates)
+      !candidates.empty?
+    rescue Errno::ENOENT, SyntaxError, SystemCallError
+      true
     end
 
     def singleton_def_at?(location, name)

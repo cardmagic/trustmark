@@ -260,6 +260,23 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
+  def test_pending_contract_rejects_singleton_methods_from_file_less_eval_strings
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_file_less_eval_singletons.rb")
+    File.write(path, file_less_eval_singleton_source("trustmark"))
+    load path
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_pending_contract_rejects_singleton_methods_from_file_less_eval_strings
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_file_less_eval_singletons.rb")
+    File.write(path, file_less_eval_singleton_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   def test_class_method_and_singleton_class_method
     klass = Class.new do
       extend Trustmark
@@ -703,6 +720,139 @@ class ShapesTest < Minitest::Test
         SignedBareKeyword.tag(label: 1)
         raise "bare keyword sig skipped"
       rescue TypeError
+      end
+    RUBY
+  end
+
+  def file_less_eval_singleton_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      require "sorbet-runtime"
+      #{enable}
+
+      def reject(label)
+        yield
+        raise "\#{label}: accepted"
+      rescue Trustmark::DeclarationError => error
+        raise "\#{label}: \#{error.message}" unless error.message.include?("does not support singleton methods")
+      end
+
+      reject("class_eval def self") do
+        Class.new do
+          extend Trustmark
+          class_eval(<<~EVAL)
+            contract { requires { |x| x > 0 } }
+            def self.call(x) = x
+          EVAL
+        end
+      end
+
+      reject("class_eval singleton class") do
+        Class.new do
+          extend Trustmark
+          class_eval(<<~EVAL)
+            class << self
+              contract { requires { |x| x > 0 } }
+              def call(x) = x
+            end
+          EVAL
+        end
+      end
+
+      reject("module_eval def self") do
+        Class.new do
+          extend Trustmark
+          module_eval(<<~EVAL)
+            contract { requires { |x| x > 0 } }
+            def self.call(x) = x
+          EVAL
+        end
+      end
+
+      reject("block define_method") do
+        Class.new do
+          extend Trustmark
+          class_eval do
+            contract { requires { |x| x > 0 } }
+            singleton_class.define_method(:call) { |x| x }
+          end
+        end
+      end
+
+      reject("block singleton class eval") do
+        Class.new do
+          extend Trustmark
+          class_eval do
+            contract { requires { |x| x > 0 } }
+            singleton_class.class_eval { def call(x) = x }
+          end
+        end
+      end
+
+      reject("class_eval singleton define_method") do
+        Class.new do
+          extend Trustmark
+          class_eval(<<~EVAL)
+            class << self
+              contract { requires { |x| x > 0 } }
+              define_method(:call) { |x| x }
+            end
+          EVAL
+        end
+      end
+
+      reject("class_eval singleton attr_reader") do
+        Class.new do
+          extend Trustmark
+          class_eval(<<~EVAL)
+            class << self
+              contract { requires { |x| x > 0 } }
+              attr_reader :call
+            end
+          EVAL
+        end
+      end
+
+      reject("signed class_eval def self") do
+        Class.new do
+          extend Trustmark
+          extend T::Sig
+          class_eval(<<~EVAL)
+            sig { params(x: Integer).returns(Integer) }
+            contract { requires { |x| x > 0 } }
+            def self.call(x) = x
+          EVAL
+        end
+      end
+
+      reject("signed class_eval singleton class") do
+        Class.new do
+          extend Trustmark
+          extend T::Sig
+          class_eval(<<~EVAL)
+            class << self
+              extend T::Sig
+              sig { params(x: Integer).returns(Integer) }
+              contract { requires { |x| x > 0 } }
+              def call(x) = x
+            end
+          EVAL
+        end
+      end
+
+      klass = Class.new do
+        extend Trustmark
+        module_eval(<<~EVAL, __FILE__, __LINE__ + 1)
+          contract { requires { |x| x > 0 } }
+          def self.call(x) = x
+        EVAL
+      end
+      raise "named module_eval" unless klass.call(2) == 2
+      begin
+        klass.call(-1)
+        raise "named module_eval contract skipped"
+      rescue Trustmark::PreconditionError
       end
     RUBY
   end

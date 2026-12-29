@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A pending contract followed by a singleton method declared without
+  `def self.x` or `class << self`, including generated methods and definitions
+  in a `class_eval` or `module_eval` string that does not name a file, now
+  raises `Trustmark::DeclarationError` at load.
+
 ## 0.3.0 (2026-12-29)
 
 Applies to both `trustmark-runtime` and `trustmark`, which are released

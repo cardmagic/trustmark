@@ -181,10 +181,12 @@ verification, not a runtime security sandbox. Contract predicates should be
 pure. Runtime contracts also apply to class methods declared with `def self.x`
 or inside `class << self`, and to `module_function` methods, including signed
 `module_function` methods with literal defaults. A pending contract on a class
-method declared in a `class_eval` string still loads. A pending contract
-followed by `define_singleton_method` raises `Trustmark::DeclarationError`.
-String defaults keep the source file's encoding. The verifier does not prove
-optional arguments, keyword arguments, or class methods.
+method declared in a `class_eval` string that names a file still loads. A
+pending contract followed by `define_singleton_method`, or any other singleton
+method that was not declared with `def self.x` or inside `class << self`, raises
+`Trustmark::DeclarationError`. String defaults keep the source file's encoding.
+The verifier does not prove optional arguments, keyword arguments, or class
+methods.
 
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 
