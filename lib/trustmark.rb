@@ -111,6 +111,26 @@ module Trustmark
 
   private
 
+  # Refuse a contracted singleton method explicitly, rather than accidentally
+  # binding the declaration to a subsequent instance method.
+  def singleton_method_added(name)
+    return if @trustmark_wrapping
+
+    if @trustmark_pending
+      @trustmark_pending = nil
+      begin
+        @trustmark_wrapping = true
+        singleton_class.send(:define_method, name) do |*|
+          raise DeclarationError, "Trustmark 0.1 does not support singleton methods"
+        end
+      ensure
+        @trustmark_wrapping = false
+      end
+      raise DeclarationError, "Trustmark 0.1 does not support singleton methods"
+    end
+    super
+  end
+
   def method_added(name)
     return if @trustmark_wrapping
 

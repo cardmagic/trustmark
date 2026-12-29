@@ -115,6 +115,36 @@ class RuntimeTest < Minitest::Test
     assert_raises(Trustmark::DeclarationError) { klass.new.bad(1, 2) }
   end
 
+  def test_singleton_declaration_fails_without_poisoning_next_method
+    klass = Class.new { extend Trustmark }
+    assert_raises(Trustmark::DeclarationError) do
+      klass.class_eval do
+        contract do
+          ensures { |result| result == 1 }
+        end
+        def self.bad = 0
+      end
+    end
+    assert_raises(Trustmark::DeclarationError) { klass.bad }
+    klass.class_eval { def normal = 2 }
+    assert_equal 2, klass.new.normal
+    assert_empty klass.trustmark_contracts
+  end
+
+  def test_super_and_original_receiver
+    parent = Class.new { def calculate(x) = x }
+    child = Class.new(parent) do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x + 1 }
+      end
+      def calculate(x)
+        super + 1
+      end
+    end
+    assert_equal 5, child.new.calculate(4)
+  end
+
   def test_ordinary_methods_unaffected
     klass = Class.new do
       extend Trustmark
