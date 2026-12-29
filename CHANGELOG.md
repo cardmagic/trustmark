@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- A pending contract followed by a singleton method declared without
-  `def self.x` or `class << self`, including generated methods and definitions
-  in a `class_eval` or `module_eval` string that does not name a file, now
-  raises `Trustmark::DeclarationError` at load.
+- A pending contract followed by `define_singleton_method`, another generated
+  singleton method, a singleton method not declared with `def self.x` or inside
+  `class << self`, or a singleton declaration in a `class_eval` or `module_eval`
+  string that does not name a file now raises `Trustmark::DeclarationError` at
+  load.
 
 ## 0.3.0 (2026-12-29)
 

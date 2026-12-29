@@ -277,6 +277,41 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
+  def test_named_eval_string_declaring_singleton_contract_loads_beside_instance_def
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      def call(x) = x
+    end
+    assert_equal 2, klass.call(2)
+    assert_raises(Trustmark::PreconditionError) { klass.call(-1) }
+
+    other = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      module_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      def call(x) = x
+    end
+    assert_equal 3, other.call(3)
+    assert_raises(Trustmark::PreconditionError) { other.call(-1) }
+  end
+
+  def test_named_eval_string_pointing_at_incompatible_source_file_raises_declaration_error
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_incompatible_eval_source.rb")
+    File.write(path, "# encoding: utf-16le\ndef unrelated = 1\n")
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("def self.call(x) = x", path, 3)
+      end
+    end
+    assert_includes error.message, "does not support singleton methods"
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   def test_class_method_and_singleton_class_method
     klass = Class.new do
       extend Trustmark

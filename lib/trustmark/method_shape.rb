@@ -118,6 +118,7 @@ module Trustmark
       return in_heredoc unless in_heredoc.nil?
 
       return false if frames.any? { |location| GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label) }
+      return eval_string_declaration?(path, line, frames) if eval_compiled_method?(method)
       return false if literal_callable_at?(path, line, name)
 
       declaration = frames.find { |location| location.path == path && location.lineno == line }
@@ -127,11 +128,28 @@ module Trustmark
       true
     end
 
+    def eval_string_declaration?(path, line, frames)
+      frames.any? do |location|
+        location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
+      end
+    end
+
+    def eval_compiled_method?(method)
+      return false unless defined?(RubyVM::InstructionSequence)
+
+      sequence = RubyVM::InstructionSequence.of(method)
+      !sequence.nil? && sequence.absolute_path.nil?
+    rescue ArgumentError, TypeError
+      false
+    end
+
     def singleton_def_in_heredoc?(path, line, name)
       return nil unless path && line && File.file?(path)
 
       require "ripper"
       source = read_source(path)
+      return false unless source
+
       range = heredoc_content_range(source, line)
       return nil unless range
 
@@ -143,7 +161,7 @@ module Trustmark
       candidates = []
       collect_ripper_callables(sexp, name.to_s, line - start_line + 1, { singleton: false, owner: nil }, candidates)
       candidates.any? { |candidate| candidate[:singleton] }
-    rescue Errno::ENOENT, SyntaxError, SystemCallError
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
       false
     end
 
@@ -170,13 +188,16 @@ module Trustmark
       return false unless path && line && File.file?(path)
 
       require "ripper"
-      sexp = Ripper.sexp(read_source(path))
-      return false unless sexp
+      source = read_source(path)
+      return true unless source
+
+      sexp = Ripper.sexp(source)
+      return true unless sexp
 
       candidates = []
       collect_ripper_callables(sexp, name.to_s, line, { singleton: false, owner: nil }, candidates)
       !candidates.empty?
-    rescue Errno::ENOENT, SyntaxError, SystemCallError
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
       true
     end
 
@@ -185,12 +206,17 @@ module Trustmark
       return false unless path && line && File.file?(path)
 
       require "ripper"
-      sexp = Ripper.sexp(read_source(path))
+      source = read_source(path)
+      return false unless source
+
+      sexp = Ripper.sexp(source)
       return false unless sexp
 
       candidates = []
       collect_ripper_callables(sexp, name.to_s, line, { singleton: false, owner: nil }, candidates)
       candidates.any? { |candidate| candidate[:singleton] }
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
+      false
     end
 
     def module_function_owner?(method)
@@ -203,7 +229,12 @@ module Trustmark
     end
 
     def read_source(path)
-      File.read(path, encoding: source_encoding(path))
+      encoding = source_encoding(path)
+      return nil unless encoding.ascii_compatible?
+
+      File.read(path, encoding: encoding)
+    rescue ArgumentError, EncodingError, Errno::ENOENT
+      nil
     end
 
     def source_encoding(path)
@@ -231,6 +262,8 @@ module Trustmark
     def ripper_defaults(path, method)
       require "ripper"
       source = read_source(path)
+      return unless source
+
       sexp = Ripper.sexp(source)
       callable = find_ripper_callable(sexp, method)
       return unless callable

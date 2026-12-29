@@ -181,10 +181,13 @@ verification, not a runtime security sandbox. Contract predicates should be
 pure. Runtime contracts also apply to class methods declared with `def self.x`
 or inside `class << self`, and to `module_function` methods, including signed
 `module_function` methods with literal defaults. A pending contract on a class
-method declared in a `class_eval` string that names a file still loads. A
-pending contract followed by `define_singleton_method`, or any other singleton
-method that was not declared with `def self.x` or inside `class << self`, raises
-`Trustmark::DeclarationError`. String defaults keep the source file's encoding.
+method declared in a `class_eval` string that names a file still loads, as does
+a declaration in a `module_eval` string that names a file. A pending contract
+followed by `define_singleton_method`, by any other singleton method that was
+not declared with `def self.x` or inside `class << self`, or by a singleton
+declaration in a `class_eval` or `module_eval` string that does not name a
+file, raises `Trustmark::DeclarationError`. String defaults keep the source
+file's encoding.
 The verifier does not prove optional arguments, keyword arguments, or class
 methods.
 
