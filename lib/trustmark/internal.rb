@@ -691,11 +691,17 @@ module Trustmark
     def shaped_header(parameters, missing_name)
       visible = parameters.reject { |kind, _| kind == :block }
       names = visible.map(&:last)
-      unless names.compact.uniq.length == names.length && names.all? { |parameter| parameter && parameter.to_s.match?(PARAMETER_NAME) }
+      unless names.all? { |parameter| parameter && parameter.to_s.match?(PARAMETER_NAME) }
         raise DeclarationError, "Trustmark supports required and optional positional parameters and keyword parameters"
       end
 
-      locals = names.each_with_index.map { |name, index| wrapper_local(name, index) }
+      used = []
+      locals = names.each_with_index.map do |name, index|
+        local = wrapper_local(name, index)
+        local = unused_local("tmarg#{index}", used) if used.include?(local)
+        used << local
+        local
+      end
       parts = visible.each_with_index.map do |(kind, name), index|
         local = locals[index]
         keyword = name.to_s
@@ -754,8 +760,19 @@ module Trustmark
     end
 
     def parameter_defaults(owner, name, parameters)
-      previous = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name]
+      state = owner.instance_variable_get(:@trustmark_wrapper_state) || {}
+      previous = state[name]
       return [previous[:defaults], previous[:frozen_strings]] if previous && previous[:defaults] && !parameters.any? { |kind, _| kind == :opt || kind == :key }
+
+      current = owner.instance_method(name) rescue nil
+      original_name = current.original_name if current.respond_to?(:original_name)
+      if original_name && original_name != name
+        source = state[original_name]
+        if source
+          return [source[:defaults], source[:frozen_strings]] if source[:defaults]
+          return MethodShape.defaults(source[:original_method], parameters) if source[:original_method]
+        end
+      end
 
       method = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || owner_implementation(owner, name)
       MethodShape.defaults(method, parameters)

@@ -73,6 +73,89 @@ class ShapesTest < Minitest::Test
     assert_match(/literal default/, error.message)
   end
 
+  def test_keyword_predicates_ignore_block_parameter
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        requires { |x:| x > 0 }
+        ensures { |x:, result:| result == x }
+      end
+      def run(x: 1, &blk) = x
+    end
+    assert_equal 2, klass.new.run(x: 2) { raise "unused block" }
+    assert_raises(Trustmark::PreconditionError) { klass.new.run(x: 0) {} }
+  end
+
+  def test_required_parameter_after_optional_is_rejected
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |a, b| true } }
+        def sample(a = 1, b) = [a, b]
+      end
+    end
+    assert_match(/required parameters after optional parameters/, error.message)
+  end
+
+  def test_repeated_underscore_positional_parameters_are_supported
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |first, second, b| first == second && b > 0 } }
+      def pair(_a, _a, b = 2) = b
+    end
+    assert_equal 2, klass.new.pair(1, 1)
+    assert_equal 3, klass.new.pair(1, 1, 3)
+    assert_raises(Trustmark::PreconditionError) { klass.new.pair(1, 1, 0) }
+  end
+
+  def test_pending_contract_on_alias_of_wrapped_defaulted_method_recovers_defaults
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |a| a > 0 } }
+      def add(a = 1) = a
+      contract { requires { |a| a > 0 } }
+      alias_method :copy, :add
+    end
+    assert_equal 1, klass.new.copy
+    assert_equal 4, klass.new.copy(4)
+    assert_raises(Trustmark::PreconditionError) { klass.new.copy(-1) }
+  end
+
+  def test_same_line_redefinition_is_rejected_as_ambiguous
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_same_line_default.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      class TrustmarkSameLineDefault
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        def sample(x = 1) = x; def sample(x = 2) = x
+      end
+    RUBY
+    error = assert_raises(Trustmark::DeclarationError) { load path }
+    assert_match(/cannot recover literal defaults without method source/, error.message)
+  ensure
+    Object.send(:remove_const, :TrustmarkSameLineDefault) if Object.const_defined?(:TrustmarkSameLineDefault)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_emacs_style_frozen_string_literal_magic_comment
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_emacs_frozen.rb")
+    File.write(path, <<~RUBY)
+      # -*- frozen_string_literal: true -*-
+      require "trustmark"
+      class TrustmarkEmacsFrozen
+        extend Trustmark
+        contract { requires { |value| value.frozen? } }
+        def sample(value = "hi") = value
+      end
+    RUBY
+    load path
+    assert_predicate TrustmarkEmacsFrozen.new.sample, :frozen?
+  ensure
+    Object.send(:remove_const, :TrustmarkEmacsFrozen) if Object.const_defined?(:TrustmarkEmacsFrozen)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   def test_class_method_and_singleton_class_method
     klass = Class.new do
       extend Trustmark

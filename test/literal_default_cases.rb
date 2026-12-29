@@ -23,6 +23,10 @@ module LiteralDefaultCases
     { id: "single_quoted", source: "'q'", value: "q" },
     { id: "percent_q", source: "%q(hi)", value: "hi" },
     { id: "percent_Q", source: "%Q(hi)", value: "hi" },
+    { id: "percent_bare_paren", source: "%(hi)", value: "hi" },
+    { id: "percent_bare_bracket", source: "%[hi]", value: "hi" },
+    { id: "percent_bare_brace", source: "%{hi}", value: "hi" },
+    { id: "percent_bare_angle", source: "%<hi>", value: "hi" },
     { id: "escaped_quotes", source: '"a\\"b"', value: "a\"b" },
     { id: "quoted_symbol", source: ':"a b"', value: :"a b" },
     { id: "empty_string", source: '""', value: "" },
@@ -58,7 +62,11 @@ module LiteralDefaultCases
     { id: "rational", source: "1r" },
     { id: "imaginary", source: "1i" },
     { id: "empty_percent_words", source: "%w[]" },
-    { id: "empty_percent_symbols", source: "%i[]" }
+    { id: "empty_percent_symbols", source: "%i[]" },
+    { id: "percent_words_capital", source: "%W[a]" },
+    { id: "percent_symbols_capital", source: "%I[a]" },
+    { id: "empty_percent_words_capital", source: "%W[]" },
+    { id: "empty_percent_symbols_capital", source: "%I[]" }
   ].freeze
 
   LAYOUT = [

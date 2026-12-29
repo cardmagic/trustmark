@@ -217,6 +217,59 @@ class LiteralDefaultsTest < Minitest::Test
     end
   end
 
+  def test_runtime_only_shape_fixes_match_full_gem
+    Dir.mktmpdir("trustmark-runtime-shapes") do |dir|
+      path = File.join(dir, "runtime_shapes.rb")
+      File.write(path, <<~'RUBY')
+        require "trustmark-runtime"
+        Trustmark.enable!
+
+        keyword_block = Class.new do
+          extend Trustmark
+          contract do
+            requires { |x:| x > 0 }
+            ensures { |x:, result:| result == x }
+          end
+          def run(x: 1, &blk) = x
+        end
+        abort "keyword block value" unless keyword_block.new.run(x: 2) {} == 2
+        begin
+          keyword_block.new.run(x: 0) {}
+          abort "keyword block precondition skipped"
+        rescue Trustmark::PreconditionError
+        end
+
+        alias_class = Class.new do
+          extend Trustmark
+          contract { requires { |a| a > 0 } }
+          def add(a = 1) = a
+          contract { requires { |a| a > 0 } }
+          alias_method :copy, :add
+        end
+        abort "alias default" unless alias_class.new.copy == 1
+        abort "alias argument" unless alias_class.new.copy(4) == 4
+        begin
+          alias_class.new.copy(-1)
+          abort "alias precondition skipped"
+        rescue Trustmark::PreconditionError
+        end
+
+        begin
+          Class.new do
+            extend Trustmark
+            contract { requires { |a, b| true } }
+            def sample(a = 1, b) = [a, b]
+          end
+          abort "post-required parameter was accepted"
+        rescue Trustmark::DeclarationError => error
+          abort error.message unless error.message.include?("required parameters after optional")
+        end
+      RUBY
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+      assert status.success?, output
+    end
+  end
+
   private
 
   def runtime_only_results

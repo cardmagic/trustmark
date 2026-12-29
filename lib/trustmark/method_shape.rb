@@ -253,7 +253,8 @@ module Trustmark
       return false unless index
 
       raw = source.b
-      raw.getbyte(index) == 63 || raw.byteslice(index, 2) == "%s" || raw.byteslice(index, 2) == "%w" || raw.byteslice(index, 2) == "%i"
+      prefix = raw.byteslice(index, 2)
+      raw.getbyte(index) == 63 || (prefix && prefix.getbyte(0) == 37 && "%wWiIxrs".include?(prefix[1]))
     end
 
     def ripper_string_value(content, source, anchor, symbol:)

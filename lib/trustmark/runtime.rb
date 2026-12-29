@@ -65,6 +65,14 @@ module Trustmark
     end
 
     def validate!(parameters)
+      positional = parameters.select { |kind, _| [:req, :opt].include?(kind) }.map(&:first)
+      seen_optional = false
+      positional.each do |kind|
+        seen_optional = true if kind == :opt
+        if seen_optional && kind == :req
+          raise DeclarationError, "Trustmark does not support required parameters after optional parameters"
+        end
+      end
       supported = parameters.all? { |kind, name| [:req, :opt, :keyreq, :key].include?(kind) && name }
       unless supported
         raise DeclarationError, "Trustmark supports required and optional positional parameters and keyword parameters"
@@ -164,15 +172,16 @@ module Trustmark
     end
 
     def invoke_shaped_predicate(receiver, predicate, args, parameters, postcondition, result)
+      visible = parameters.reject { |kind, _| kind == :block }
       if predicate.parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
-        names = parameters.map(&:last)
+        names = visible.map(&:last)
         values = names.zip(args).to_h
         if keyword_predicate?(predicate)
           values[:result] = result if postcondition
           receiver.instance_exec(**values, &predicate)
         else
-          positional = parameters.select { |kind, _| [:req, :opt].include?(kind) }.map { |_, name| values[name] }
-          keywords = parameters.select { |kind, _| [:key, :keyreq].include?(kind) }.to_h { |_, name| [name, values[name]] }
+          positional = visible.select { |kind, _| [:req, :opt].include?(kind) }.map { |_, name| values[name] }
+          keywords = visible.select { |kind, _| [:key, :keyreq].include?(kind) }.to_h { |_, name| [name, values[name]] }
           keywords[:result] = result if postcondition
           receiver.instance_exec(*positional, **keywords, &predicate)
         end
