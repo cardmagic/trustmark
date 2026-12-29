@@ -1347,24 +1347,36 @@ class ReviewRuntimeTest < Minitest::Test
     script = <<~'RUBY'
       require "trustmark"
       require "weakref"
-      classes = 40.times.map do
-        Class.new do
-          extend Trustmark
-          contract do
-            ensures { |x, result| result == x }
+
+      def weak_anonymous_contracted_classes(count)
+        classes = count.times.map do
+          Class.new do
+            extend Trustmark
+            contract do
+              ensures { |x, result| result == x }
+            end
+            def ident(x) = x
           end
-          def ident(x) = x
         end
+        classes.each { |klass| raise "contract missing" unless klass.new.ident(1) == 1 }
+        classes.map { |klass| WeakRef.new(klass) }
       end
-      classes.each { |klass| raise "contract missing" unless klass.new.ident(1) == 1 }
-      refs = classes.map { |klass| WeakRef.new(klass) }
-      classes = nil
+
+      refs = nil
+      Thread.new { refs = weak_anonymous_contracted_classes(40) }.join
       8.times { GC.start(full_mark: true, immediate_sweep: true) }
       collected = refs.count { |ref| !ref.weakref_alive? }
       abort "collected #{collected} of 40 anonymous contracted classes" if collected < 30
       puts collected
     RUBY
-    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    child_env = {
+      "RUBYOPT" => nil,
+      "RUBYLIB" => nil,
+      "BUNDLE_GEMFILE" => nil,
+      "BUNDLE_PATH" => nil,
+      "BUNDLE_BIN_PATH" => nil
+    }
+    output, status = Open3.capture2e(child_env, RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
     assert status.success?, output
   end
 
