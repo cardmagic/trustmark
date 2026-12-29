@@ -56,9 +56,13 @@ A Sorbet `sig` may sit on the same method as a contract. The runtime gem
 recovers a signed method's parameters from the original implementation. When
 only `trustmark-runtime` is loaded, a signed contract raises
 `Trustmark::DeclarationError` if those parameters cannot be recovered without
-source parsing. The full gem uses Prism for that recovery and for rejecting
-`void`, `abstract`, `override`, and `overridable` sigs at class load. Sig types
-are not solver assumptions.
+source parsing. The full gem uses Prism for that recovery. The runtime accepts
+real Sorbet types, including `void` returns and `T.proc.void`. The full gem
+rejects `abstract`, `override`, and `overridable` at class load. The verifier
+still treats a `void` sig as unsupported for proof. A Sorbet `sig` on a
+contracted method raises `Trustmark::DeclarationError` when a prepended module
+defines that method. If the module is prepended after the method is defined,
+the error is raised on the next call. Sig types are not solver assumptions.
 
 When enabled, runtime contracts support required positional arguments only (Ruby keyword,
 optional/rest/destructured parameters are rejected). They wrap instance

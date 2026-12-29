@@ -167,12 +167,6 @@ module Trustmark
           end
           super
         end
-
-        def prepend(*modules)
-          result = super
-          Trustmark::Internal.invalidate_prepend(self)
-          result
-        end
       end
       base.singleton_class.prepend(hook)
       Internal.attach(base)

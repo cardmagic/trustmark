@@ -179,16 +179,17 @@ module Trustmark
     def on_singleton_method_added(owner, name)
       return if owner.instance_variable_get(:@trustmark_wrapping)
       return if owner.singleton_class.instance_variable_get(:@trustmark_wrapping)
-      if PRIVATE_DEFINED.bind_call(owner, name, false) && PUBLIC_DEFINED.bind_call(owner.singleton_class, name)
-        wrap_module_function(owner, name)
-        return
-      end
-      return unless owner.instance_variable_get(:@trustmark_pending)
 
-      owner.instance_variable_set(:@trustmark_pending, nil)
-      SorbetAdapter.consume_pending_declaration
-      owner.singleton_class.send(:define_method, name) { |*| raise DeclarationError, "Trustmark does not support singleton methods" }
-      raise DeclarationError, "Trustmark does not support singleton methods"
+      pending = owner.instance_variable_get(:@trustmark_pending)
+      if pending && !module_function_copy?(owner, name)
+        owner.instance_variable_set(:@trustmark_pending, nil)
+        SorbetAdapter.consume_pending_declaration
+        owner.singleton_class.send(:define_method, name) { |*| raise DeclarationError, "Trustmark does not support singleton methods" }
+        raise DeclarationError, "Trustmark does not support singleton methods"
+      end
+      return unless PRIVATE_DEFINED.bind_call(owner, name, false) && PUBLIC_DEFINED.bind_call(owner.singleton_class, name)
+
+      wrap_module_function(owner, name)
     end
 
     def install(owner, name, definition)
@@ -532,22 +533,14 @@ module Trustmark
       end
     end
 
-    def invalidate_prepend(owner)
-      owner.instance_variable_set(:@trustmark_user_prepended, nil)
-    end
-
-    def user_prepended?(owner)
-      cached = owner.instance_variable_get(:@trustmark_user_prepended)
-      return cached unless cached.nil?
-
-      found = owner.ancestors.first != owner && !owner.ancestors.first.equal?(owner)
-      found = owner.ancestors.take_while { |mod| !mod.equal?(owner) }.any?
-      owner.instance_variable_set(:@trustmark_user_prepended, found)
-      found
+    def prepended_defines?(owner, name)
+      owner.ancestors.take_while { |ancestor| !ancestor.equal?(owner) }.any? do |mod|
+        PUBLIC_DEFINED.bind_call(mod, name) || PRIVATE_DEFINED.bind_call(mod, name) || PROTECTED_DEFINED.bind_call(mod, name)
+      end
     end
 
     def reject_pending_signed_prepend!(owner, name)
-      return unless user_prepended?(owner)
+      return unless prepended_defines?(owner, name)
       return unless owner.instance_variable_get(:@trustmark_pending) || (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
       return unless SorbetAdapter.sig_proc(owner, name)
 
@@ -556,7 +549,7 @@ module Trustmark
     end
 
     def reject_signed_prepend!(owner, name)
-      return unless user_prepended?(owner)
+      return unless prepended_defines?(owner, name)
 
       SorbetAdapter.consume_pending_declaration
       SorbetAdapter.clear_failed_sig(owner, name)
@@ -596,7 +589,7 @@ module Trustmark
       :apply_module_function, :alias_method?, :method_parameters, :wrapper_header, :unused_local,
       :build_wrapper_proc, :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
-      :owner_visibility, :invalidate_prepend, :user_prepended?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?
+      :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?
     )
   end
 end

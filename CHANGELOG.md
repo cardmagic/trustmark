@@ -32,8 +32,13 @@
   instance method of the same name has a contract.
 - A wrapper proc keeps only the current implementation.
 - A pending contract attaches to the next method added on that owner, including
-  an alias or `define_method`. Signed parameter names do not collide with
-  Trustmark locals. The runtime accepts Sorbet types such as `T.proc.void`.
+  an alias or `define_method`. A pending contract followed by a singleton
+  method raises `Trustmark::DeclarationError` and does not attach to a later
+  method. Signed parameter names do not collide with Trustmark locals. The
+  runtime accepts Sorbet types such as `T.proc.void` and `void` returns.
+- A Sorbet `sig` on a contracted method is rejected only when a prepended
+  module defines that method. If the module is prepended after the definition,
+  the rejection happens on the next call.
 - A `class_eval` string redefinition of a signed method runs the new body.
   `class_eval { private; def hidden = 1 }` keeps `hidden` private.
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default
