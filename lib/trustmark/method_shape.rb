@@ -70,22 +70,25 @@ module Trustmark
 
     def declared_singleton_method?(method)
       frames = caller_locations(1, 64) || []
-      return false if frames.any? { |location| location.base_label == "define_singleton_method" }
+      return false if frames.any? { |location| generated_singleton_frame?(location) }
 
       name = method.original_name
-      return true if singleton_def_at?(method.source_location, name)
-      return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
+      unless eval_compiled_method?(method)
+        return true if singleton_def_at?(method.source_location, name)
+        return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
+      end
 
-      eval_frames = frames.select { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
-      unless eval_frames.empty?
-        heredoc = eval_frames.any? do |eval_frame|
-          frames.any? do |location|
-            location.path == eval_frame.path && singleton_def_in_heredoc?(location.path, location.lineno, name)
+      eval_frame = frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      if eval_frame
+        return true if eval_source_declares_singleton?(method, eval_frame, name)
+
+        path, line = method.source_location
+        if path && line && eval_frame.path == path && !File.file?(path)
+          return frames.any? do |location|
+            location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
           end
         end
-        return true if heredoc
-
-        return eval_declared_singleton_method?(method, frames)
+        return false
       end
 
       path = method.source_location&.first
@@ -96,42 +99,151 @@ module Trustmark
 
     EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
     GENERATED_SINGLETON_FRAME_LABELS = %w[
-      define_singleton_method define_method attr_reader attr_writer attr_accessor
+      define_singleton_method define_method attr attr_reader attr_writer attr_accessor
     ].freeze
 
-    def eval_declared_singleton_method?(method, frames)
-      path, line = method.source_location
-      return false unless path && line
+    def generated_singleton_frame?(location)
+      return false unless GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label)
 
-      name = method.original_name
-      unless File.file?(path)
-        eval_call = frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
-        return false unless eval_call && eval_call.path == path
-        return false if frames.any? { |location| GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label) }
+      wrapper_path = sorbet_wrapper_path
+      !(wrapper_path && location.path == wrapper_path)
+    end
 
-        return frames.any? do |location|
-          location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
+    def sorbet_wrapper_path
+      return nil unless defined?(T::Private::ClassUtils)
+
+      T::Private::ClassUtils.method(:def_with_visibility).source_location&.first
+    rescue NameError, NoMethodError, TypeError
+      nil
+    end
+
+    def eval_source_declares_singleton?(method, eval_frame, name)
+      path = eval_frame.path
+      line = eval_frame.lineno
+      return false unless path && line && File.file?(path)
+
+      require "ripper"
+      source = read_source(path)
+      return false unless source
+
+      sexp = Ripper.sexp(source)
+      return false unless sexp
+
+      eval_call_sources(sexp, line).any? do |call|
+        target = eval_target_path(method, eval_frame, call)
+        next false unless target && File.file?(target) && read_source(target)
+
+        eval_content_declares_singleton?(call[:source], name)
+      end
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
+      false
+    end
+
+    def eval_call_sources(node, line, calls = [])
+      return calls unless node.is_a?(Array)
+
+      arguments = eval_call_arguments_at(node, line)
+      if arguments
+        args = eval_call_arguments(arguments)
+        if args.length >= 2
+          source = static_string_value(args[0])
+          calls << { source: source, file_argument: args[1] } if source
         end
       end
 
-      in_heredoc = singleton_def_in_heredoc?(path, line, name)
-      return in_heredoc unless in_heredoc.nil?
-
-      return false if frames.any? { |location| GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label) }
-      return eval_string_declaration?(path, line, frames) if eval_compiled_method?(method)
-      return false if literal_callable_at?(path, line, name)
-
-      declaration = frames.find { |location| location.path == path && location.lineno == line }
-      return false unless declaration
-      return false if EVAL_FRAME_LABELS.include?(declaration.base_label)
-
-      true
+      node.each do |child|
+        eval_call_sources(child, line, calls) if child.is_a?(Array)
+      end
+      calls
     end
 
-    def eval_string_declaration?(path, line, frames)
-      frames.any? do |location|
-        location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
+    def eval_call_arguments_at(node, line)
+      case node[0]
+      when :method_add_arg
+        node[2] if eval_call_target_at?(node[1], line)
+      when :command
+        node[2] if eval_token_at_line?(node[1], line)
+      when :command_call
+        node[4] if eval_token_at_line?(node[3], line)
       end
+    end
+
+    def eval_call_target_at?(call, line)
+      return false unless call.is_a?(Array)
+
+      case call[0]
+      when :fcall
+        eval_token_at_line?(call[1], line)
+      when :call
+        eval_token_at_line?(call[3], line)
+      else
+        false
+      end
+    end
+
+    def eval_token_at_line?(token, line)
+      token.is_a?(Array) && token[0] == :@ident && EVAL_FRAME_LABELS.include?(token[1]) &&
+        token[2].is_a?(Array) && token[2][0] == line
+    end
+
+    def eval_call_arguments(node)
+      return [] unless node.is_a?(Array)
+
+      case node[0]
+      when :arg_paren
+        eval_call_arguments(node[1])
+      when :args_add_block
+        node[1].is_a?(Array) ? node[1] : []
+      else
+        []
+      end
+    end
+
+    def static_string_value(node)
+      return nil unless node.is_a?(Array) && node[0] == :string_literal
+
+      content = node[1]
+      return nil unless content.is_a?(Array) && content[0] == :string_content
+
+      value = +""
+      content.drop(1).each do |part|
+        return nil unless part.is_a?(Array) && part[0] == :@tstring_content
+
+        value << part[1]
+      end
+      value
+    end
+
+    def eval_target_path(method, eval_frame, call)
+      return method.source_location&.first if eval_compiled_method?(method)
+
+      resolve_eval_file_argument(call[:file_argument], eval_frame.path)
+    end
+
+    def resolve_eval_file_argument(node, caller_path)
+      return nil unless node.is_a?(Array)
+
+      case node[0]
+      when :var_ref
+        token = node[1]
+        return caller_path if token.is_a?(Array) && token[0] == :@kw && token[1] == "__FILE__"
+      when :string_literal
+        return static_string_value(node)
+      when :paren
+        return resolve_eval_file_argument(node[1], caller_path)
+      end
+      nil
+    end
+
+    def eval_content_declares_singleton?(content, name)
+      sexp = Ripper.sexp(content)
+      return false unless sexp
+
+      candidates = []
+      collect_ripper_callables(sexp, name.to_s, nil, { singleton: false, owner: nil }, candidates)
+      candidates.any? { |candidate| candidate[:singleton] }
+    rescue SyntaxError, ArgumentError, EncodingError
+      false
     end
 
     def eval_compiled_method?(method)
@@ -141,64 +253,6 @@ module Trustmark
       !sequence.nil? && sequence.absolute_path.nil?
     rescue ArgumentError, TypeError
       false
-    end
-
-    def singleton_def_in_heredoc?(path, line, name)
-      return nil unless path && line && File.file?(path)
-
-      require "ripper"
-      source = read_source(path)
-      return false unless source
-
-      range = heredoc_content_range(source, line)
-      return nil unless range
-
-      start_line, end_line = range
-      content = source.lines[(start_line - 1)...(end_line - 1)].to_a.join
-      sexp = Ripper.sexp(content)
-      return false unless sexp
-
-      candidates = []
-      collect_ripper_callables(sexp, name.to_s, line - start_line + 1, { singleton: false, owner: nil }, candidates)
-      candidates.any? { |candidate| candidate[:singleton] }
-    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
-      false
-    end
-
-    def heredoc_content_range(source, line)
-      require "ripper"
-      pending = []
-      Ripper.lex(source).each do |(position, event, _token, _state)|
-        case event
-        when :on_heredoc_beg
-          entry = { start: pending.empty? ? position[0] + 1 : nil, end: nil }
-          pending << entry
-        when :on_heredoc_end
-          entry = pending.shift
-          next unless entry
-          entry[:end] = position[0]
-          pending.first[:start] = position[0] + 1 if pending.first && pending.first[:start].nil?
-          return [entry[:start], entry[:end]] if entry[:start] && line >= entry[:start] && line < entry[:end]
-        end
-      end
-      nil
-    end
-
-    def literal_callable_at?(path, line, name)
-      return false unless path && line && File.file?(path)
-
-      require "ripper"
-      source = read_source(path)
-      return true unless source
-
-      sexp = Ripper.sexp(source)
-      return true unless sexp
-
-      candidates = []
-      collect_ripper_callables(sexp, name.to_s, line, { singleton: false, owner: nil }, candidates)
-      !candidates.empty?
-    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
-      true
     end
 
     def singleton_def_at?(location, name)
@@ -230,9 +284,13 @@ module Trustmark
 
     def read_source(path)
       encoding = source_encoding(path)
-      return nil unless encoding.ascii_compatible?
+      return nil unless encoding && encoding.ascii_compatible?
 
-      File.read(path, encoding: encoding)
+      source = File.read(path, encoding: encoding)
+      return nil unless source.valid_encoding?
+      return nil if source.include?("\0")
+
+      source
     rescue ArgumentError, EncodingError, Errno::ENOENT
       nil
     end
@@ -256,7 +314,7 @@ module Trustmark
 
       Encoding.find(name)
     rescue ArgumentError, Errno::ENOENT
-      Encoding.default_external
+      nil
     end
 
     def ripper_defaults(path, method)
@@ -315,10 +373,10 @@ module Trustmark
         return
       end
 
-      if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && node[1][2]&.first == line
+      if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && (line.nil? || node[1][2]&.first == line)
         params = ripper_params(node[2])
         candidates << { singleton: scope[:singleton], owner: scope[:owner], params: params } if params
-      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && node[3][2]&.first == line
+      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && (line.nil? || node[3][2]&.first == line)
         params = ripper_params(node[4])
         candidates << { singleton: true, owner: scope[:owner], params: params } if params
       end

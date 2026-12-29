@@ -297,6 +297,43 @@ class ShapesTest < Minitest::Test
     assert_raises(Trustmark::PreconditionError) { other.call(-1) }
   end
 
+  HEREDOC_DECOY_LINE = __LINE__ + 2
+  HEREDOC_DECOY = <<~RUBY
+    class << self
+      define_method(:call) { |x| x }
+    end
+  RUBY
+
+  def test_named_eval_string_reported_inside_unrelated_heredoc_rejects_generated_singleton_method
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("class << self; define_method(:call) { |x| x }; end", __FILE__, HEREDOC_DECOY_LINE)
+      end
+    end
+  end
+
+  def test_named_eval_string_with_plain_singleton_def_raises_declaration_error
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        singleton_class.class_eval("def call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    end
+  end
+
+  def test_same_line_generated_singleton_method_raises_declaration_error_beside_def
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("class << self; define_method(:call) { |x| x }; end"); def self.call(x) = x
+      end
+    end
+  end
+
   def test_named_eval_string_pointing_at_incompatible_source_file_raises_declaration_error
     path = File.join(Dir.mktmpdir("trustmark"), "trustmark_incompatible_eval_source.rb")
     File.write(path, "# encoding: utf-16le\ndef unrelated = 1\n")
@@ -310,6 +347,31 @@ class ShapesTest < Minitest::Test
     assert_includes error.message, "does not support singleton methods"
   ensure
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_named_eval_string_pointing_at_binary_source_file_raises_declaration_error
+    dir = Dir.mktmpdir("trustmark")
+    invalid = File.join(dir, "trustmark_invalid_utf8_source.rb")
+    File.binwrite(invalid, "# encoding: utf-8\n# \xFF\xFE invalid bytes\n")
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("def self.call(x) = x", invalid, 3)
+      end
+    end
+
+    utf16 = File.join(dir, "trustmark_utf16_source.rb")
+    File.binwrite(utf16, "\xFF\xFE".b + "def unrelated = 1\n".encode("UTF-16LE").b)
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("def self.call(x) = x", utf16, 3)
+      end
+    end
+  ensure
+    FileUtils.remove_entry(dir) if dir && File.directory?(dir)
   end
 
   def test_class_method_and_singleton_class_method
@@ -846,6 +908,24 @@ class ShapesTest < Minitest::Test
               attr_reader :call
             end
           EVAL
+        end
+      end
+
+      reject("block singleton attr") do
+        Class.new do
+          extend Trustmark
+          class_eval do
+            contract { requires { |x| x > 0 } }
+            singleton_class.attr :call
+          end
+        end
+      end
+
+      reject("named class_eval singleton attr") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          singleton_class.class_eval("attr :call", __FILE__, __LINE__ + 1)
         end
       end
 
