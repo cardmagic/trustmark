@@ -11,7 +11,7 @@ module Trustmark
 
     def reject_unpreservable_sig!(sig_proc)
       names = sig_call_names(sig_proc)
-      forbidden = [:void, :abstract, :override, :overridable]
+      forbidden = [:abstract, :override, :overridable]
       return if names && (names & forbidden).empty? && names.any?
 
       raise DeclarationError, "Trustmark supports only a plain params/returns Sorbet sig"

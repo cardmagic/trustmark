@@ -106,8 +106,5 @@ module Trustmark
       end
     end
 
-    def void_return?(signature)
-      signature.respond_to?(:return_type) && defined?(::T::Private::Types::Void) && signature.return_type.is_a?(::T::Private::Types::Void)
-    end
   end
 end

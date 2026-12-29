@@ -31,6 +31,9 @@
   check. A user-defined singleton method is left unchanged when a private
   instance method of the same name has a contract.
 - A wrapper proc keeps only the current implementation.
+- A pending contract attaches to the next method added on that owner, including
+  an alias or `define_method`. Signed parameter names do not collide with
+  Trustmark locals. The runtime accepts Sorbet types such as `T.proc.void`.
 - A `class_eval` string redefinition of a signed method runs the new body.
   `class_eval { private; def hidden = 1 }` keeps `hidden` private.
 - Bare `private`, `protected`, and `module_function` keep Ruby's own default

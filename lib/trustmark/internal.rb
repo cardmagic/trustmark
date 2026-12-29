@@ -35,7 +35,9 @@ module Trustmark
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
       if alias_method?(owner, name)
-        definition = contracts[name]
+        pending = owner.instance_variable_get(:@trustmark_pending)
+        definition = pending || contracts[name]
+        owner.instance_variable_set(:@trustmark_pending, nil) if pending
         if definition
           remember_user_method(owner, name)
           install(owner, name, definition)
@@ -353,17 +355,13 @@ module Trustmark
 
           hidden = Module.new
           names = state[:parameters].filter_map { |kind, parameter| parameter if kind == :req }
-          if names.all? { |parameter| parameter && parameter.to_s.match?(PARAMETER_NAME) }
-            header = (names + ["&block"]).join(", ")
-            list = names.empty? ? "[]" : "[#{names.join(", ")}]"
-            wrapper = eval("proc { |#{header}| current = Trustmark::Internal.callable_implementation(owner, #{name.inspect}); Trustmark::Internal.run_contract(self, owner, #{name.inspect}, #{list}, block) { current.bind_call(self, *#{list}, &block) } }", binding, __FILE__, __LINE__)
-            hidden.define_method(name, wrapper)
-          else
-            hidden.define_method(name) do |*args, &block|
-              current = Trustmark::Internal.callable_implementation(owner, name)
-              Trustmark::Internal.run_contract(self, owner, name, args, block) { current.bind_call(self, *args, &block) }
-            end
-          end
+          locals = names.each_index.map { |index| "tmarg#{index}" }
+          header, _generated, block_name, owner_name = wrapper_header(locals.map(&:to_sym))
+          list = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
+          current_name = unused_local("__trustmark_current", locals + [block_name, owner_name])
+          call = "#{current_name} = Trustmark::Internal.callable_implementation(#{owner_name}, #{name.inspect}); Trustmark::Internal.run_contract(self, #{owner_name}, #{name.inspect}, #{list}, #{block_name}) { #{current_name}.bind_call(self, *#{list}, &#{block_name}) }"
+          wrapper = build_wrapper_proc(header, call, owner_name => owner)
+          hidden.define_method(name, wrapper)
           SorbetAdapter.wrap_method(hidden, signature, hidden.instance_method(name))
           state[:validator] = hidden.instance_method(name)
         ensure
@@ -514,9 +512,7 @@ module Trustmark
 
     def unpreservable_signature?(signature)
       mode = signature.respond_to?(:mode) ? signature.mode.to_s : "standard"
-      return true unless mode == "standard"
-
-      SorbetAdapter.void_return?(signature)
+      mode != "standard"
     end
 
     def reject_later_modifiers!(owner, name, sig_proc)

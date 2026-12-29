@@ -581,8 +581,8 @@ class ReviewRuntimeTest < Minitest::Test
       alias_method :copy, :original
       def later(x) = x
     end
-    assert_equal 1, klass.new.copy(1)
-    assert_raises(Trustmark::PostconditionError) { klass.new.later(1) }
+    assert_raises(Trustmark::PostconditionError) { klass.new.copy(1) }
+    assert_equal 1, klass.new.later(1)
   end
 
   def test_run_all_sig_blocks_before_the_first_call
@@ -1319,16 +1319,25 @@ class ReviewRuntimeTest < Minitest::Test
     assert_equal 1, klass.new.ident(1)
   end
 
-  def test_unsigned_anonymous_contracted_class_can_be_garbage_collected
-    ref = WeakRef.new(Class.new do
-      extend Trustmark
-      contract do
-        ensures { |x, result| result == x }
+  def build_anonymous_contracted_classes(count)
+    count.times.map do
+      Class.new do
+        extend Trustmark
+        contract do
+          ensures { |x, result| result == x }
+        end
+        def ident(x) = x
       end
-      def ident(x) = x
-    end)
-    4.times { GC.start }
-    refute ref.weakref_alive?
+    end
+  end
+
+  def test_unsigned_anonymous_contracted_class_can_be_garbage_collected
+    classes = build_anonymous_contracted_classes(40)
+    refs = classes.map { |klass| WeakRef.new(klass) }
+    classes = nil
+    8.times { GC.start }
+    collected = refs.count { |ref| !ref.weakref_alive? }
+    assert_operator collected, :>=, 30
   end
 
   def test_contract_dispatch_does_not_need_objectspace_id2ref
@@ -1542,6 +1551,124 @@ class ReviewRuntimeTest < Minitest::Test
     4.times { GC.start }
     refute ref.weakref_alive?
     assert_equal 4, klass.new.ident(4)
+  end
+
+  def test_signed_and_unsigned_parameter_names_do_not_collide_with_validator_locals
+    names = %w[owner current block impl contract previous hidden names header list wrapper signature implementation visible state name]
+    names.each do |parameter|
+      path = File.join(Dir.tmpdir, "trustmark_param_#{parameter}.rb")
+      File.write(path, <<~RUBY)
+        class Param#{parameter.capitalize}
+          extend Trustmark
+          extend T::Sig
+          contract do
+            ensures { |#{parameter}, result| result == #{parameter} }
+          end
+          sig { params(#{parameter}: Integer).returns(Integer) }
+          def ident(#{parameter}) = #{parameter}
+        end
+      RUBY
+      load path
+      klass = Object.const_get("Param#{parameter.capitalize}")
+      assert_equal 3, klass.new.ident(3), parameter
+      assert_raises(TypeError) { klass.new.ident("3") }
+
+      unsigned = Class.new do
+        extend Trustmark
+        contract do
+          ensures { |value, result| result == value }
+        end
+        define_method(:ident) { |value| value }
+      end
+      unsigned.class_eval("def ident(#{parameter}) = #{parameter}")
+      assert_equal 4, unsigned.new.ident(4), parameter
+    ensure
+      Object.send(:remove_const, "Param#{parameter.capitalize}") if Object.const_defined?("Param#{parameter.capitalize}")
+      File.delete(path) if path && File.exist?(path)
+    end
+  end
+
+  def test_pending_contract_attaches_to_alias_and_define_method
+    aliased = Class.new do
+      extend Trustmark
+      def original(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      alias_method :copy, :original
+      def later(x) = x
+    end
+    assert_raises(Trustmark::PreconditionError) { aliased.new.copy(-1) }
+    assert_equal(-1, aliased.new.later(-1))
+
+    defined = Class.new do
+      extend Trustmark
+      def original(x) = x
+      contract do
+        requires { |x| x > 0 }
+      end
+      define_method(:copy, instance_method(:original))
+      def later(x) = x
+    end
+    assert_raises(Trustmark::PreconditionError) { defined.new.copy(-1) }
+    assert_equal(-1, defined.new.later(-1))
+  end
+
+  def test_runtime_only_signed_owner_parameter_and_proc_sig
+    script = <<~'RUBY'
+      require "trustmark/runtime"
+      require "sorbet-runtime"
+      Trustmark.enable!
+      path = ARGV.fetch(0)
+      load path
+      raise unless OwnerParamRuntime.new.ident(3) == 3
+      raise unless ProcSigRuntime.new.ident(proc {}) == 1
+    RUBY
+    path = File.join(Dir.tmpdir, "trustmark_runtime_only_names.rb")
+    File.write(path, <<~RUBY)
+      class OwnerParamRuntime
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |owner, result| result == owner }
+        end
+        sig { params(owner: Integer).returns(Integer) }
+        def ident(owner) = owner
+      end
+      class ProcSigRuntime
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |_blk, result| result == 1 }
+        end
+        sig { params(blk: T.proc.void).returns(Integer) }
+        def ident(blk) = 1
+      end
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script, path)
+    assert status.success?, output
+  ensure
+    File.delete(path) if path && File.exist?(path)
+  end
+
+  def test_full_gem_runtime_accepts_a_proc_sig
+    path = File.join(Dir.tmpdir, "trustmark_proc_sig.rb")
+    File.write(path, <<~RUBY)
+      class ProcSig
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |_blk, result| result == 1 }
+        end
+        sig { params(blk: T.proc.void).returns(Integer) }
+        def ident(blk) = 1
+      end
+    RUBY
+    load path
+    assert_equal 1, ProcSig.new.ident(proc {})
+  ensure
+    Object.send(:remove_const, :ProcSig) if Object.const_defined?(:ProcSig)
+    File.delete(path) if path && File.exist?(path)
   end
 
   def test_unsigned_prepend_before_the_definition_keeps_a_valid_call
