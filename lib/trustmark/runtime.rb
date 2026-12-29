@@ -1,11 +1,15 @@
 # frozen_string_literal: true
 
 require_relative "version"
+
+module Trustmark
+  SOURCE = File.expand_path(__FILE__)
+  SAFE_PARAMETER_NAME = /\A[_\p{L}][_\p{L}\p{N}]*\z/
+  private_constant :SOURCE, :SAFE_PARAMETER_NAME
+end
+
 require_relative "sorbet_adapter"
 require_relative "internal"
-
-TRUSTMARK_SOURCE = File.expand_path(__FILE__)
-SAFE_PARAMETER_NAME = /\A[_\p{L}][_\p{L}\p{N}]*\z/
 
 # Runtime contracts for methods. Formal proof is a separate, optional check.
 module Trustmark
@@ -150,6 +154,7 @@ module Trustmark
       hook = Module.new do
         def method_added(name)
           unless instance_variable_get(:@trustmark_resolving_sig) || instance_variable_get(:@trustmark_aliasing) || instance_variable_get(:@trustmark_wrapping)
+            Trustmark::Internal.apply_send_visibility(self, name)
             Trustmark::Internal.remember_user_method(self, name)
             Trustmark::Internal.remove_wrapper(self, name)
             Trustmark::Internal.reject_pending_signed_prepend!(self, name)
@@ -160,6 +165,42 @@ module Trustmark
         def prepend(*modules)
           result = super
           Trustmark::Internal.invalidate_prepend(self)
+          result
+        end
+
+        def send(name, *args, **kwargs, &block)
+          if args.empty? && kwargs.empty? && block.nil? && %i[private protected public].include?(name.to_sym)
+            instance_variable_set(:@trustmark_send_visibility, name.to_sym)
+            return self
+          end
+
+          result = super
+          Trustmark::Internal.remirror_visibility_call(self, name, args)
+          result
+        end
+        alias_method :__send__, :send
+
+        def public_send(name, ...)
+          result = super
+          Trustmark::Internal.remirror_visibility_call(self, name, nil)
+          result
+        end
+
+        def class_eval(...)
+          result = super
+          Trustmark::Internal.sync_contracted_visibility(self)
+          result
+        end
+
+        def module_eval(...)
+          result = super
+          Trustmark::Internal.sync_contracted_visibility(self)
+          result
+        end
+
+        def private_class_method(*names)
+          result = super
+          Trustmark::Internal.remirror_named_singleton(self, names)
           result
         end
 
@@ -209,7 +250,12 @@ module Trustmark
     private
 
     def alias_method(new_name, old_name)
-      Internal.alias_owner_method(self, new_name, old_name)
+      @trustmark_aliasing = true
+      result = super
+      Internal.rebind_alias(self, result)
+      result
+    ensure
+      @trustmark_aliasing = false
     end
 
     # Refuse a contracted singleton method explicitly, rather than accidentally

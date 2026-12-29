@@ -118,4 +118,37 @@ class RuntimeAdapterTest < Minitest::Test
       raise unless klass.new.value(1) == 2
     CODE
   end
+
+  def test_runtime_only_signed_redefinition_keeps_the_contract
+    path = File.join(Dir.tmpdir, "trustmark_runtime_only_redef.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark-runtime"
+      require "sorbet-runtime"
+      raise "prism loaded" if defined?(Prism)
+      Trustmark.enable!
+      [true, false].product([false, true], [false, true]).each do |trustmark_first, call_first, resign|
+        klass = Class.new do
+          extend(trustmark_first ? Trustmark : T::Sig)
+          extend(trustmark_first ? T::Sig : Trustmark)
+          contract { ensures { |x, result| result >= x } }
+          sig { params(x: Integer).returns(Integer) }
+          def increase(x) = x + 1
+        end
+        klass.new.increase(1) if call_first
+        klass.class_eval do
+          sig { params(x: Integer).returns(Integer) } if resign
+          def increase(x) = 0
+        end
+        begin
+          klass.new.increase(1)
+          raise "contract dropped"
+        rescue Trustmark::PostconditionError
+        end
+      end
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    File.delete(path) if path && File.exist?(path)
+  end
 end

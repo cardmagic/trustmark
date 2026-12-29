@@ -910,8 +910,102 @@ class ReviewRuntimeTest < Minitest::Test
     assert_equal 1, klass.new.ident(1)
   end
 
+  def test_signed_redefinition_keeps_the_contract_before_and_after_the_first_call
+    [true, false].product([false, true], [false, true]).each do |trustmark_first, call_first, resign|
+      path = File.join(Dir.tmpdir, "trustmark_redef_matrix_#{trustmark_first}_#{call_first}_#{resign}.rb")
+      File.write(path, <<~RUBY)
+        class RedefMatrix
+          extend #{trustmark_first ? "Trustmark" : "T::Sig"}
+          extend #{trustmark_first ? "T::Sig" : "Trustmark"}
+          contract do
+            ensures { |x, result| result >= x }
+          end
+          sig { params(x: Integer).returns(Integer) }
+          def increase(x) = x + 1
+        end
+      RUBY
+      load path
+      klass = RedefMatrix
+      klass.new.increase(1) if call_first
+      resign_line = resign ? "sig { params(x: Integer).returns(Integer) }" : ""
+      File.write(path, <<~RUBY)
+        RedefMatrix.class_eval do
+          #{resign_line}
+          def increase(x) = 0
+        end
+      RUBY
+      load path
+      assert_raises(Trustmark::PostconditionError) { klass.new.increase(1) }
+      assert_raises(TypeError) { klass.new.increase("1") } if resign
+      ensure
+      Object.send(:remove_const, :RedefMatrix) if Object.const_defined?(:RedefMatrix)
+      File.delete(path) if path && File.exist?(path)
+    end
+  end
+
+  def test_signed_alias_redefinition_before_the_first_call_keeps_the_contract
+    [true, false].each do |trustmark_first|
+      path = File.join(Dir.tmpdir, "trustmark_alias_redef_#{trustmark_first}.rb")
+      File.write(path, <<~RUBY)
+        class AliasRedef#{trustmark_first ? "A" : "B"}
+          extend #{trustmark_first ? "Trustmark" : "T::Sig"}
+          extend #{trustmark_first ? "T::Sig" : "Trustmark"}
+          contract do
+            ensures { |x, result| result >= x }
+          end
+          sig { params(x: Integer).returns(Integer) }
+          def ident(x) = x + 10
+          alias_method :copy, :ident
+          def ident(x) = 0
+        end
+      RUBY
+      load path
+      klass = Object.const_get("AliasRedef#{trustmark_first ? "A" : "B"}")
+      assert_raises(Trustmark::PostconditionError) { klass.new.ident(1) }
+      assert_equal 11, klass.new.copy(1)
+    ensure
+      File.delete(path) if path && File.exist?(path)
+    end
+  end
+
+  def test_named_visibility_changes_from_outside_update_the_wrapper
+    klass = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      def hidden(x) = x
+    end
+    klass.send(:private, :hidden)
+    assert_raises(NoMethodError) { klass.new.hidden(1) }
+    assert_equal 1, klass.new.send(:hidden, 1)
+
+    klass.class_eval { public :hidden }
+    assert_equal 1, klass.new.hidden(1)
+
+    klass.class_eval { private :hidden }
+    assert_raises(NoMethodError) { klass.new.hidden(1) }
+
+    guarded = Class.new do
+      extend Trustmark
+      contract do
+        ensures { |x, result| result == x }
+      end
+      private def hidden(x) = x
+    end
+    guarded.send(:public, :hidden)
+    assert_equal 1, guarded.new.hidden(1)
+    guarded.class_eval { protected :hidden }
+    assert_raises(NoMethodError) { guarded.new.hidden(1) }
+    assert_equal 1, guarded.new.send(:hidden, 1)
+  end
+
   def test_class_definition_leaves_no_enabled_tracepoints
     before = enabled_tracepoints
+    5.times { Class.new.extend(Trustmark) }
+    outside = Class.new
+    outside.extend(Trustmark)
+    outside.send(:define_method, :later) { 1 }
     5.times do
       Class.new { extend Trustmark }
     end
