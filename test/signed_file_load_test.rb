@@ -27,7 +27,7 @@ require "fileutils"
       SOURCE
       load path
       abort "signed contract returned the wrong value" unless SignedFileLoad.new.ident(1) == 1
-      File.delete(path)
+      FileUtils.remove_entry(File.dirname(path))
     RUBY
     stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-Ilib", "-e", script)
     assert status.success?, stderr

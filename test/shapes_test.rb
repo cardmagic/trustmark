@@ -129,7 +129,7 @@ class ShapesTest < Minitest::Test
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), script)
     assert status.success?, output
   ensure
-    File.delete(script) if script && File.exist?(script)
+    FileUtils.remove_entry(File.dirname(script)) if script && File.directory?(File.dirname(script))
   end
 
   def test_same_named_instance_and_class_contracts_survive_redefinition_alias_sig_and_visibility
@@ -180,7 +180,7 @@ class ShapesTest < Minitest::Test
     assert_equal 102, klass.new.inc(2)
   ensure
     Object.send(:remove_const, :TrustmarkSameName) if Object.const_defined?(:TrustmarkSameName)
-    File.delete(path) if path && File.exist?(path)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
   def test_runtime_only_same_named_class_method_redefinition
@@ -245,7 +245,7 @@ class ShapesTest < Minitest::Test
     assert_equal ["a\"b", 2], TrustmarkLiteralDefaults.new.greet
     assert_equal 5, TrustmarkLiteralDefaults.new.add(3)
   ensure
-    File.delete(path) if path && File.exist?(path)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
     %w[String Rand Symbol Xstring Regexp].each do |suffix|
       name = "TrustmarkBadDefault#{suffix}"
       Object.send(:remove_const, name) if Object.const_defined?(name)
@@ -340,7 +340,7 @@ class ShapesTest < Minitest::Test
   end
 
   def teardown
-    Array(@signed_paths).each { |path| File.delete(path) if File.exist?(path) }
+    Array(@signed_paths).each { |path| FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path)) }
   end
 
   def runtime_only_script

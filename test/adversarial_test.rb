@@ -105,7 +105,7 @@ class AdversarialTest < Minitest::Test
       path = File.join(Dir.mktmpdir("trustmark"), "trustmark_adversarial_#{body.hash}_#{post.hash}.rb")
       File.write(path, source)
       load path
-      File.delete(path)
+      FileUtils.remove_entry(File.dirname(path))
       instance = Example.new
       (-3..3).each do |x|
         result = reference.call(x)

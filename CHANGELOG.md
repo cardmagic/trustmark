@@ -71,7 +71,10 @@
   expressions are rejected as defaults. Postcondition predicates may take
   positional parameters followed by keyword parameters.
 - The full gem and runtime-only mode accept the same literal defaults,
-  including `nil`, `true`, `false`, quoted strings, and quoted symbols.
+  including `nil`, `true`, `false`, quoted strings, quoted symbols, and
+  integer spellings such as `+3`, `-3`, `0x10`, `0b1`, and `1_000`.
+  Character literals, `%s`, `%w`, `%i`, rationals, and imaginaries are
+  rejected on both load paths.
   The wrapper binds the recovered value. It does not splice default source
   into generated code. A heredoc default raises
   `Trustmark::DeclarationError`. Runtime-only default recovery uses byte

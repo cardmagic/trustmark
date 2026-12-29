@@ -51,6 +51,86 @@ class LiteralDefaultsTest < Minitest::Test
     end
   end
 
+  def test_none_result_is_a_normal_return_value
+    optional = Class.new do
+      extend Trustmark
+      contract { ensures { |x, result| result == :none } }
+      def sample(x = 1) = :none
+    end
+    assert_equal :none, optional.new.sample
+
+    keyword = Class.new do
+      extend Trustmark
+      contract { ensures { |x:, result:| result == :none } }
+      def sample(x: 1) = :none
+    end
+    assert_equal :none, keyword.new.sample
+  end
+
+  def test_postcondition_does_not_call_result_equality_for_bookkeeping
+    boom = Class.new do
+      def ==(_other)
+        raise "eq called"
+      end
+    end
+    Object.const_set(:TrustmarkBoomResult, boom)
+    klass = Class.new do
+      extend Trustmark
+      contract { ensures { |x, result| true } }
+      def sample(x = 1) = TrustmarkBoomResult.new
+    end
+    assert_instance_of boom, klass.new.sample
+    Object.send(:remove_const, :TrustmarkBoomResult)
+  end
+
+  def test_define_method_optional_block_parameter_is_rejected
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |a| true } }
+        define_method(:sample) { |a = 1| a }
+      end
+    end
+    assert_match(/literal default|positional parameters/, error.message)
+
+    script = <<~'RUBY'
+      require "trustmark-runtime"
+      Trustmark.enable!
+      begin
+        Class.new do
+          extend Trustmark
+          contract { requires { |a| true } }
+          define_method(:sample) { |a = 1| a }
+        end
+        abort "define_method optional block was accepted"
+      rescue Trustmark::DeclarationError
+      end
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+    assert status.success?, output
+  end
+
+  def test_required_positional_wrapper_skips_default_and_keyword_work
+    called = false
+    original = Trustmark::MethodShape.method(:defaults)
+    Trustmark::MethodShape.define_singleton_method(:defaults) do |*args|
+      called = true
+      original.call(*args)
+    end
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      def inc(x) = x + 1
+    end
+    assert_equal 2, klass.new.inc(1)
+    refute called
+    state = klass.instance_variable_get(:@trustmark_wrapper_state).fetch(:inc)
+    assert_equal :required_positional, state[:wrapper_path]
+    refute state.key?(:defaults)
+  ensure
+    Trustmark::MethodShape.define_singleton_method(:defaults, original) if original
+  end
+
   def test_keyword_predicates_must_match_the_method_shape
     error = assert_raises(Trustmark::DeclarationError) do
       Class.new do

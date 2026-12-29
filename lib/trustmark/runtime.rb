@@ -138,7 +138,7 @@ module Trustmark
         raise PreconditionError, "#{name}: input #{index + 1} must be #{type}" unless type === value
       end
       preconditions.each_with_index do |predicate, index|
-        unless invoke_predicate(receiver, predicate, args, parameters)
+        unless invoke_precondition(receiver, predicate, args, parameters)
           raise PreconditionError, "#{name}: precondition #{index + 1} failed"
         end
       end
@@ -149,29 +149,37 @@ module Trustmark
         raise PostconditionError, "#{name}: result must be #{return_type}"
       end
       postconditions.each_with_index do |predicate, index|
-        unless invoke_predicate(receiver, predicate, args, parameters, result)
+        unless invoke_postcondition(receiver, predicate, args, parameters, result)
           raise PostconditionError, "#{name}: postcondition #{index + 1} failed"
         end
       end
     end
 
-    def invoke_predicate(receiver, predicate, args, parameters, result = :none)
-      if parameters && predicate.parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
+    def invoke_precondition(receiver, predicate, args, parameters)
+      invoke_shaped_predicate(receiver, predicate, args, parameters, false, nil)
+    end
+
+    def invoke_postcondition(receiver, predicate, args, parameters, result)
+      invoke_shaped_predicate(receiver, predicate, args, parameters, true, result)
+    end
+
+    def invoke_shaped_predicate(receiver, predicate, args, parameters, postcondition, result)
+      if predicate.parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
         names = parameters.map(&:last)
         values = names.zip(args).to_h
         if keyword_predicate?(predicate)
-          values[:result] = result unless result == :none
+          values[:result] = result if postcondition
           receiver.instance_exec(**values, &predicate)
         else
           positional = parameters.select { |kind, _| [:req, :opt].include?(kind) }.map { |_, name| values[name] }
           keywords = parameters.select { |kind, _| [:key, :keyreq].include?(kind) }.to_h { |_, name| [name, values[name]] }
-          keywords[:result] = result unless result == :none
+          keywords[:result] = result if postcondition
           receiver.instance_exec(*positional, **keywords, &predicate)
         end
-      elsif result == :none
-        receiver.instance_exec(*args, &predicate)
-      else
+      elsif postcondition
         receiver.instance_exec(*args, result, &predicate)
+      else
+        receiver.instance_exec(*args, &predicate)
       end
     end
 

@@ -67,8 +67,11 @@ the error is raised on the next call. Sig types are not solver assumptions.
 When enabled, runtime contracts support required and optional positional
 arguments and required and optional keyword arguments. Optional defaults must
 be literals: Integer, String, Symbol, nil, true, false, `[]`, or `{}`.
-Quoted strings and quoted symbols are literals. Interpolated strings and
-symbols, xstrings, regular expressions, and heredocs are not literals. A
+Integer spellings such as `+3`, `-3`, `0x10`, `0b1`, and `1_000` are
+literals. Quoted strings and quoted symbols are literals. Character
+literals, `%s`, `%w`, `%i`, rationals, imaginaries, interpolated strings
+and symbols, xstrings, regular expressions, and heredocs are not literals.
+The full gem and runtime-only mode accept and reject the same defaults. A
 non-literal default raises `Trustmark::DeclarationError`. Rest, post-required,
 destructured, and `**nil` parameters are rejected. Contracts wrap instance
 methods and class methods (`def self.x` and methods defined in `class << self`)

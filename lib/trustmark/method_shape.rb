@@ -80,6 +80,9 @@ module Trustmark
     def prism_defaults(path, line, name)
       node = find_prism_callable(Prism.parse_file(path).value, name, line)
       return unless node&.parameters
+      unless node.is_a?(Prism::DefNode) && node.parameters.is_a?(Prism::ParametersNode)
+        raise DeclarationError, "Trustmark supports literal default values only"
+      end
 
       found = {}
       node.parameters.optionals.each do |parameter|
@@ -117,9 +120,9 @@ module Trustmark
       when Prism::IntegerNode
         node.value
       when Prism::StringNode
-        node.heredoc? ? NOT_LITERAL : node.unescaped.dup.freeze
+        node.heredoc? || node.opening == "?" ? NOT_LITERAL : node.unescaped.dup.freeze
       when Prism::SymbolNode
-        node.unescaped.to_sym
+        node.opening.to_s.start_with?("%s") ? NOT_LITERAL : node.unescaped.to_sym
       when Prism::NilNode
         nil
       when Prism::TrueNode

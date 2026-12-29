@@ -9,6 +9,10 @@ module LiteralDefaultCases
   ACCEPT = [
     { id: "integer", source: "2", value: 2 },
     { id: "negative_integer", source: "-3", value: -3 },
+    { id: "unary_plus", source: "+3", value: 3 },
+    { id: "hex_integer", source: "0x10", value: 16 },
+    { id: "binary_integer", source: "0b1", value: 1 },
+    { id: "underscore_integer", source: "1_000", value: 1000 },
     { id: "string", source: '"s"', value: "s" },
     { id: "symbol", source: ":k", value: :k },
     { id: "nil", source: "nil", value: nil },
@@ -45,7 +49,13 @@ module LiteralDefaultCases
     { id: "float", source: "1.5" },
     { id: "array", source: "[1]" },
     { id: "hash", source: "{a: 1}" },
-    { id: "percent_Q_interpolation", source: '%Q(hi#{1})' }
+    { id: "percent_Q_interpolation", source: '%Q(hi#{1})' },
+    { id: "character", source: "?a" },
+    { id: "percent_symbol", source: "%s(k)" },
+    { id: "percent_words", source: "%w[a]" },
+    { id: "percent_symbols", source: "%i[a]" },
+    { id: "rational", source: "1r" },
+    { id: "imaginary", source: "1i" }
   ].freeze
 
   module_function

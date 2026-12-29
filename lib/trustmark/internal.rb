@@ -263,6 +263,10 @@ module Trustmark
     end
 
     def install_wrapper(owner, name, definition, parameters, signed, defaults = nil, frozen_strings = nil)
+      unless shaped_parameters?(parameters)
+        return install_required_positional_wrapper(owner, name, definition, parameters, signed)
+      end
+
       previous = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name]
       if defaults.nil?
         if previous && previous[:defaults]
@@ -317,13 +321,50 @@ module Trustmark
         values[frozen_name] = frozen_strings
       end
       wrapper = if reserved_shape?(parameters)
-        build_reserved_wrapper(name, parameters, call_for_reserved(parameters, signed, name), {
+        build_reserved_wrapper(name, parameters, signed ? :signed : :shaped, {
           owner: owner, definition: definition, captured: implementation, parameters: parameters,
           defaults: defaults, frozen: frozen_strings
         }, frozen_strings)
       else
         build_wrapper_proc(header, call, values, frozen_strings)
       end
+      SorbetAdapter.without_method_hooks { owner.send(:define_method, name, wrapper) }
+      owner.send(visibility, name)
+      contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
+      owner.instance_variable_set(:@trustmark_contracts, contracts)
+      contracts[name] = definition
+      state[name][:wrapper] = owner.instance_method(name)
+      state[name][:wrapper_path] = :shaped
+    ensure
+      owner.instance_variable_set(:@trustmark_wrapping, false)
+      flush_rewrap(owner)
+    end
+
+    def install_required_positional_wrapper(owner, name, definition, parameters, signed)
+      previous = (owner.instance_variable_get(:@trustmark_wrapper_state) || {})[name]
+      visibility = preserved_visibility(owner, name, previous)
+      names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
+      header, locals, block_name, owner_name = wrapper_header(names)
+      args = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
+      owner.instance_variable_set(:@trustmark_wrapping, true)
+      implementation = current_implementation(owner, name, previous)
+      state = owner.instance_variable_get(:@trustmark_wrapper_state) || {}
+      previous_original = previous&.[](:original_method)
+      original = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || previous_original
+      state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: previous&.[](:signature), implementation: implementation, visibility: visibility, wrapper_path: :required_positional }
+      owner.instance_variable_set(:@trustmark_wrapper_state, state)
+      used = locals + [block_name, owner_name]
+      definition_name = unused_local("__trustmark_definition", used)
+      used << definition_name
+      captured_name = unused_local("__trustmark_captured", used)
+      used << captured_name
+      result_name = unused_local("__trustmark_result", used)
+      call = if signed
+        "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, #{captured_name}, #{definition_name})"
+      else
+        "#{definition_name}.check_before(self, #{name.inspect}, #{args}); #{result_name} = #{captured_name}.bind_call(self, *#{args}, &#{block_name}); #{definition_name}.check_after(self, #{name.inspect}, #{args}, #{result_name}); #{result_name}"
+      end
+      wrapper = build_wrapper_proc(header, call, { owner_name => owner, definition_name => definition, captured_name => implementation })
       SorbetAdapter.without_method_hooks { owner.send(:define_method, name, wrapper) }
       owner.send(visibility, name)
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
@@ -589,9 +630,6 @@ module Trustmark
       end
     end
 
-    def call_for_reserved(parameters, signed, name)
-      signed ? :signed : :shaped
-    end
 
     def build_reserved_wrapper(name, parameters, kind, captures, frozen_strings)
       hidden = Module.new
@@ -641,11 +679,6 @@ module Trustmark
 
     def shaped_parameters?(parameters)
       parameters.any? { |kind, _| [:opt, :key, :keyreq].include?(kind) }
-    end
-
-    def locals_for_header(parameters, shaped)
-      names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
-      shaped ? names.map(&:to_s) : names.each_index.map { |index| "tmarg#{index}" }
     end
 
     def default_fill(parameters, locals, missing_name, defaults_name, frozen_name)
@@ -896,7 +929,7 @@ module Trustmark
       :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?,
       :module_function_entry?, :remember_module_function,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
-      :locals_for_header, :default_fill, :wrapper_local, :reserved_shape?, :call_for_reserved, :build_reserved_wrapper
+      :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper
     )
   end
 end
