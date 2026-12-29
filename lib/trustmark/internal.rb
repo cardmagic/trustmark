@@ -272,17 +272,14 @@ module Trustmark
         if previous && previous[:defaults]
           defaults = previous[:defaults]
           frozen_strings = previous[:frozen_strings] if frozen_strings.nil?
-        elsif shaped_parameters?(parameters)
-          defaults, frozen_strings = parameter_defaults(owner, name, parameters.reject { |kind, _| kind == :block })
         else
-          defaults = {}
+          defaults, frozen_strings = parameter_defaults(owner, name, parameters.reject { |kind, _| kind == :block })
         end
       end
       visibility = preserved_visibility(owner, name, previous)
-      shaped = shaped_parameters?(parameters)
       names = parameters.filter_map { |kind, parameter| parameter unless kind == :block }
-      missing_name = shaped ? unused_local("__trustmark_missing", names.each_with_index.map { |parameter, index| wrapper_local(parameter, index) }) : nil
-      header, locals, block_name, owner_name = shaped ? shaped_header(parameters, missing_name) : wrapper_header(names)
+      missing_name = unused_local("__trustmark_missing", names.each_with_index.map { |parameter, index| wrapper_local(parameter, index) })
+      header, locals, block_name, owner_name = shaped_header(parameters, missing_name)
       args = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
       owner.instance_variable_set(:@trustmark_wrapping, true)
       implementation = current_implementation(owner, name, previous)
@@ -291,35 +288,30 @@ module Trustmark
       original = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || previous_original
       state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: previous&.[](:signature), implementation: implementation, visibility: visibility, defaults: defaults, frozen_strings: frozen_strings }
       owner.instance_variable_set(:@trustmark_wrapper_state, state)
-      used = locals + [block_name, owner_name]
-      used << missing_name if missing_name
+      used = locals + [block_name, owner_name, missing_name]
       definition_name = unused_local("__trustmark_definition", used)
       used << definition_name
       captured_name = unused_local("__trustmark_captured", used)
       used << captured_name
-      parameters_name = shaped ? unused_local("__trustmark_parameters", used) : nil
-      used << parameters_name if parameters_name
-      defaults_name = shaped ? unused_local("__trustmark_defaults", used) : nil
-      used << defaults_name if defaults_name
-      frozen_name = shaped ? unused_local("__trustmark_frozen", used) : nil
-      used << frozen_name if frozen_name
+      parameters_name = unused_local("__trustmark_parameters", used)
+      used << parameters_name
+      defaults_name = unused_local("__trustmark_defaults", used)
+      used << defaults_name
+      frozen_name = unused_local("__trustmark_frozen", used)
+      used << frozen_name
       result_name = unused_local("__trustmark_result", used)
-      forwarded = shaped ? forwarded_arguments(parameters, locals) : "*#{args}"
-      fill = shaped ? default_fill(parameters, locals, missing_name, defaults_name, frozen_name) : ""
+      forwarded = forwarded_arguments(parameters, locals)
+      fill = default_fill(parameters, locals, missing_name, defaults_name, frozen_name)
       call = if signed
         "#{fill}Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, #{captured_name}, #{definition_name})"
-      elsif shaped
-        "#{fill}#{definition_name}.check_before_shaped(self, #{name.inspect}, #{args}, #{parameters_name}); #{result_name} = #{captured_name}.bind_call(self, #{forwarded}, &#{block_name}); #{definition_name}.check_after_shaped(self, #{name.inspect}, #{args}, #{result_name}, #{parameters_name}); #{result_name}"
       else
-        "#{definition_name}.check_before(self, #{name.inspect}, #{args}); #{result_name} = #{captured_name}.bind_call(self, *#{args}, &#{block_name}); #{definition_name}.check_after(self, #{name.inspect}, #{args}, #{result_name}); #{result_name}"
+        "#{fill}#{definition_name}.check_before_shaped(self, #{name.inspect}, #{args}, #{parameters_name}); #{result_name} = #{captured_name}.bind_call(self, #{forwarded}, &#{block_name}); #{definition_name}.check_after_shaped(self, #{name.inspect}, #{args}, #{result_name}, #{parameters_name}); #{result_name}"
       end
-      values = { owner_name => owner, definition_name => definition, captured_name => implementation }
-      if shaped
-        values[parameters_name] = parameters
-        values[missing_name] = MethodShape::MISSING
-        values[defaults_name] = defaults
-        values[frozen_name] = frozen_strings
-      end
+      values = {
+        owner_name => owner, definition_name => definition, captured_name => implementation,
+        parameters_name => parameters, missing_name => MethodShape::MISSING,
+        defaults_name => defaults, frozen_name => frozen_strings
+      }
       wrapper = if reserved_shape?(parameters)
         build_reserved_wrapper(name, parameters, signed ? :signed : :shaped, {
           owner: owner, definition: definition, captured: implementation, parameters: parameters,

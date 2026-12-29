@@ -55,7 +55,18 @@ module LiteralDefaultCases
     { id: "percent_words", source: "%w[a]" },
     { id: "percent_symbols", source: "%i[a]" },
     { id: "rational", source: "1r" },
-    { id: "imaginary", source: "1i" }
+    { id: "imaginary", source: "1i" },
+    { id: "empty_percent_words", source: "%w[]" },
+    { id: "empty_percent_symbols", source: "%i[]" }
+  ].freeze
+
+  LAYOUT = [
+    { id: "spaced_minus", source: "def sample(a = - 3) = a", value: -3 },
+    { id: "spaced_plus", source: "def sample(a = + 3) = a", value: 3 },
+    { id: "multiline_string", source: "def sample(a = \"x\n  y\") = a", value: "x\n  y" },
+    { id: "keyword_next_line", source: "def sample(a:\n      \"x\") = a", value: "x", keyword: true },
+    { id: "default_next_line", source: "def sample(a =\n      4) = a", value: 4 },
+    { id: "comment_between", source: "def sample(a = 1, # between\n               b = 2) = [a, b]", value: [1, 2], predicate: "|a, b| true" }
   ].freeze
 
   module_function
@@ -74,6 +85,9 @@ module LiteralDefaultCases
       table["keyword/probe"] = keyword_probe(dir)
       NON_ASCII.each do |entry|
         table["nonascii/#{entry[:id]}"] = non_ascii(dir, entry)
+      end
+      LAYOUT.each do |entry|
+        table["layout/#{entry[:id]}"] = layout(dir, entry)
       end
       table
     end
@@ -122,6 +136,25 @@ module LiteralDefaultCases
       class #{name}
         extend Trustmark
         contract { requires { #{entry[:predicate]} } }
+        #{entry[:source]}
+      end
+    RUBY
+    load path
+    { "status" => "accept", "value" => Object.const_get(name).new.sample }
+  rescue Exception => error
+    { "status" => "error", "class" => error.class.name, "message" => error.message }
+  ensure
+    Object.send(:remove_const, name) if name && Object.const_defined?(name)
+  end
+
+  def layout(dir, entry)
+    name = "LiteralDefaultLayout#{entry[:id].split("_").map(&:capitalize).join}"
+    path = File.join(dir, "layout_#{entry[:id]}.rb")
+    predicate = entry[:predicate] || (entry[:keyword] ? "|a:| true" : "|a| true")
+    File.write(path, <<~RUBY)
+      class #{name}
+        extend Trustmark
+        contract { requires { #{predicate} } }
         #{entry[:source]}
       end
     RUBY

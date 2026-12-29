@@ -123,6 +123,60 @@ class ShapesTest < Minitest::Test
     end
   end
 
+  def test_pending_contract_on_an_alias_recovers_the_original_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_alias_defaults.rb")
+    File.write(path, alias_defaults_source("trustmark"))
+    load path
+    assert_equal 1, AliasDefaultPositional.new.plus
+    assert_equal "k", AliasDefaultKeyword.new.tagged
+    assert_equal 2, AliasDefaultClass.bump
+  ensure
+    %i[AliasDefaultPositional AliasDefaultKeyword AliasDefaultClass].each do |name|
+      Object.send(:remove_const, name) if Object.const_defined?(name)
+    end
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_pending_contract_on_an_alias_recovers_the_original_defaults
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_alias_defaults.rb")
+    File.write(path, alias_defaults_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def alias_defaults_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~RUBY
+      require #{library.inspect}
+      #{enable}
+      class AliasDefaultPositional
+        extend Trustmark
+        def add(a = 1) = a
+        contract { requires { |a| true } }
+        alias plus add
+      end
+      class AliasDefaultKeyword
+        extend Trustmark
+        def tag(label: "k") = label
+        contract { requires { |label:| true } }
+        alias_method :tagged, :tag
+      end
+      class AliasDefaultClass
+        extend Trustmark
+        def self.inc(a = 2) = a
+        contract { requires { |a| true } }
+        class << self
+          alias bump inc
+        end
+      end
+      raise "positional" unless AliasDefaultPositional.new.plus == 1
+      raise "keyword" unless AliasDefaultKeyword.new.tagged == "k"
+      raise "class" unless AliasDefaultClass.bump == 2
+    RUBY
+  end
+
   def test_runtime_only_signed_shapes
     script = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_shapes.rb")
     File.write(script, runtime_only_script)

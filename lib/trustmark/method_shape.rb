@@ -1,12 +1,11 @@
 # frozen_string_literal: true
 
 module Trustmark
-  # Recovers literal default values for optional parameters. Literal-ness is
-  # decided from syntax nodes, not from the default's source text. The
-  # classifier returns a Ruby value: a frozen literal, or a marker that the
-  # wrapper replaces with a fresh [] or {} on each call. The full gem uses
-  # Prism. Runtime-only mode uses Ripper, which is part of the standard
-  # library, so the runtime gem stays dependency-free.
+  # Recovers literal default values for optional parameters. Both gems use
+  # this Ripper classifier, which is part of the standard library, so the
+  # runtime gem stays dependency-free and the two load paths cannot disagree.
+  # The classifier returns a Ruby value: a frozen literal, or a marker that
+  # the wrapper replaces with a fresh [] or {} on each call.
   module MethodShape
     MISSING = Object.new.freeze
     EMPTY_ARRAY = Object.new.freeze
@@ -24,7 +23,7 @@ module Trustmark
         raise DeclarationError, "Trustmark cannot recover literal defaults without method source"
       end
 
-      found = defined?(Prism) ? prism_defaults(path, line, method.name) : ripper_defaults(path, line, method.name)
+      found = ripper_defaults(path, line, method.original_name)
       unless found
         raise DeclarationError, "Trustmark cannot recover literal defaults without method source"
       end
@@ -77,67 +76,6 @@ module Trustmark
       false
     end
 
-    def prism_defaults(path, line, name)
-      node = find_prism_callable(Prism.parse_file(path).value, name, line)
-      return unless node&.parameters
-      unless node.is_a?(Prism::DefNode) && node.parameters.is_a?(Prism::ParametersNode)
-        raise DeclarationError, "Trustmark supports literal default values only"
-      end
-
-      found = {}
-      node.parameters.optionals.each do |parameter|
-        found[parameter.name] = prism_literal(parameter.value)
-      end
-      node.parameters.keywords.each do |parameter|
-        next unless parameter.is_a?(Prism::OptionalKeywordParameterNode)
-
-        found[parameter.name] = prism_literal(parameter.value)
-      end
-      found
-    end
-
-    def find_prism_callable(node, name, line)
-      return unless node
-      if node.is_a?(Prism::DefNode) && node.name == name && node.location.start_line == line
-        return node
-      end
-      if node.is_a?(Prism::BlockNode) && node.location.start_line == line && node.parameters
-        return node
-      end
-      if node.is_a?(Prism::LambdaNode) && node.location.start_line == line && node.parameters
-        return node
-      end
-
-      node.compact_child_nodes.each do |child|
-        found = find_prism_callable(child, name, line)
-        return found if found
-      end
-      nil
-    end
-
-    def prism_literal(node)
-      case node
-      when Prism::IntegerNode
-        node.value
-      when Prism::StringNode
-        node.heredoc? || node.opening == "?" ? NOT_LITERAL : node.unescaped.dup.freeze
-      when Prism::SymbolNode
-        node.opening.to_s.start_with?("%s") ? NOT_LITERAL : node.unescaped.to_sym
-      when Prism::NilNode
-        nil
-      when Prism::TrueNode
-        true
-      when Prism::FalseNode
-        false
-      when Prism::ArrayNode
-        node.elements.empty? ? EMPTY_ARRAY : NOT_LITERAL
-      when Prism::HashNode
-        node.elements.empty? ? EMPTY_HASH : NOT_LITERAL
-      else
-        NOT_LITERAL
-      end
-    end
-
     def ripper_defaults(path, line, name)
       require "ripper"
       source = File.read(path)
@@ -183,6 +121,7 @@ module Trustmark
 
     def ripper_literal(node, source, anchor)
       return NOT_LITERAL unless node.is_a?(Array)
+      return NOT_LITERAL if rejected_default_form?(source, anchor)
 
       case node[0]
       when :@int
@@ -253,12 +192,17 @@ module Trustmark
       ripper_string_value(node[1], source, anchor, symbol: false)
     end
 
-    def ripper_heredoc?(node, source, anchor)
-      position = ripper_content_position(node[1])
-      return true if position && position[0] != anchor[2][0]
-
+    def ripper_heredoc?(_node, source, anchor)
       index = ripper_default_index(source, anchor)
       index && source.b.byteslice(index, 2) == "<<"
+    end
+
+    def rejected_default_form?(source, anchor)
+      index = ripper_default_index(source, anchor)
+      return false unless index
+
+      raw = source.b
+      raw.getbyte(index) == 63 || raw.byteslice(index, 2) == "%s" || raw.byteslice(index, 2) == "%w" || raw.byteslice(index, 2) == "%i"
     end
 
     def ripper_string_value(content, source, anchor, symbol:)
@@ -286,16 +230,30 @@ module Trustmark
         line_start = newline + 1
       end
       index = line_start + column + anchor[1].to_s.b.bytesize
-      index += 1 while index < raw.bytesize && raw.getbyte(index) && whitespace_byte?(raw.getbyte(index))
+      index = skip_default_gap(raw, index)
       if raw.getbyte(index) == 61
-        index += 1
-        index += 1 while index < raw.bytesize && raw.getbyte(index) && whitespace_byte?(raw.getbyte(index))
+        index = skip_default_gap(raw, index + 1)
+      end
+      index
+    end
+
+    def skip_default_gap(raw, index)
+      loop do
+        while index < raw.bytesize && raw.getbyte(index) && whitespace_byte?(raw.getbyte(index))
+          index += 1
+        end
+        break unless raw.getbyte(index) == 35
+
+        newline = raw.index("\n".b, index)
+        break unless newline
+
+        index = newline + 1
       end
       index
     end
 
     def whitespace_byte?(byte)
-      byte == 32 || byte == 9 || byte == 13
+      byte == 32 || byte == 9 || byte == 10 || byte == 13
     end
 
     def ripper_content_position(node)
@@ -342,8 +300,6 @@ module Trustmark
         elsif char == closer
           depth -= 1
           return source[index..cursor] if depth.zero?
-        elsif char == "\n" && opener == closer
-          return
         end
         cursor += 1
       end

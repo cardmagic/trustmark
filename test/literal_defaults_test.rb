@@ -49,6 +49,12 @@ class LiteralDefaultsTest < Minitest::Test
       assert_equal "accept", outcome["status"], "nonascii/#{entry[:id]}: #{outcome.inspect}"
       assert_equal entry[:value], outcome["value"], "nonascii/#{entry[:id]}"
     end
+
+    LiteralDefaultCases::LAYOUT.each do |entry|
+      outcome = full.fetch("layout/#{entry[:id]}")
+      assert_equal "accept", outcome["status"], "layout/#{entry[:id]}: #{outcome.inspect}"
+      assert_equal entry[:value], outcome["value"], "layout/#{entry[:id]}"
+    end
   end
 
   def test_none_result_is_a_normal_return_value
@@ -91,7 +97,7 @@ class LiteralDefaultsTest < Minitest::Test
         define_method(:sample) { |a = 1| a }
       end
     end
-    assert_match(/literal default|positional parameters/, error.message)
+    assert_equal "Trustmark cannot recover literal defaults without method source", error.message
 
     script = <<~'RUBY'
       require "trustmark-runtime"
@@ -103,7 +109,8 @@ class LiteralDefaultsTest < Minitest::Test
           define_method(:sample) { |a = 1| a }
         end
         abort "define_method optional block was accepted"
-      rescue Trustmark::DeclarationError
+      rescue Trustmark::DeclarationError => error
+        abort error.message unless error.message == "Trustmark cannot recover literal defaults without method source"
       end
     RUBY
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
