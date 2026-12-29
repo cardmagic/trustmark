@@ -4,6 +4,7 @@ require "minitest/autorun"
 require "trustmark/verifier"
 require "trustmark"
 require "tmpdir"
+require "fileutils"
 require "open3"
 
 class AdversarialTest < Minitest::Test
@@ -101,7 +102,7 @@ class AdversarialTest < Minitest::Test
       source = fixture(body: body, pre: "x >= -3 && x <= 3", post: post)
       assert_equal [expected], check(source), "#{body}; #{post}"
       Object.send(:remove_const, :Example) if Object.const_defined?(:Example)
-      path = File.join(Dir.tmpdir, "trustmark_adversarial_#{body.hash}_#{post.hash}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_adversarial_#{body.hash}_#{post.hash}.rb")
       File.write(path, source)
       load path
       File.delete(path)

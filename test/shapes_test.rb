@@ -7,6 +7,7 @@ require "sorbet-runtime"
 require "open3"
 require "rbconfig"
 require "tmpdir"
+require "fileutils"
 
 class ShapesTest < Minitest::Test
   def test_optional_positional_defaults_are_bound_before_predicates
@@ -123,7 +124,7 @@ class ShapesTest < Minitest::Test
   end
 
   def test_runtime_only_signed_shapes
-    script = File.join(Dir.tmpdir, "trustmark_runtime_shapes.rb")
+    script = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_shapes.rb")
     File.write(script, runtime_only_script)
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), script)
     assert status.success?, output
@@ -132,7 +133,7 @@ class ShapesTest < Minitest::Test
   end
 
   def test_same_named_instance_and_class_contracts_survive_redefinition_alias_sig_and_visibility
-    path = File.join(Dir.tmpdir, "trustmark_same_name_contracts.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_same_name_contracts.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -209,7 +210,7 @@ class ShapesTest < Minitest::Test
   end
 
   def test_interpolated_and_non_literal_defaults_are_rejected
-    path = File.join(Dir.tmpdir, "trustmark_interpolated_defaults.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_interpolated_defaults.rb")
     {
       "string" => 'def greet(s = "#{PREFIX}-x") = s',
       "rand" => 'def greet(s = "#{rand}") = s',
@@ -331,7 +332,7 @@ class ShapesTest < Minitest::Test
       ["sig { params(x: Integer).returns(Integer) }", "contract { requires { |x| x > 0 } }", "def self.inc(x) = x + 1"]
     end
     ordered = sig_first ? [declaration[0], declaration[1], declaration[2]] : [declaration[1], declaration[0], declaration[2]]
-    path = File.join(Dir.tmpdir, "trustmark_signed_#{name}.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_#{name}.rb")
     File.write(path, "class #{name}\n  #{extends}\n  #{ordered.join("\n  ")}\nend\n")
     load path
     (@signed_paths ||= []) << path

@@ -25,6 +25,14 @@ module LiteralDefaultCases
     { id: "empty_percent_q", source: "%q()", value: "" }
   ].freeze
 
+  NON_ASCII = [
+    { id: "inside_e_acute", predicate: "|s, t| true", source: 'def sample(s = "éééééé", t = "zz") = [s, t]', value: ["éééééé", "zz"] },
+    { id: "before_emoji", predicate: "|s, t, u| true", source: 'def sample(s = "😀😀", t = "zz", u = "ok") = [s, t, u]', value: ["😀😀", "zz", "ok"] },
+    { id: "between_cjk", predicate: "|s, t, u| true", source: 'def sample(s = "zz", t = "漢字", u = "ok") = [s, t, u]', value: ["zz", "漢字", "ok"] },
+    { id: "keyword_inside", predicate: "|s, t| true", source: 'def sample(s: "éé", t: "zz") = [s, t]', value: ["éé", "zz"] },
+    { id: "keyword_before_cjk", predicate: "|s, t| true", source: 'def sample(s: "漢字", t: "ok") = [s, t]', value: ["漢字", "ok"] }
+  ].freeze
+
   REJECT = [
     { id: "call", source: "foo" },
     { id: "constant", source: "FOO" },
@@ -54,6 +62,9 @@ module LiteralDefaultCases
         table["keyword/#{entry[:id]}"] = reject(dir, entry, :keyword)
       end
       table["keyword/probe"] = keyword_probe(dir)
+      NON_ASCII.each do |entry|
+        table["nonascii/#{entry[:id]}"] = non_ascii(dir, entry)
+      end
       table
     end
   end
@@ -92,6 +103,24 @@ module LiteralDefaultCases
   ensure
     name = class_name(entry, shape)
     Object.send(:remove_const, name) if Object.const_defined?(name)
+  end
+
+  def non_ascii(dir, entry)
+    name = "LiteralDefaultNonAscii#{entry[:id].split("_").map(&:capitalize).join}"
+    path = File.join(dir, "nonascii_#{entry[:id]}.rb")
+    File.write(path, <<~RUBY)
+      class #{name}
+        extend Trustmark
+        contract { requires { #{entry[:predicate]} } }
+        #{entry[:source]}
+      end
+    RUBY
+    load path
+    { "status" => "accept", "value" => Object.const_get(name).new.sample }
+  rescue Exception => error
+    { "status" => "error", "class" => error.class.name, "message" => error.message }
+  ensure
+    Object.send(:remove_const, name) if name && Object.const_defined?(name)
   end
 
   def keyword_probe(dir)

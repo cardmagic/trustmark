@@ -55,13 +55,24 @@ module Trustmark
     end
 
     def frozen_string_file?(path)
-      File.open(path, "r") do |file|
-        2.times do
-          line = file.gets
-          return true if line&.match?(/\A#\s*frozen_string_literal:\s*true/)
+      frozen = false
+      File.foreach(path) do |line|
+        text = line.sub(/\A\uFEFF/, "")
+        next if text.start_with?("#!")
+
+        stripped = text.strip
+        next if stripped.empty?
+
+        unless stripped.start_with?("#")
+          break
+        end
+        if stripped.match?(/\A#\s*frozen_string_literal:\s*true\b/)
+          frozen = true
+        elsif stripped.match?(/\A#\s*frozen_string_literal:\s*false\b/)
+          frozen = false
         end
       end
-      false
+      frozen
     rescue Errno::ENOENT
       false
     end
@@ -244,39 +255,44 @@ module Trustmark
       return true if position && position[0] != anchor[2][0]
 
       index = ripper_default_index(source, anchor)
-      index && source[index, 2] == "<<"
+      index && source.b.byteslice(index, 2) == "<<"
     end
 
     def ripper_string_value(content, source, anchor, symbol:)
       index = ripper_default_index(source, anchor)
       return NOT_LITERAL unless index
 
-      index += 1 if symbol && source[index] == ":"
-      slice = scan_quoted(source, index)
+      index += 1 if symbol && source.b.getbyte(index) == 58
+      slice = scan_quoted(source.b, index)
       return NOT_LITERAL unless slice
 
-      value = eval(slice)
+      value = eval(slice.force_encoding(source.encoding))
       value.is_a?(String) ? value.freeze : NOT_LITERAL
     rescue SyntaxError
       NOT_LITERAL
     end
 
     def ripper_default_index(source, anchor)
+      raw = source.b
       line_no, column = anchor[2]
       line_start = 0
       (line_no - 1).times do
-        newline = source.index("\n", line_start)
+        newline = raw.index("\n".b, line_start)
         return unless newline
 
         line_start = newline + 1
       end
-      index = line_start + column + anchor[1].to_s.length
-      index += 1 while index < source.length && source[index] =~ /\s/
-      if source[index] == "="
+      index = line_start + column + anchor[1].to_s.b.bytesize
+      index += 1 while index < raw.bytesize && raw.getbyte(index) && whitespace_byte?(raw.getbyte(index))
+      if raw.getbyte(index) == 61
         index += 1
-        index += 1 while index < source.length && source[index] =~ /\s/
+        index += 1 while index < raw.bytesize && raw.getbyte(index) && whitespace_byte?(raw.getbyte(index))
       end
       index
+    end
+
+    def whitespace_byte?(byte)
+      byte == 32 || byte == 9 || byte == 13
     end
 
     def ripper_content_position(node)

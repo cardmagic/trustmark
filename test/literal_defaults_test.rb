@@ -43,6 +43,73 @@ class LiteralDefaultsTest < Minitest::Test
     probe = full.fetch("keyword/probe")
     assert_equal "accept", probe["status"], probe.inspect
     assert_equal [2, "s", :k, nil, true, false, [], {}], probe["value"]
+
+    LiteralDefaultCases::NON_ASCII.each do |entry|
+      outcome = full.fetch("nonascii/#{entry[:id]}")
+      assert_equal "accept", outcome["status"], "nonascii/#{entry[:id]}: #{outcome.inspect}"
+      assert_equal entry[:value], outcome["value"], "nonascii/#{entry[:id]}"
+    end
+  end
+
+  def test_keyword_predicates_must_match_the_method_shape
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |a:| a > 0 } }
+        def m(a) = a
+      end
+    end
+    assert_match(/predicate/, error.message)
+
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { ensures { |result:| result == 1 } }
+        def n = 1
+      end
+    end
+    assert_match(/predicate/, error.message)
+
+    error = assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |a:, extra:| true } }
+        def labeled(a:) = a
+      end
+    end
+    assert_match(/predicate/, error.message)
+  end
+
+  def test_reserved_keyword_default_is_bound
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |name| true } }
+      def tag(class: nil)
+        binding.local_variable_get(:class)
+      end
+    end
+    assert_nil klass.new.tag
+    assert_equal "x", klass.new.tag(class: "x")
+  end
+
+  def test_frozen_string_literal_after_leading_comments
+    Dir.mktmpdir("trustmark-frozen-magic") do |dir|
+      path = File.join(dir, "frozen_magic.rb")
+      File.write(path, <<~RUBY)
+        # comment one
+        # comment two
+        # frozen_string_literal: true
+        class TrustmarkFrozenMagicDefault
+          extend Trustmark
+          contract { requires { |s| true } }
+          def sample(s = "zz") = s
+        end
+      RUBY
+      load path
+      assert_predicate TrustmarkFrozenMagicDefault.new.sample, :frozen?
+    ensure
+      Object.send(:remove_const, :TrustmarkFrozenMagicDefault) if Object.const_defined?(:TrustmarkFrozenMagicDefault)
+    end
   end
 
   private

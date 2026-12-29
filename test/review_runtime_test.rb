@@ -184,7 +184,7 @@ class ReviewRuntimeTest < Minitest::Test
         end
         define_method(:ident) { |value| value }
       end
-      path = File.join(Dir.tmpdir, "trustmark_param_#{parameter}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_param_#{parameter}.rb")
       File.write(path, <<~RUBY)
         klass = $trustmark_param_class
         klass.class_eval do
@@ -298,7 +298,7 @@ class ReviewRuntimeTest < Minitest::Test
 
   def test_signed_alias_then_redefinition_keeps_the_original_implementation
     [true, false].each do |trustmark_first|
-      path = File.join(Dir.tmpdir, "trustmark_signed_alias_#{trustmark_first}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_alias_#{trustmark_first}.rb")
       File.write(path, <<~RUBY)
         class SignedAlias#{trustmark_first ? "A" : "B"}
           extend #{trustmark_first ? "Trustmark" : "T::Sig"}
@@ -324,7 +324,7 @@ class ReviewRuntimeTest < Minitest::Test
   def test_signed_reopen_rebinds_before_and_after_the_first_call
     [true, false].each do |trustmark_first|
       [false, true].each do |call_first|
-        path = File.join(Dir.tmpdir, "trustmark_reopen_#{trustmark_first}_#{call_first}.rb")
+        path = File.join(Dir.mktmpdir("trustmark"), "trustmark_reopen_#{trustmark_first}_#{call_first}.rb")
         name = "SignedReopen#{trustmark_first ? "T" : "S"}#{call_first ? "A" : "B"}"
         first = trustmark_first ? "Trustmark" : "T::Sig"
         second = trustmark_first ? "T::Sig" : "Trustmark"
@@ -360,7 +360,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_concurrent_first_call_runs_the_contract
-    path = File.join(Dir.tmpdir, "trustmark_concurrent_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_concurrent_sig.rb")
     File.write(path, <<~RUBY)
       class ConcurrentSigned
         extend Trustmark
@@ -384,7 +384,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_abstract_after_returns_and_abstract_colon_are_rejected_at_load
-    path = File.join(Dir.tmpdir, "trustmark_abstract_forms.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_abstract_forms.rb")
     File.write(path, <<~RUBY)
       class AbstractForms
         extend Trustmark
@@ -454,7 +454,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_nilable_and_array_sigs_are_accepted_at_runtime
-    path = File.join(Dir.tmpdir, "trustmark_rich_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_rich_sig.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -505,7 +505,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_failed_signed_call_retries_after_the_constant_exists
-    path = File.join(Dir.tmpdir, "trustmark_retry_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_retry_sig.rb")
     File.write(path, <<~RUBY)
       class RetrySigned
         extend Trustmark
@@ -587,7 +587,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_run_all_sig_blocks_before_the_first_call
-    path = File.join(Dir.tmpdir, "trustmark_run_all.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_run_all.rb")
     File.write(path, <<~RUBY)
       class RunAllSigs
         extend Trustmark
@@ -619,7 +619,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_class_eval_alias_and_signed_redefinition_after_the_first_call
-    path = File.join(Dir.tmpdir, "trustmark_eval_alias.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_eval_alias.rb")
     File.write(path, <<~RUBY)
       class EvalAlias
         extend Trustmark
@@ -699,7 +699,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_run_all_sig_blocks_with_inputs
-    path = File.join(Dir.tmpdir, "trustmark_run_all_inputs.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_run_all_inputs.rb")
     File.write(path, <<~RUBY)
       class RunAllInputs
         extend Trustmark
@@ -761,7 +761,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_slow_sig_resolution_does_not_skip_other_threads
-    path = File.join(Dir.tmpdir, "trustmark_slow_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_slow_sig.rb")
     File.write(path, <<~RUBY)
       class SlowSig
         extend Trustmark
@@ -820,7 +820,7 @@ class ReviewRuntimeTest < Minitest::Test
     end
     assert_equal 1, klass.new.ident(1)
 
-    path = File.join(Dir.tmpdir, "trustmark_signed_prepend.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_prepend.rb")
     File.write(path, <<~RUBY)
       module SignedPrepend
         def ident(x) = super
@@ -850,7 +850,7 @@ class ReviewRuntimeTest < Minitest::Test
     error = assert_raises(Trustmark::DeclarationError) { load path }
     assert_match(/prepended/, error.message)
 
-    path = File.join(Dir.tmpdir, "trustmark_signed_prepend_after.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_prepend_after.rb")
     File.write(path, <<~RUBY)
       class SignedAfterCall
         extend Trustmark
@@ -867,7 +867,7 @@ class ReviewRuntimeTest < Minitest::Test
     error = assert_raises(Trustmark::DeclarationError) { SignedAfterCall.new.ident(1) }
     assert_match(/prepended/, error.message)
 
-    path = File.join(Dir.tmpdir, "trustmark_signed_prepend_unrelated.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_prepend_unrelated.rb")
     File.write(path, <<~RUBY)
       class SignedUnrelatedPrepend
         extend Trustmark
@@ -889,7 +889,7 @@ class ReviewRuntimeTest < Minitest::Test
     end
     File.delete(path) if path && File.exist?(path)
     %w[trustmark_signed_prepend.rb trustmark_signed_prepend_after.rb trustmark_signed_prepend_unrelated.rb].each do |name|
-      candidate = File.join(Dir.tmpdir, name)
+      candidate = File.join(Dir.mktmpdir("trustmark"), name)
       File.delete(candidate) if File.exist?(candidate)
     end
   end
@@ -948,7 +948,7 @@ class ReviewRuntimeTest < Minitest::Test
 
   def test_signed_redefinition_keeps_the_contract_before_and_after_the_first_call
     [true, false].product([false, true], [false, true]).each do |trustmark_first, call_first, resign|
-      path = File.join(Dir.tmpdir, "trustmark_redef_matrix_#{trustmark_first}_#{call_first}_#{resign}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_redef_matrix_#{trustmark_first}_#{call_first}_#{resign}.rb")
       File.write(path, <<~RUBY)
         class RedefMatrix
           extend #{trustmark_first ? "Trustmark" : "T::Sig"}
@@ -981,7 +981,7 @@ class ReviewRuntimeTest < Minitest::Test
 
   def test_signed_alias_redefinition_before_the_first_call_keeps_the_contract
     [true, false].each do |trustmark_first|
-      path = File.join(Dir.tmpdir, "trustmark_alias_redef_#{trustmark_first}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_alias_redef_#{trustmark_first}.rb")
       File.write(path, <<~RUBY)
         class AliasRedef#{trustmark_first ? "A" : "B"}
           extend #{trustmark_first ? "Trustmark" : "T::Sig"}
@@ -1034,7 +1034,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_signed_alias_keeps_sorbet_type_checks
-    path = File.join(Dir.tmpdir, "trustmark_signed_alias_type.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_alias_type.rb")
     File.write(path, <<~RUBY)
       class SignedAliasType
         extend Trustmark
@@ -1144,7 +1144,7 @@ class ReviewRuntimeTest < Minitest::Test
     }
     shapes.each do |label, source|
       klass_name = "TrustmarkShape#{label.split("_").map(&:capitalize).join}"
-      path = File.join(Dir.tmpdir, "trustmark_shape_#{label}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_shape_#{label}.rb")
       File.write(path, <<~RUBY)
         require "trustmark"
         require "sorbet-runtime"
@@ -1170,7 +1170,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_signed_parameter_source_lookup_stays_in_the_enclosing_class_body
-    path = File.join(Dir.tmpdir, "trustmark_scoped_source.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_scoped_source.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -1211,7 +1211,7 @@ class ReviewRuntimeTest < Minitest::Test
   def test_unsigned_define_method_contract_ignores_same_name_definition_in_another_class
     klass = Class.new { extend Trustmark }
     $trustmark_unsigned_define_method_class = klass
-    path = File.join(Dir.tmpdir, "trustmark_unsigned_define_method_scope.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_unsigned_define_method_scope.rb")
     File.write(path, <<~RUBY)
       klass = $trustmark_unsigned_define_method_class
       klass.class_eval do
@@ -1234,7 +1234,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_signed_contract_accepts_parameter_names_matching_wrapper_locals
-    path = File.join(Dir.tmpdir, "trustmark_parameter_name_collisions.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_parameter_name_collisions.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -1350,7 +1350,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_sig_types_may_contain_void_call_names
-    path = File.join(Dir.tmpdir, "trustmark_sig_proc_void.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_sig_proc_void.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -1373,7 +1373,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_later_modifier_in_another_class_does_not_block_a_plain_sig
-    path = File.join(Dir.tmpdir, "trustmark_later_modifier_unrelated.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_later_modifier_unrelated.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -1406,7 +1406,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_class_eval_string_signed_contract_loads
-    path = File.join(Dir.tmpdir, "trustmark_class_eval_signed.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_class_eval_signed.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -1431,7 +1431,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_source_parameters_follow_method_parameters_order
-    path = File.join(Dir.tmpdir, "trustmark_ordered_parameters.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_ordered_parameters.rb")
     File.write(path, <<~RUBY)
       class TrustmarkOrderedParameters
         def ident(first, second = :two, *rest, last, key:, option: 1, **keywords, &block)
@@ -1455,7 +1455,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_source_parameters_stop_at_the_innermost_class_body
-    path = File.join(Dir.tmpdir, "trustmark_scoped_source.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_scoped_source.rb")
     File.write(path, <<~RUBY)
       class TrustmarkScopeOuter
         class TrustmarkScopeInner
@@ -1476,7 +1476,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_parentheses_in_sorbet_sig_call_chains
-    path = File.join(Dir.tmpdir, "trustmark_parenthesized_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_parenthesized_sig.rb")
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
@@ -1509,7 +1509,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_later_modifier_scope_respects_eval_blocks
-    path = File.join(Dir.tmpdir, "trustmark_modifier_scopes.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_modifier_scopes.rb")
     File.write(path, <<~RUBY)
       class TrustmarkModifierTarget
       end
@@ -1546,7 +1546,7 @@ class ReviewRuntimeTest < Minitest::Test
       "ClassEval" => "        class_eval do\n          override :ident\n        end"
     }
     calls.each do |label, call|
-      path = File.join(Dir.tmpdir, "trustmark_later_block_#{label}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_later_block_#{label}.rb")
       File.write(path, <<~RUBY)
         require "trustmark"
         require "sorbet-runtime"
@@ -1695,7 +1695,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_nested_signed_contract_runs_while_another_signature_resolves
-    path = File.join(Dir.tmpdir, "trustmark_nested_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_nested_sig.rb")
     File.write(path, <<~RUBY)
       class NestedInner
         extend Trustmark
@@ -1777,7 +1777,7 @@ class ReviewRuntimeTest < Minitest::Test
 
   def test_signed_private_and_protected_methods_keep_visibility_after_the_first_call
     [true, false].product(%i[private protected]).each do |trustmark_first, visibility|
-      path = File.join(Dir.tmpdir, "trustmark_signed_vis_#{trustmark_first}_#{visibility}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_vis_#{trustmark_first}_#{visibility}.rb")
       File.write(path, <<~RUBY)
         class SignedVis
           extend #{trustmark_first ? "Trustmark" : "T::Sig"}
@@ -2065,7 +2065,7 @@ class ReviewRuntimeTest < Minitest::Test
   def test_signed_and_unsigned_parameter_names_do_not_collide_with_validator_locals
     names = %w[owner current block impl contract previous hidden names header list wrapper signature implementation visible state name]
     names.each do |parameter|
-      path = File.join(Dir.tmpdir, "trustmark_param_#{parameter}.rb")
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_param_#{parameter}.rb")
       File.write(path, <<~RUBY)
         class Param#{parameter.capitalize}
           extend Trustmark
@@ -2133,7 +2133,7 @@ class ReviewRuntimeTest < Minitest::Test
       raise unless OwnerParamRuntime.new.ident(3) == 3
       raise unless ProcSigRuntime.new.ident(proc {}) == 1
     RUBY
-    path = File.join(Dir.tmpdir, "trustmark_runtime_only_names.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_only_names.rb")
     File.write(path, <<~RUBY)
       class OwnerParamRuntime
         extend Trustmark
@@ -2161,7 +2161,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_full_gem_runtime_accepts_a_proc_sig
-    path = File.join(Dir.tmpdir, "trustmark_proc_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_proc_sig.rb")
     File.write(path, <<~RUBY)
       class ProcSig
         extend Trustmark
@@ -2278,7 +2278,7 @@ class ReviewRuntimeTest < Minitest::Test
   end
 
   def test_signed_and_unsigned_module_function_keeps_the_public_contract
-    path = File.join(Dir.tmpdir, "trustmark_module_function_sig.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_module_function_sig.rb")
     File.write(path, <<~RUBY)
       module SignedBareSigFirst
         extend T::Sig

@@ -1,3 +1,4 @@
+require "fileutils"
 require "minitest/autorun"
 require_relative "tracepoint_helper"
 require "open3"
@@ -121,7 +122,7 @@ class RuntimeAdapterTest < Minitest::Test
   end
 
   def test_runtime_only_signed_redefinition_keeps_the_contract
-    path = File.join(Dir.tmpdir, "trustmark_runtime_only_redef.rb")
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_only_redef.rb")
     File.write(path, <<~RUBY)
       require "trustmark-runtime"
       require "sorbet-runtime"

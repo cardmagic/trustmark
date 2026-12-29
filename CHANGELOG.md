@@ -74,7 +74,10 @@
   including `nil`, `true`, `false`, quoted strings, and quoted symbols.
   The wrapper binds the recovered value. It does not splice default source
   into generated code. A heredoc default raises
-  `Trustmark::DeclarationError`.
+  `Trustmark::DeclarationError`. Runtime-only default recovery uses byte
+  offsets, so non-ASCII text earlier on the line does not change a later
+  default. A keyword predicate is accepted only when the method declares
+  those keywords.
 
 ## 0.2.0
 

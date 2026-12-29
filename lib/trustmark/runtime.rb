@@ -92,7 +92,11 @@ module Trustmark
 
       expected = names + (postcondition ? [:result] : [])
       keys = kinds.map(&:last)
-      if kinds.all? { |kind, _| [:key, :keyreq].include?(kind) } && keys == expected
+      method_keywords = parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
+      if kinds.all? { |kind, _| [:key, :keyreq].include?(kind) }
+        unless method_keywords && keys == expected
+          raise DeclarationError, "contract predicate must take the method parameters"
+        end
         return
       end
 
@@ -107,31 +111,47 @@ module Trustmark
       end
     end
 
-    def check_before(receiver, name, args, parameters = nil)
+    def check_before(receiver, name, args)
       input_types&.values&.zip(args)&.each_with_index do |(type, value), index|
         raise PreconditionError, "#{name}: input #{index + 1} must be #{type}" unless type === value
       end
       preconditions.each_with_index do |predicate, index|
-        passed = if parameters
-          invoke_predicate(receiver, predicate, args, parameters)
-        else
-          receiver.instance_exec(*args, &predicate)
+        unless receiver.instance_exec(*args, &predicate)
+          raise PreconditionError, "#{name}: precondition #{index + 1} failed"
         end
-        raise PreconditionError, "#{name}: precondition #{index + 1} failed" unless passed
       end
     end
 
-    def check_after(receiver, name, args, result, parameters = nil)
+    def check_after(receiver, name, args, result)
       if return_type && !(return_type === result)
         raise PostconditionError, "#{name}: result must be #{return_type}"
       end
       postconditions.each_with_index do |predicate, index|
-        passed = if parameters
-          invoke_predicate(receiver, predicate, args, parameters, result)
-        else
-          receiver.instance_exec(*args, result, &predicate)
+        unless receiver.instance_exec(*args, result, &predicate)
+          raise PostconditionError, "#{name}: postcondition #{index + 1} failed"
         end
-        raise PostconditionError, "#{name}: postcondition #{index + 1} failed" unless passed
+      end
+    end
+
+    def check_before_shaped(receiver, name, args, parameters)
+      input_types&.values&.zip(args)&.each_with_index do |(type, value), index|
+        raise PreconditionError, "#{name}: input #{index + 1} must be #{type}" unless type === value
+      end
+      preconditions.each_with_index do |predicate, index|
+        unless invoke_predicate(receiver, predicate, args, parameters)
+          raise PreconditionError, "#{name}: precondition #{index + 1} failed"
+        end
+      end
+    end
+
+    def check_after_shaped(receiver, name, args, result, parameters)
+      if return_type && !(return_type === result)
+        raise PostconditionError, "#{name}: result must be #{return_type}"
+      end
+      postconditions.each_with_index do |predicate, index|
+        unless invoke_predicate(receiver, predicate, args, parameters, result)
+          raise PostconditionError, "#{name}: postcondition #{index + 1} failed"
+        end
       end
     end
 

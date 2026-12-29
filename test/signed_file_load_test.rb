@@ -12,7 +12,8 @@ class SignedFileLoadTest < Minitest::Test
       require "trustmark"
       require "sorbet-runtime"
       require "tmpdir"
-      path = File.join(Dir.tmpdir, "trustmark_signed_file_load.rb")
+require "fileutils"
+      path = File.join(Dir.mktmpdir("trustmark"), "trustmark_signed_file_load.rb")
       File.write(path, <<~SOURCE)
         class SignedFileLoad
           extend Trustmark
