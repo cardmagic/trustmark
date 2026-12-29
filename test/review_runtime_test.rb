@@ -1139,6 +1139,8 @@ class ReviewRuntimeTest < Minitest::Test
     File.write(path, <<~RUBY)
       require "trustmark"
       require "sorbet-runtime"
+      module TrustmarkScopedDecoyTarget
+      end
       class TrustmarkScopedSource
         extend Trustmark
         extend T::Sig
@@ -1150,6 +1152,12 @@ class ReviewRuntimeTest < Minitest::Test
           def ident(a, b) = a + b
         end
         Class.new do
+          def ident(a, b) = a + b
+        end
+        TrustmarkScopedDecoyTarget.class_eval do
+          def ident(a, b) = a + b
+        end
+        Struct.new(:ignored) do
           def ident(a, b) = a + b
         end
         def ident(*args) = 1
@@ -1186,6 +1194,209 @@ class ReviewRuntimeTest < Minitest::Test
       assert_equal 1, klass.new.ident(1)
     ensure
       $trustmark_unsigned_define_method_class = nil
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_signed_contract_accepts_parameter_names_matching_wrapper_locals
+    path = File.join(Dir.tmpdir, "trustmark_parameter_name_collisions.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+      class TrustmarkParamNameBlock
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { params(block: Integer).returns(Integer) }
+        def ident(block) = block
+      end
+      class TrustmarkParamNameCurrent
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { params(current: Integer).returns(Integer) }
+        def ident(current) = current
+      end
+      class TrustmarkParamNameOwner
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { params(owner: Integer).returns(Integer) }
+        def ident(owner) = owner
+      end
+      class TrustmarkParamNameName
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { params(name: Integer).returns(Integer) }
+        def ident(name) = name
+      end
+      class TrustmarkParamNameArgs
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { params(args: Integer).returns(Integer) }
+        def ident(args) = args
+      end
+    RUBY
+    begin
+      load path
+      %i[
+        TrustmarkParamNameBlock TrustmarkParamNameCurrent TrustmarkParamNameOwner
+        TrustmarkParamNameName TrustmarkParamNameArgs
+      ].each do |klass_name|
+        assert_equal 7, Object.const_get(klass_name).new.ident(7), klass_name.to_s
+      end
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_unsigned_redefinition_uses_current_parameters
+    klass = Class.new do
+      extend Trustmark
+      contract do
+      end
+      def ident(left) = left
+    end
+    klass.class_eval { def ident(left, right) = left + right }
+    assert_equal 3, klass.new.ident(1, 2)
+
+    destructured = Class.new do
+      extend Trustmark
+      contract do
+      end
+      def ident(left) = left
+    end
+    error = assert_raises(Trustmark::DeclarationError) do
+      destructured.class_eval { def ident((left, right)) = left }
+    end
+    assert_equal "Trustmark supports required positional parameters only", error.message
+
+    renamed = Class.new do
+      extend Trustmark
+      contract do
+        inputs left: Integer
+      end
+      def ident(left) = left
+    end
+    error = assert_raises(Trustmark::DeclarationError) do
+      renamed.class_eval { def ident(renamed) = renamed }
+    end
+    assert_equal "inputs must match method parameter names and order", error.message
+  end
+
+  def test_sig_types_may_contain_void_call_names
+    path = File.join(Dir.tmpdir, "trustmark_sig_proc_void.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+      class TrustmarkSigProcBlock
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, _callback, result| result == value }
+        end
+        sig { params(value: Integer, callback: T.proc.void).returns(Integer) }
+        def ident(value, callback) = value
+      end
+    RUBY
+    begin
+      load path
+      assert_equal 7, TrustmarkSigProcBlock.new.ident(7, -> {})
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_later_modifier_in_another_class_does_not_block_a_plain_sig
+    path = File.join(Dir.tmpdir, "trustmark_later_modifier_unrelated.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+      class TrustmarkLaterModifierSubject
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        sig { params(value: Integer).returns(Integer) }
+        def ident(value) = value
+      end
+      class TrustmarkLaterUnrelated
+        class << self
+          def overridable(name) = name
+          def override(name) = name
+          def abstract(name) = name
+        end
+        overridable :ident
+        override :ident
+        abstract :ident
+      end
+    RUBY
+    begin
+      load path
+      assert_equal 7, TrustmarkLaterModifierSubject.new.ident(7)
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_class_eval_string_signed_contract_loads
+    path = File.join(Dir.tmpdir, "trustmark_class_eval_signed.rb")
+    File.write(path, <<~RUBY)
+      require "trustmark"
+      require "sorbet-runtime"
+      class TrustmarkClassEvalSigned
+        extend Trustmark
+        extend T::Sig
+        contract do
+          ensures { |value, result| result == value }
+        end
+        class_eval <<~'SOURCE', __FILE__, __LINE__ + 1
+          sig { params(value: Integer).returns(Integer) }
+          def ident(value) = value
+        SOURCE
+      end
+    RUBY
+    begin
+      load path
+      assert_equal 7, TrustmarkClassEvalSigned.new.ident(7)
+    ensure
+      File.delete(path) if File.exist?(path)
+    end
+  end
+
+  def test_source_parameters_follow_method_parameters_order
+    path = File.join(Dir.tmpdir, "trustmark_ordered_parameters.rb")
+    File.write(path, <<~RUBY)
+      class TrustmarkOrderedParameters
+        def ident(first, second = :two, *rest, last, key:, option: 1, **keywords, &block)
+          first
+        end
+      end
+    RUBY
+    begin
+      load path
+      method = TrustmarkOrderedParameters.instance_method(:ident)
+      assert_equal(
+        [
+          [:req, :first], [:opt, :second], [:rest, :rest], [:req, :last],
+          [:keyreq, :key], [:key, :option], [:keyrest, :keywords], [:block, :block]
+        ],
+        Trustmark::SorbetSource.source_parameters(:ident, method)
+      )
+    ensure
       File.delete(path) if File.exist?(path)
     end
   end

@@ -10,9 +10,20 @@ module Trustmark
     module_function
 
     def reject_unpreservable_sig!(sig_proc)
+      path, = sig_proc.source_location
+      unless path && File.file?(path)
+        raise DeclarationError, "Trustmark supports only a plain params/returns Sorbet sig"
+      end
+
       names = sig_call_names(sig_proc)
+      # A signature declared inside an eval string still reports this file as
+      # its source location, but has no literal sig call there. Accept it at
+      # declaration time and let the resolved signature check reject unsupported
+      # modes, matching runtime-only behavior.
+      return if names.nil?
+
       forbidden = [:void, :abstract, :override, :overridable]
-      return if names && (names & forbidden).empty? && names.any?
+      return if (names & forbidden).empty? && names.any?
 
       raise DeclarationError, "Trustmark supports only a plain params/returns Sorbet sig"
     end
@@ -20,7 +31,10 @@ module Trustmark
     def reject_later_modifiers!(owner, name, sig_proc)
       path, line = sig_proc.source_location
       return unless path && File.file?(path)
-      return unless later_modifier?(parsed_source(path).value, name, line)
+
+      root = parsed_source(path).value
+      scope = enclosing_scope(root, line)
+      return unless later_modifier?(scope, name, line)
 
       raise DeclarationError, "Trustmark supports only a plain params/returns Sorbet sig"
     end
@@ -32,15 +46,17 @@ module Trustmark
       node = find_def_after(parsed_source(path).value, name, line)
       return unless node&.parameters
 
+      # Match Method#parameters order so supported shapes validate and wrapper
+      # argument lists always follow Ruby's own binding order.
       parameters = []
       node.parameters.requireds.each { |parameter| parameters << parameter_entry(parameter, :req) }
       node.parameters.optionals.each { |parameter| parameters << parameter_entry(parameter, :opt) }
+      parameters << parameter_entry(node.parameters.rest, :rest) if node.parameters.rest
       node.parameters.posts.each { |parameter| parameters << parameter_entry(parameter, :req) }
       node.parameters.keywords.each do |parameter|
         kind = parameter.is_a?(Prism::OptionalKeywordParameterNode) ? :key : :keyreq
         parameters << parameter_entry(parameter, kind)
       end
-      parameters << parameter_entry(node.parameters.rest, :rest) if node.parameters.rest
       parameters << parameter_entry(node.parameters.keyword_rest, :keyrest) if node.parameters.keyword_rest
       parameters << parameter_entry(node.parameters.block, :block) if node.parameters.block
       parameters
@@ -68,16 +84,25 @@ module Trustmark
       block = find_sig_block(parsed_source(path).value, line)
       return unless block
 
+      body = block.body
+      statements = body.is_a?(Prism::StatementsNode) ? body.body : [body].compact
+      statements.flat_map { |statement| sig_call_chain_names(statement) }
+    end
+
+    # Only the outer chain of sig DSL calls matters (`params(...).returns(...)`).
+    # Calls inside type expressions (for example `T.proc.void`) are type data,
+    # not signature modifiers.
+    def sig_call_chain_names(node)
       names = []
-      collect_calls(block.body, names)
+      while node.is_a?(Prism::CallNode)
+        names << node.name
+        node = node.receiver
+      end
       names
     end
 
-    def collect_calls(node, names)
-      return unless node
-
-      names << node.name if node.is_a?(Prism::CallNode)
-      node.compact_child_nodes.each { |child| collect_calls(child, names) }
+    def enclosing_scope(root, line)
+      containing_scopes(root, line).reverse.find { |scope| scope_node?(scope) } || root
     end
 
     def later_modifier?(node, name, line)
@@ -86,7 +111,11 @@ module Trustmark
         argument = node.arguments&.arguments&.first
         return true if argument.is_a?(Prism::SymbolNode) && argument.unescaped.to_sym == name
       end
-      node.compact_child_nodes.any? { |child| later_modifier?(child, name, line) }
+      node.compact_child_nodes.any? do |child|
+        next false if scope_node?(child) || child.is_a?(Prism::DefNode) || child.is_a?(Prism::BlockNode)
+
+        later_modifier?(child, name, line)
+      end
     end
 
     def find_sig_block(node, line)
@@ -137,7 +166,7 @@ module Trustmark
       end
       node.compact_child_nodes.each do |child|
         next if scope_node?(child)
-        next if constructor_block?(child)
+        next if foreign_block_call?(child)
 
         found = find_def_in_body(child, name, line)
         return found if found
@@ -145,12 +174,17 @@ module Trustmark
       nil
     end
 
-    def constructor_block?(node)
-      return false unless node.is_a?(Prism::CallNode) && node.name == :new
-      return false unless node.receiver.is_a?(Prism::ConstantReadNode)
-      return false unless %i[Class Module].include?(node.receiver.name)
+    # Calls with an explicit receiver or constructor calls execute their blocks
+    # in another class/module body (class_eval, module_eval, Class.new, and
+    # similar). Definitions inside those blocks belong to that body, not to the
+    # class body being searched.
+    def foreign_block_call?(node)
+      return false unless node.is_a?(Prism::CallNode) && node.block
 
-      !node.block.nil?
+      return true if node.name == :new
+      return true unless node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)
+
+      false
     end
 
     def parsed_source(path)

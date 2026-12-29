@@ -407,17 +407,14 @@ module Trustmark
 
           hidden = Module.new
           names = state[:parameters].filter_map { |kind, parameter| parameter if kind == :req }
-          if names.all? { |parameter| parameter && parameter.to_s.match?(PARAMETER_NAME) }
-            header = (names + ["&block"]).join(", ")
-            list = names.empty? ? "[]" : "[#{names.join(", ")}]"
-            wrapper = eval("proc { |#{header}| current = Trustmark::Internal.callable_implementation(owner, #{name.inspect}); Trustmark::Internal.run_contract(self, owner, #{name.inspect}, #{list}, block) { current.bind_call(self, *#{list}, &block) } }", binding, __FILE__, __LINE__)
-            hidden.define_method(name, wrapper)
-          else
-            hidden.define_method(name) do |*args, &block|
-              current = Trustmark::Internal.callable_implementation(owner, name)
-              Trustmark::Internal.run_contract(self, owner, name, args, block) { current.bind_call(self, *args, &block) }
-            end
-          end
+          header, locals, block_name, owner_name = wrapper_header(names)
+          args = locals.empty? ? "[]" : "[#{locals.join(", ")}]"
+          call = "Trustmark::Internal.run_contract(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}) { Trustmark::Internal.callable_implementation(#{owner_name}, #{name.inspect}).bind_call(self, *#{args}, &#{block_name}) }"
+          source = "proc { |#{header}| #{call} }"
+          wrapper_binding = binding
+          wrapper_binding.local_variable_set(owner_name.to_sym, owner)
+          wrapper = eval(source, wrapper_binding, SOURCE, 1)
+          hidden.define_method(name, wrapper)
           SorbetAdapter.wrap_method(hidden, signature, hidden.instance_method(name))
           state[:validator] = hidden.instance_method(name)
         ensure
@@ -631,8 +628,7 @@ module Trustmark
 
     def method_parameters(owner, name, current, sig_proc, signed)
       unless signed
-        implementation = owner_implementation(owner, name)
-        return normalize_parameters(implementation.parameters)
+        return normalize_parameters(current.parameters)
       end
 
       stored = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
@@ -813,26 +809,6 @@ module Trustmark
       end
     end
 
-    def install_visibility_hooks(owner)
-      return if owner.instance_variable_get(:@trustmark_visibility_hooks)
-
-      owner.instance_variable_set(:@trustmark_visibility_hooks, true)
-      hooks = Module.new
-      TrustmarkNative.install_visibility_hooks(hooks)
-      owner.singleton_class.prepend(hooks)
-      owner.instance_variable_set(:@trustmark_visibility_hook_module, hooks)
-    end
-
-    def uninstall_visibility_hooks(owner)
-      hooks = owner.instance_variable_get(:@trustmark_visibility_hook_module)
-      return unless hooks
-
-      %i[private protected public module_function].each do |name|
-        hooks.send(:remove_method, name) if hooks.private_method_defined?(name) || hooks.method_defined?(name)
-      end
-      owner.instance_variable_set(:@trustmark_visibility_hooks, false)
-    end
-
     def remirror_named(owner, names)
       names.flatten.each do |name|
         name = name.to_sym
@@ -880,7 +856,7 @@ module Trustmark
       :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
       :sync_visibility_query, :sync_contracted_visibility_now, :owner_visibility, :invalidate_prepend, :user_prepended?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :wrap_named_module_functions,
-      :sync_contracted_visibility, :install_visibility_hooks, :uninstall_visibility_hooks,
+      :sync_contracted_visibility,
       :remirror_named
     )
   end

@@ -29,7 +29,9 @@
 - Signed and unsigned contracts reject destructured, argument-forwarding, and
   `**nil` parameter shapes with the documented `Trustmark::DeclarationError`
   instead of raising `NoMethodError`, and signed parameter source recovery stays
-  within the enclosing class or module body.
+  within the enclosing class or module body. Sorbet signatures whose type
+  expressions contain calls such as `T.proc.void`, and signed definitions inside
+  `class_eval` or `module_eval` strings, load as plain signed contracts.
 
 ## 0.2.0
 
