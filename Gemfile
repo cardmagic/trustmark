@@ -1,4 +1,5 @@
 source "https://rubygems.org"
-gemspec
+gemspec name: "trustmark"
+gemspec name: "trustmark-runtime"
 gem "rake", "~> 13.0"
 gem "minitest", ">= 5", "< 7"

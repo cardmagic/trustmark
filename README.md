@@ -11,7 +11,7 @@ method promises immediately above the method, alongside RBS-inline or Sorbet
 annotations. The same declaration can be enforced at runtime and, for a
 deliberately restricted subset, checked without executing the Ruby program.
 
-**Experimental v0.1.0.** The verifier is not a general-purpose Ruby
+**Experimental.** The verifier is not a general-purpose Ruby
 verifier. It proves supported integer expressions under explicit assumptions;
 Ruby methods outside the subset are runtime-checked only, never reported proved.
 
@@ -19,8 +19,8 @@ Ruby methods outside the subset are runtime-checked only, never reported proved.
 
 Coding agents tend to overfit to the example tests they can see and can break
 invariants nobody wrote down. A contract is a mechanical check at the method
-boundary: a failed precondition or postcondition raises on that call, in tests
-or at runtime. Writing code is cheap and review is expensive, so reviewers can
+boundary: when checks are enabled, a failed precondition or postcondition
+raises on that call, in tests or at runtime. Writing code is cheap and review is expensive, so reviewers can
 focus on what must always be true instead of reading every line.
 
 It pays off for billing, quotas, ledgers and counters; state machines;
@@ -72,11 +72,66 @@ To try the current source instead:
 git clone https://github.com/cardmagic/trustmark.git
 cd trustmark
 bundle install
+gem build trustmark-runtime.gemspec
 gem build trustmark.gemspec
-gem install --local trustmark-0.1.0.gem
+gem install --local trustmark-runtime-0.2.0.gem trustmark-0.2.0.gem
 ```
 
-Ruby 3.3+ and Prism 1.8+ are required. Install the external solver only for verification (`brew install z3` on macOS; `sudo apt-get install z3` on Debian/Ubuntu). Runtime contracts do not run the solver.
+Ruby 3.3+ is required. The full gem depends on `trustmark-runtime` and Prism
+1.8+; install Z3 separately only for verification (`brew install z3` on macOS;
+`sudo apt-get install z3` on Debian/Ubuntu).
+
+### Runtime-only library and Rails usage
+
+The `trustmark-runtime` gem has **zero gem dependencies**. It provides the
+same `extend Trustmark` declaration DSL, but checks are disabled by default.
+No contract block is evaluated, no method is wrapped, and neither Prism nor
+Z3 is loaded. This is appropriate for a library whose consumers should not
+pay for contracts on every call.
+
+```ruby
+# Gemfile (application)
+gem "trustmark-runtime"
+gem "trustmark", group: [:development, :test], require: false
+```
+
+```ruby
+# config/application.rb, before Bundler.require(*Rails.groups) and before
+# loading any contracted classes (including library dependencies).
+require "trustmark-runtime"
+Trustmark.enable! if Rails.env.development? || Rails.env.test?
+```
+
+```ruby
+# In the library or application's source
+require "trustmark-runtime"
+
+class SeatCredits
+  extend Trustmark
+
+  contract do
+    requires { |remaining, used| remaining >= used && used >= 0 }
+    ensures { |remaining, used, result| result == remaining - used }
+  end
+  def consume(remaining, used)
+    remaining - used
+  end
+end
+```
+
+A gem can use `spec.add_dependency "trustmark-runtime"` and declare its proof
+tool as a development dependency. Applications opt into checks before loading
+contracted classes (`Trustmark.enable!`); `Trustmark.disable!` selects inert
+mode for subsequent class extensions. These switches do not retrofit or
+remove wrappers on already-loaded classes. `SeatCredits.trustmark_enabled?`
+reports the class's selected mode. The full `require "trustmark"` entrypoint
+continues to enable checks by default for existing users, unless the
+application has explicitly chosen a mode.
+
+Disabled mode is not a security boundary. Do not replace authorization,
+database constraints, or essential input validation with optional contracts.
+CI should run checked-mode tests and the exact proof inventory separately.
+Z3 proves the same source declarations regardless of the runtime mode.
 
 ## Runtime example
 
@@ -176,3 +231,16 @@ gem build trustmark.gemspec
 ```
 
 MIT licensed. See [release notes](CHANGELOG.md) and [security policy](SECURITY.md).
+
+### Releasing the pair
+
+The version tag builds and tests both gems. The release workflow checks their
+exact filenames, versions and dependency relationship, publishes the runtime
+first, and publishes the full gem only after runtime succeeds. Re-run failed
+jobs rather than re-publishing a runtime that already succeeded.
+
+Before the first runtime release, register a separate [pending trusted
+publisher](https://guides.rubygems.org/trusted-publishing/adding-a-publisher/)
+for `trustmark-runtime` using owner `cardmagic`, repository `trustmark`,
+workflow `publish.yml` and environment `rubygems-release`. Keep the existing
+publisher for `trustmark` unchanged. Do not tag until both publishers are ready.
