@@ -1331,17 +1331,15 @@ class ReviewRuntimeTest < Minitest::Test
     end
   end
 
-  def collected_anonymous_contracted_classes(count)
-    classes = build_anonymous_contracted_classes(count)
-    refs = classes.map { |klass| WeakRef.new(klass) }
-    classes = nil
-    8.times { GC.start }
-    refs.count { |ref| !ref.weakref_alive? }
+  def weak_anonymous_contracted_classes(count)
+    build_anonymous_contracted_classes(count).map { |klass| WeakRef.new(klass) }
   end
 
   def test_unsigned_anonymous_contracted_class_can_be_garbage_collected
-    collected = nil
-    Thread.new { collected = collected_anonymous_contracted_classes(40) }.join
+    refs = nil
+    Thread.new { refs = weak_anonymous_contracted_classes(40) }.join
+    8.times { GC.start(full_mark: true, immediate_sweep: true) }
+    collected = refs.count { |ref| !ref.weakref_alive? }
     assert_operator collected, :>=, 30
   end
 
