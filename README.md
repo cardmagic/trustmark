@@ -128,8 +128,19 @@ reports the class's selected mode. The full `require "trustmark"` entrypoint
 continues to enable checks by default for existing users, unless the
 application has explicitly chosen a mode.
 
-Disabled mode is not a security boundary. Do not replace authorization,
-database constraints, or essential input validation with optional contracts.
+**A proof is conditional on its preconditions.** A verified method satisfies
+its `ensures` clauses only for inputs satisfying its declared types and
+`requires` clauses, under the supported mathematical model. A proof does
+not establish that every production caller obeys those assumptions. In
+disabled mode neither the input types nor `requires` or `ensures` are enforced.
+
+Disabled mode is not a security boundary. Keep authorization, billing limits,
+validation of external inputs, and database constraints enforced in production
+with ordinary Ruby guards and database constraints. Use optional contracts for
+algorithmic invariants and regression detection; enable runtime checks in
+production too when their assurance justifies the cost. Never depend on an
+optional contract as the only guard for a production-critical invariant.
+
 CI should run checked-mode tests and the exact proof inventory separately.
 Z3 proves the same source declarations regardless of the runtime mode.
 
