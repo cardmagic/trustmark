@@ -628,7 +628,7 @@ class VerifierIntegerExtensionsTest < Minitest::Test
           def f(x) = x + TOP_MAX
         end
       RUBY
-      toplevel_blocked_by_include: <<~RUBY
+      toplevel_blocked_by_include: <<~RUBY,
         TOP_MAX = 10
         class Includer
           include SomeMixin
@@ -640,6 +640,299 @@ class VerifierIntegerExtensionsTest < Minitest::Test
             pure
           end
           def f(x) = x + TOP_MAX
+        end
+      RUBY
+      nested_class_shadows_outer_constant: <<~RUBY,
+        X = 1
+        class Foo
+          class X; end
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      nested_module_shadows_outer_constant: <<~RUBY,
+        X = 1
+        class Foo
+          module X; end
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      conditional_class_body_write: <<~RUBY,
+        X = 2
+        if false
+          class Foo
+            X = 1
+          end
+        end
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      conditional_class_only_write: <<~RUBY,
+        if false
+          class Foo
+            X = 1
+          end
+        end
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      compact_path_inside_module_redefines: <<~RUBY,
+        module O
+          class Foo
+            X = 1
+            extend Trustmark
+            contract do
+              inputs a: Integer
+              returns Integer
+              ensures { |a, r| r == a + 1 }
+              pure
+            end
+            def f(a) = a + X
+          end
+        end
+        module Q
+          class O::Foo
+            X = 2
+          end
+        end
+      RUBY
+      compact_path_inside_module_reads_toplevel: <<~RUBY,
+        X = 1
+        module Q
+          class O::Foo
+            extend Trustmark
+            contract do
+              inputs a: Integer
+              returns Integer
+              ensures { |a, r| r == a + 1 }
+              pure
+            end
+            def f(a) = a + X
+          end
+        end
+      RUBY
+      compact_path_inside_module_sets_superclass: <<~RUBY,
+        X = 1
+        module Q
+          class O::Foo < Base
+          end
+        end
+        class O::Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      class_new_hidden_superclass: <<~RUBY,
+        X = 1
+        Foo = Class.new(Base)
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      class_alias_hidden_constant: <<~RUBY,
+        X = 1
+        Foo = Bar
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      class_alias_mutates_constant: <<~RUBY,
+        class Foo
+          X = 1
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Bar = Foo
+        class Bar
+          X = 2
+        end
+      RUBY
+      object_redefines_toplevel_constant: <<~RUBY,
+        X = 1
+        class Object
+          X = 2
+        end
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      object_prepend_invalidates_toplevel: <<~RUBY,
+        X = 1
+        class Object
+          prepend M
+        end
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      send_const_set: <<~RUBY,
+        class Foo
+          X = 1
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Foo.send(:const_set, :X, 2)
+      RUBY
+      send_remove_const: <<~RUBY,
+        class Foo
+          X = 1
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Foo.send(:remove_const, :X)
+      RUBY
+      send_include: <<~RUBY,
+        X = 1
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Foo.send(:include, M)
+      RUBY
+      class_eval_include: <<~RUBY,
+        X = 1
+        class Foo
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Foo.class_eval { include M }
+      RUBY
+      autoload_constant: <<~RUBY,
+        X = 1
+        class Foo
+          autoload :X, "other_file"
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      comparable_redefinition: <<~RUBY,
+        module Comparable
+          def clamp(_a, _b) = 0
+        end
+        class Foo
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r.between?(1, 10) }
+            pure
+          end
+          def f(x) = x.clamp(1, 10)
+        end
+      RUBY
+      numeric_redefinition: <<~RUBY
+        class Numeric
+          def positive? = false
+        end
+        class Foo
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            requires { |x| x.positive? }
+            ensures { |_x, r| r > 0 }
+            pure
+          end
+          def f(x) = x
         end
       RUBY
     }
