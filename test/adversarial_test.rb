@@ -31,7 +31,7 @@ class AdversarialTest < Minitest::Test
   end
 
   def test_unsupported_ruby_cannot_be_mislabeled_proved
-    expressions = ["x / 1", "x % 2", "x ** 2", "x.to_f", "x + 1.0", "x & 1",
+    expressions = ["x.divmod(2)", "x.fdiv(2)", "x.remainder(2)", "x.clamp(0..10)", "x ** 2", "x.to_f", "x + 1.0", "x & 1",
       "x&.+(1)", "x + *[1]", "x + 1 if x > 0", "return x + 1", "x += 1",
       "begin; x + 1; rescue; x; end", "x + 1; ensure; x", "@x + 1", "x + other()",
       "Integer(x)", "(1..x).sum", "yield x", "x ? 1 : 2", "nil", "1r", "1i"]
