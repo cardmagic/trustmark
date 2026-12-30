@@ -7,10 +7,12 @@ module Trustmark
     PROTECTED_DEFINED = Module.instance_method(:protected_method_defined?)
     PUBLIC_DEFINED = Module.instance_method(:public_method_defined?)
     MODULE_LT = Module.instance_method(:<)
-    MODULE_LE = Module.instance_method(:<=)
+    MODULE_ANCESTORS = Module.instance_method(:ancestors)
+    EMPTY_ANCESTORS = [].freeze
+    CVAR_STAT_AVAILABLE = defined?(RubyVM) && RubyVM.respond_to?(:stat) && RubyVM.stat.key?(:global_cvar_state)
     SOURCE = Trustmark.const_get(:SOURCE)
     PARAMETER_NAME = Trustmark.const_get(:SAFE_PARAMETER_NAME)
-    @invariant_owners = ObjectSpace::WeakMap.new
+    @invariant_generation = 0
 
     def attach(owner)
       owner.instance_variable_set(:@trustmark_contracts, owner.instance_variable_get(:@trustmark_contracts) || {})
@@ -476,17 +478,42 @@ module Trustmark
     end
 
     def register_invariant_owner(owner)
-      @invariant_owners[owner] = true
+      @invariant_generation += 1
       rewrap_for_invariants(owner)
     end
 
-    def owner_has_invariants?(owner)
-      return false if @invariant_owners.size.zero?
+    def own_invariants?(owner)
+      invariants = owner.instance_variable_get(:@trustmark_invariants)
+      !invariants.nil? && !invariants.empty?
+    end
 
-      @invariant_owners.each_key do |ancestor|
-        return true if MODULE_LE.bind_call(owner, ancestor)
-      end
-      false
+    def ancestor_invariant_owners(owner)
+      gen = @invariant_generation
+      return EMPTY_ANCESTORS if gen.zero?
+
+      cvar = CVAR_STAT_AVAILABLE ? RubyVM.stat(:global_cvar_state) : 0
+      return owner.instance_variable_get(:@trustmark_ancestor_invariants) if cached_invariants_valid?(owner, gen, cvar)
+
+      found = MODULE_ANCESTORS.bind_call(owner).select { |ancestor| own_invariants?(ancestor) }.freeze
+      cache_ancestor_invariants(owner, found, gen, cvar)
+      found
+    end
+
+    def cached_invariants_valid?(owner, gen, cvar)
+      owner.instance_variable_get(:@trustmark_invariant_gen) == gen &&
+        owner.instance_variable_get(:@trustmark_cvar_state) == cvar
+    end
+
+    def cache_ancestor_invariants(owner, found, gen, cvar)
+      return if owner.frozen?
+
+      owner.instance_variable_set(:@trustmark_ancestor_invariants, found)
+      owner.instance_variable_set(:@trustmark_invariant_gen, gen)
+      owner.instance_variable_set(:@trustmark_cvar_state, cvar)
+    end
+
+    def owner_has_invariants?(owner)
+      !ancestor_invariant_owners(owner).empty?
     end
 
     def stateful_wrapper_needed?(owner, definition)
@@ -501,21 +528,22 @@ module Trustmark
     end
 
     def on_module_hook(args, mod)
-      return unless args.length == 1 && args.first.is_a?(Module)
+      return unless args.length == 1 && Module === args.first
 
       on_ancestors_changed(args.first, [mod])
     end
 
     def on_extended_hook(args, mod)
-      return unless args.length == 1 && args.first.is_a?(Module)
+      return unless args.length == 1 && Module === args.first
 
       on_ancestors_changed(args.first.singleton_class, [mod])
     end
 
     def on_ancestors_changed(owner, modules)
-      return if @invariant_owners.size.zero?
-      return unless modules.any? { |mod| mod.is_a?(Module) && owner_has_invariants?(mod) }
+      return if @invariant_generation.zero?
+      return unless modules.any? { |mod| Module === mod && owner_has_invariants?(mod) }
 
+      @invariant_generation += 1
       rewrap_for_invariants(owner)
     end
 
@@ -584,11 +612,7 @@ module Trustmark
     end
 
     def record_invariant_owner(recorded, owner, name)
-      return if @invariant_owners.size.zero?
-
-      @invariant_owners.each_key do |ancestor|
-        next unless MODULE_LE.bind_call(owner, ancestor)
-
+      ancestor_invariant_owners(owner).each do |ancestor|
         existing = recorded.find { |entry_owner, _| entry_owner.equal?(ancestor) }
         next existing[1] = name if existing
 
@@ -1123,7 +1147,8 @@ module Trustmark
       :module_function_entry?, :remember_module_function, :module_function_signature,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
       :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper,
-      :register_invariant_owner, :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants,
+      :register_invariant_owner, :own_invariants?, :ancestor_invariant_owners, :cached_invariants_valid?,
+      :cache_ancestor_invariants, :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants,
       :on_module_hook, :on_extended_hook, :on_ancestors_changed,
       :rewrap_for_invariants, :rewrap_owner_contracts, :run_stateful_contract, :invoke_stale,
       :run_before_hooks, :record_invariant_owner, :check_recorded_invariants, :decrement_active

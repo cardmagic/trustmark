@@ -914,6 +914,43 @@ class StatefulContractsTest < Minitest::Test
     assert_equal 1, obj.set(1)
     unmarked_super.include(plain_intermediate)
     assert_raises(Trustmark::InvariantError) { obj.set(-1) }
+
+    # Extending a BasicObject with a Trustmark module must not call is_a?
+    plain_tm_mod = Module.new do
+      extend Trustmark
+    end
+    basic_obj = BasicObject.new
+    Kernel.instance_method(:extend).bind_call(basic_obj, plain_tm_mod)
+    Kernel.instance_method(:extend).bind_call(basic_obj, inv_mod)
+
+    # Nearest-ancestor invariant runs before parent invariant when both fail
+    order = []
+    parent_order = Class.new do
+      extend Trustmark
+      invariant do
+        check do
+          order << :parent
+          @v >= 0
+        end
+      end
+      def initialize = (@v = 0)
+    end
+    child_order = Class.new(parent_order) do
+      extend Trustmark
+      invariant do
+        check do
+          order << :child
+          @v >= 0
+        end
+      end
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def set(x) = (@v = x)
+    end
+    assert_raises(Trustmark::InvariantError) { child_order.new.set(-1) }
+    assert_equal [:child], order
   end
 
   def test_cross_fiber_nested_call_checks_invariant_independently

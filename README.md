@@ -238,10 +238,13 @@ end
 with `--expect`) and are not evaluated at all when the scope is disabled.
 Declare `invariant` blocks before aliasing contracted methods so aliases
 include the invariant check; module `invariant` blocks apply to instance
-methods rather than `module_function` singleton copies. Reentrant invariant
-deferral is tracked per fiber, so calling a contracted method on `self` from
-inside another fiber (such as `Enumerator#next`) is checked as an outermost
-call.
+methods rather than `module_function` singleton copies. Plain (non-stateful)
+subclass contracts are not automatically rewrapped if an unmarked superclass
+later includes an unmarked module that already includes an invariant module;
+perform such includes before defining subclass contracts or use a stateful
+contract. Reentrant invariant deferral is tracked per fiber, so calling a
+contracted method on `self` from inside another fiber (such as
+`Enumerator#next`) is checked as an outermost call.
 
 ## Sorbet
 
