@@ -60,8 +60,8 @@ class VerifierTest < Minitest::Test
     assert_equal :unsupported, check(body: "1.0").status
   end
 
-  def test_division_and_calls_rejected
-    assert_equal :unsupported, check(body: "x / 2").status
+  def test_unsupported_operators_and_calls_rejected
+    assert_equal :unsupported, check(body: "x ** 2").status
     assert_equal :unsupported, check(body: "File.read('secret')").status
     assert_equal :unsupported, check(body: "@state").status
     assert_equal :unsupported, check(body: "x; x+1").status

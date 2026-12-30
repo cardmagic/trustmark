@@ -138,3 +138,46 @@ contract (mutually exclusive with `pure`) allows runtime contracts and
 `trustmark verify` checks the exact `--expect` proof inventory. A file whose
 only contracts are `runtime_only` still fails `trustmark verify` with no
 verifiable contracts.
+
+## Expanded Integer expression subset
+
+The static verifier additionally supports the following pure Integer constructs
+within `QF_NIA`, all checked fail-closed:
+
+- **Integer division (`/`) and modulo (`%`)**: Translated to SMT-LIB `div` and
+  `mod` with a mandatory side obligation proving `divisor > 0` under the
+  current branch (`if`/`elsif`/`else`) and short-circuit (`&&`/`||`) path
+  conditions. Restricting divisors to strictly positive integers prevents
+  `ZeroDivisionError` and guarantees exact equivalence between Ruby floor
+  division/modulo and SMT-LIB Euclidean `div`/`mod` for negative, zero, and
+  positive dividends. Side obligations are enforced for `requires`, method
+  bodies, and `ensures`.
+- **`elsif` chains**: Arbitrary `if ... elsif ... else ... end` expressions
+  terminating in an explicit `else` with matching branch sorts.
+- **Immutable local bindings (`let`)**: Zero or more single-assignment
+  `name = expr` statements preceding the final expression in a statement block,
+  translated to SMT-LIB `let`. Reassigning parameters or outer/earlier locals,
+  compound assignments (`+=`), and expression-level assignments are rejected.
+- **Pure Integer methods**: `.zero?`, `.positive?`, `.negative?`, `.abs`,
+  `.between?(lo, hi)`, and `.clamp(lo, hi)`. Two-argument `.clamp(lo, hi)`
+  adds a mandatory side obligation proving `lo <= hi` (matching Ruby's
+  `ArgumentError` when `min > max`); Range arguments are unsupported.
+- **Lexical Integer literal constants**: Bare constant reads resolving to a
+  unique binding of that constant name in the file (a single direct-body
+  Integer literal assignment inside the exact same non-root class or module
+  body, with no compact `class A::B` path, no other constant, class, or module
+  declaration of the same name, and no rebinding of any segment in its scope
+  path). Top-level (`Object`) and outer-scope constants are not resolved so
+  built-in nested classes and external ancestors can never shadow them. Fails
+  closed on redefinition, conditional writes, non-literal expressions, path
+  writes (`A::X = ...`), `const_set` / `remove_const` / `autoload`, any `send`
+  / `__send__` / `public_send` / `eval` / `class_eval` / `module_eval` /
+  `instance_eval`, symbols, strings, aliases, or method lookups naming those
+  operations (including `to_sym`, `intern`, `to_proc`, `method` /
+  `public_method` / `instance_method` / `public_instance_method`, and dynamic
+  `alias`/`alias_method`), and `const_missing`. As with method redefinitions,
+  this static scan does not promise detection of arbitrary indirect
+  metaprogramming (such as invoking a computed method name via
+  `Enumerable#inject` or cross-file constant mutation). `Numeric` and
+  `Comparable` redefinitions are also rejected alongside `Integer` and
+  `Trustmark`.
