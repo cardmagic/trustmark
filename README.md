@@ -254,6 +254,10 @@ The AST translator, solver protocol, Ruby dispatch and Z3 remain in the trust
 boundary. The solver deadline proof establishes the integer budget, not OS
 scheduling guarantees.
 
+## Contributing
+
+Open a pull request against `main`. The required checks, what `oracle-guard` protects, and the maintainer override are described in [the contribution workflow](docs/workflow.md). CODEOWNERS stays advisory.
+
 ## Development
 
 Ruby 3.3+ and Prism 1.8+; CI tests Ruby 3.3, 3.4, 4.0 and 4.1. Z3 is required for verifier integration and self-verification tests.
