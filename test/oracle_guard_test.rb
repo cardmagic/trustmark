@@ -491,6 +491,39 @@ class OracleGuardTest < Minitest::Test
     assert_flagged guard_change("test/adversarial_test.rb", source), /__END__|adversarial_test/
   end
 
+  def test_kernel_exit_before_adversarial_class_fails
+    source = "Kernel.exit\n#{BASE_FILES.fetch("test/adversarial_test.rb")}"
+    assert_flagged guard_change("test/adversarial_test.rb", source), /early exit|adversarial_test/
+  end
+
+  def test_process_exit_before_adversarial_class_fails
+    source = "Process.exit\n#{BASE_FILES.fetch("test/adversarial_test.rb")}"
+    assert_flagged guard_change("test/adversarial_test.rb", source), /early exit|adversarial_test/
+  end
+
+  def test_return_in_top_level_else_branch_fails
+    source = "if false\nelse\n  return\nend\n#{BASE_FILES.fetch("test/adversarial_test.rb")}"
+    assert_flagged guard_change("test/adversarial_test.rb", source), /early exit|adversarial_test/
+  end
+
+  def test_trailing_return_moved_to_top_fails
+    with_repo do |dir|
+      original = BASE_FILES.fetch("test/adversarial_test.rb")
+      write(dir, "test/adversarial_test.rb", "#{original}return\n")
+      commit(dir, "add trailing return")
+      git(dir, "branch", "-f", "main", "HEAD")
+      write(dir, "test/adversarial_test.rb", "return\n#{original}")
+      commit(dir, "move return before the test class")
+      assert_flagged run_guard(dir), /early exit|adversarial_test/
+    end
+  end
+
+  def test_exit_inside_method_or_block_passes
+    source = BASE_FILES.fetch("test/adversarial_test.rb").sub("true\n", "exit\n").sub("class AdversarialTest\n", "at_exit { exit }\nclass AdversarialTest\n")
+    result = guard_change("test/adversarial_test.rb", source)
+    assert result[:status], result[:output]
+  end
+
   def test_return_inside_method_passes
     source = BASE_FILES.fetch("test/adversarial_test.rb").sub("true\n", "return true\n")
     result = guard_change("test/adversarial_test.rb", source)

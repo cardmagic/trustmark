@@ -327,12 +327,11 @@ module OracleGuard
   def early_exit_findings(base_rev, head_rev)
     findings = []
     protected_ruby_files(head_rev).each do |path|
-      before = file_exists?(base_rev, path) ? early_exits(file_at(base_rev, path)) : []
-      after = early_exits(file_at(head_rev, path))
-      added = after.size - before.size
-      next unless added.positive?
-
-      findings << Finding.new(kind: "exit", detail: "added #{added} file-level early exit(s) in #{path}")
+      before = file_exists?(base_rev, path) ? early_exit_keys(file_at(base_rev, path)) : Hash.new(0)
+      after = early_exit_keys(file_at(head_rev, path))
+      missing_counts(after, before).each do |key, count|
+        findings << Finding.new(kind: "exit", detail: "added or moved file-level early exit in #{path}: #{key} (#{count})")
+      end
     end
 
     protected_ruby_files(base_rev).each do |path|
@@ -354,26 +353,92 @@ module OracleGuard
     end
   end
 
+  def early_exit_keys(source)
+    counts = Hash.new(0)
+    early_exits(source).each { |entry| counts[entry] += 1 }
+    counts
+  end
+
   def early_exits(source)
     sexp = Ripper.sexp(source)
     return [] unless sexp
 
-    Array(sexp[1]).select { |statement| early_exit_statement?(statement) }
+    oracle_lines = []
+    collect_oracle_lines(sexp, oracle_lines)
+    exits = []
+    collect_early_exits(sexp, false, exits)
+    lines = file_level_exit_lines(source)
+    exits.each_with_index.map do |node, index|
+      line = node_line(node) || lines[index] || 1
+      before = oracle_lines.count { |oracle_line| oracle_line < line }
+      "#{normalize_sexp(node)} before #{before} oracle(s)"
+    end
   end
 
-  def early_exit_statement?(node)
-    return false unless node.is_a?(Array)
+  def file_level_exit_lines(source)
+    stack = []
+    lines = []
+    Ripper.lex(source).each do |(lineno, _), event, token|
+      if event == :on_kw && %w[class module def begin if unless case while until for do].include?(token)
+        stack << token
+      elsif event == :on_kw && token == "end"
+        stack.pop
+      elsif event == :on_lbrace
+        stack << "brace"
+      elsif event == :on_rbrace
+        stack.pop if stack.last == "brace"
+      end
+
+      next if stack.any? { |frame| %w[def do brace].include?(frame) }
+      next unless (event == :on_kw && token == "return") || (%w[exit exit! abort].include?(token) && %i[on_ident on_kw].include?(event))
+
+      lines << lineno
+    end
+    lines
+  end
+
+  def collect_early_exits(node, inside_scope, exits)
+    return unless node.is_a?(Array)
 
     case node[0]
+    when :def, :defs, :do_block, :brace_block, :lambda
+      return
     when :return, :return0
-      true
-    when :if_mod, :unless_mod
-      early_exit_statement?(node[2])
-    when :if, :unless
-      Array(node[2]).any? { |statement| early_exit_statement?(statement) }
-    else
-      %w[exit exit! abort].include?(call_name(node))
+      exits << node unless inside_scope
+      return
     end
+
+    if !inside_scope && %w[exit exit! abort].include?(exit_call_name(node))
+      exits << node
+      return
+    end
+
+    node.each { |child| collect_early_exits(child, inside_scope, exits) if child.is_a?(Array) }
+  end
+
+  def exit_call_name(node)
+    return unless node.is_a?(Array)
+
+    case node[0]
+    when :method_add_arg, :method_add_block
+      exit_call_name(node[1])
+    when :call, :command_call
+      ident_name(node[3])
+    when :fcall, :vcall, :command
+      ident_name(node[1])
+    end
+  end
+
+  def collect_oracle_lines(node, lines)
+    return unless node.is_a?(Array)
+
+    case node[0]
+    when :class, :module, :def, :defs
+      lines << (node_line(node) || 1)
+    when :method_add_block
+      lines << (node_line(node) || 1) if call_name(node) == "contract"
+    end
+    node.each { |child| collect_oracle_lines(child, lines) if child.is_a?(Array) }
   end
 
   def end_marker_line(source)
