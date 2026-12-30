@@ -69,6 +69,7 @@ module OracleGuard
     findings.concat(contract_findings(base_rev, head_rev))
     findings.concat(rakefile_findings(base_rev, head_rev))
     findings.concat(disable_findings(base_rev, head_rev))
+    findings.concat(early_exit_findings(base_rev, head_rev))
     findings.concat(expect_findings(base_rev, head_rev))
     findings.concat(result_findings(base_rev, head_rev))
     findings.concat(property_findings(base_rev, head_rev))
@@ -321,6 +322,62 @@ module OracleGuard
     return [] if file_exists?(head_rev, "Rakefile") && file_at(base_rev, "Rakefile") == file_at(head_rev, "Rakefile")
 
     [Finding.new(kind: "rakefile", detail: "changed Rakefile; any Rakefile change requires the override")]
+  end
+
+  def early_exit_findings(base_rev, head_rev)
+    findings = []
+    protected_ruby_files(head_rev).each do |path|
+      before = file_exists?(base_rev, path) ? early_exits(file_at(base_rev, path)) : []
+      after = early_exits(file_at(head_rev, path))
+      added = after.size - before.size
+      next unless added.positive?
+
+      findings << Finding.new(kind: "exit", detail: "added #{added} file-level early exit(s) in #{path}")
+    end
+
+    protected_ruby_files(base_rev).each do |path|
+      next unless file_exists?(head_rev, path)
+
+      before_line = end_marker_line(file_at(base_rev, path))
+      after_line = end_marker_line(file_at(head_rev, path))
+      next unless after_line
+      next if before_line && after_line >= before_line
+
+      findings << Finding.new(kind: "exit", detail: "added __END__ above existing code in #{path}")
+    end
+    findings
+  end
+
+  def protected_ruby_files(rev)
+    guarded_files(rev).select do |path|
+      path == "Rakefile" || (path.end_with?(".rb") && %w[lib/ test/ examples/].any? { |root| path.start_with?(root) })
+    end
+  end
+
+  def early_exits(source)
+    sexp = Ripper.sexp(source)
+    return [] unless sexp
+
+    Array(sexp[1]).select { |statement| early_exit_statement?(statement) }
+  end
+
+  def early_exit_statement?(node)
+    return false unless node.is_a?(Array)
+
+    case node[0]
+    when :return, :return0
+      true
+    when :if_mod, :unless_mod
+      early_exit_statement?(node[2])
+    when :if, :unless
+      Array(node[2]).any? { |statement| early_exit_statement?(statement) }
+    else
+      %w[exit exit! abort].include?(call_name(node))
+    end
+  end
+
+  def end_marker_line(source)
+    source.lines.index { |line| line.match?(/\A__END__\r?\n?\z/) }&.+(1)
   end
 
   def disable_findings(base_rev, head_rev)
@@ -665,7 +722,12 @@ module OracleGuard
   def anonymous_class_block?(node)
     call = node[1]
     call = call[1] if call.is_a?(Array) && call[0] == :method_add_arg
-    return false unless call.is_a?(Array) && %i[call command_call].include?(call[0])
+    return false unless call.is_a?(Array)
+
+    if %i[fcall vcall command].include?(call[0])
+      return %w[class_eval module_eval instance_eval].include?(ident_name(call[1]))
+    end
+    return false unless %i[call command_call].include?(call[0])
 
     receiver = call[1]
     method = ident_name(call[3])

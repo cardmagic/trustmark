@@ -481,6 +481,45 @@ class OracleGuardTest < Minitest::Test
     assert_flagged result, /runtime_test\.rb|anonymous/
   end
 
+  def test_top_level_return_before_adversarial_class_fails
+    source = "return\n#{BASE_FILES.fetch("test/adversarial_test.rb")}"
+    assert_flagged guard_change("test/adversarial_test.rb", source), /early exit|adversarial_test/
+  end
+
+  def test_end_marker_above_test_class_fails
+    source = "__END__\n#{BASE_FILES.fetch("test/adversarial_test.rb")}"
+    assert_flagged guard_change("test/adversarial_test.rb", source), /__END__|adversarial_test/
+  end
+
+  def test_return_inside_method_passes
+    source = BASE_FILES.fetch("test/adversarial_test.rb").sub("true\n", "return true\n")
+    result = guard_change("test/adversarial_test.rb", source)
+    assert result[:status], result[:output]
+  end
+
+  def test_weakened_receiverless_class_eval_contract_fails
+    with_repo do |dir|
+      write(dir, "test/runtime_test.rb", <<~RUBY)
+        class RuntimeTest
+          def test_eval
+            class_eval do
+              contract do
+                ensures { |x, result| result == x }
+              end
+              def call(x) = x
+            end
+          end
+        end
+      RUBY
+      commit(dir, "add receiverless class_eval contract")
+      git(dir, "branch", "-f", "main", "HEAD")
+      path = File.join(dir, "test/runtime_test.rb")
+      write(dir, "test/runtime_test.rb", File.read(path).sub("ensures { |x, result| result == x }", "ensures { true }"))
+      commit(dir, "weaken receiverless class_eval contract")
+      assert_flagged run_guard(dir), /runtime_test\.rb|anonymous|ensures/
+    end
+  end
+
   def test_top_level_trustmark_disable_fails
     source = BASE_FILES.fetch("examples/counts.rb") + "::Trustmark.disable!\n"
     assert_flagged guard_change("examples/counts.rb", source), /disable!/
