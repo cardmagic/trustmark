@@ -74,7 +74,9 @@ The required-positional wrapper, `install_required_positional_wrapper` in `lib/t
 
 ## CI and pull requests
 
+- The contribution workflow, required checks, and the `oracle-guard` override are described in [docs/workflow.md](docs/workflow.md).
 - [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `bundle exec rake` and the package smoke test with Z3 on Ruby 3.3, 3.4, 4.0 and 4.1. These are required checks, and all of them must pass before merging. Use a branch based on current `main`.
+- [.github/workflows/oracle-guard.yml](.github/workflows/oracle-guard.yml) fails a pull request that removes or weakens contracts, `--expect` proofs, property tests, or the verification limits. A maintainer can override a specific change with the `oracle-guard-override` label.
 - Treat contracts as human-owned specifications. Do not remove or weaken contracts, `--expect` entries, property tests or other verification checks to make a change pass. If a failure appears, fix the cause or explain why the specification itself needs to change.
 - Submit changes through a pull request to `main`; do not push directly to `main`.
 - Write pull request titles, descriptions, comments and commit messages for reviewers: what changed, where, why, and how it was verified. Use normal Markdown with real line breaks. Leave out private tracking references, internal process details and generated markers or footers.

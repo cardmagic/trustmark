@@ -8,7 +8,7 @@
     "groups": [
       {
         "group": "Guide",
-        "pages": ["README", "docs/verification"]
+        "pages": ["README", "docs/verification", "docs/workflow"]
       }
     ]
   }
