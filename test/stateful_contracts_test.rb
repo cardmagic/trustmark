@@ -1,0 +1,498 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "open3"
+require "rbconfig"
+require "tempfile"
+require_relative "../lib/trustmark/verifier"
+
+class StatefulContractsTest < Minitest::Test
+  LIB = File.expand_path("../lib", __dir__)
+
+  def test_snapshot_and_ensures_verify_state_transitions
+    klass = Class.new do
+      extend Trustmark
+
+      attr_reader :total, :counts
+
+      def initialize
+        @total = 0
+        @counts = Hash.new(0)
+      end
+
+      contract do
+        runtime_only
+        requires { |_cat, n| n > 0 }
+        snapshot { |cat, _n| { total: @total, cat: @counts[cat] } }
+        ensures { |cat, n, result, before| result == @total && @total == before[:total] + n && @counts[cat] == before[:cat] + n }
+        ensures { |_cat, _n, result| result > 0 }
+      end
+      def add(cat, n)
+        @counts[cat] += n
+        @total += n
+      end
+
+      contract do
+        runtime_only
+        snapshot { @total }
+        ensures { |result, before| result == before && @total == 0 }
+      end
+      def reset
+        old = @total
+        @total = 0
+        @counts.clear
+        old
+      end
+
+      contract do
+        runtime_only
+        snapshot { @total }
+        ensures { |_n, _result, before| @total == before + 1 }
+      end
+      def broken_increment(n)
+        @total += n
+      end
+    end
+
+    obj = klass.new
+    assert_equal 3, obj.add(:spam, 3)
+    assert_equal 5, obj.add(:ham, 2)
+    assert_raises(Trustmark::PreconditionError) { obj.add(:spam, 0) }
+    assert_equal 5, obj.reset
+    assert_equal 0, obj.total
+    assert_raises(Trustmark::PostconditionError) { obj.broken_increment(2) }
+  end
+
+  def test_snapshot_and_guard_with_optional_and_keyword_parameters
+    klass = Class.new do
+      extend Trustmark
+
+      attr_accessor :total, :legacy
+
+      def initialize(legacy: false)
+        @total = 0
+        @legacy = legacy
+      end
+
+      contract do
+        runtime_only
+        guard { !@legacy }
+        requires { |amount, scale:| amount > 0 && scale > 0 }
+        snapshot { |amount, scale:| { total: @total, delta: amount * scale } }
+        ensures { |amount, scale:, result:, before:| result == before[:total] + (amount * scale) && @total == before[:total] + before[:delta] }
+      end
+      def accumulate(amount = 1, scale: 2)
+        @total += amount * scale
+      end
+    end
+
+    checked = klass.new(legacy: false)
+    assert_equal 2, checked.accumulate
+    assert_equal 11, checked.accumulate(3, scale: 3)
+    assert_raises(Trustmark::PreconditionError) { checked.accumulate(-1, scale: 2) }
+
+    legacy = klass.new(legacy: true)
+    assert_equal(-2, legacy.accumulate(-1, scale: 2))
+  end
+
+  def test_guard_with_arguments_skips_all_checks_when_falsy
+    events = []
+    klass = Class.new do
+      extend Trustmark
+
+      invariant do
+        check do
+          events << :invariant
+          @value >= 0
+        end
+      end
+
+      def initialize
+        @value = 0
+      end
+
+      contract do
+        runtime_only
+        guard { |x| x != :bypass }
+        requires do |x|
+          events << :requires
+          x.is_a?(Integer) && x > 0
+        end
+        snapshot do
+          events << :snapshot
+          @value
+        end
+        ensures do |_x, _result, before|
+          events << :ensures
+          @value > before
+        end
+      end
+      def apply(x)
+        return :skipped if x == :bypass
+
+        @value += x
+      end
+    end
+
+    obj = klass.new
+    assert_equal :skipped, obj.apply(:bypass)
+    assert_empty events
+
+    assert_equal 5, obj.apply(5)
+    assert_equal %i[requires snapshot ensures invariant], events
+  end
+
+  def test_invariants_apply_to_methods_declared_before_and_after
+    klass = Class.new do
+      extend Trustmark
+
+      attr_accessor :a, :b, :total, :legacy
+
+      def initialize
+        @a = 0
+        @b = 0
+        @total = 0
+        @legacy = false
+      end
+
+      contract do
+        runtime_only
+        requires { |n, _corrupt_total| n >= 0 }
+      end
+      def add_before_invariant(n, corrupt_total)
+        @a += n
+        @total += corrupt_total ? n + 1 : n
+      end
+
+      invariant do
+        guard { !@legacy }
+        check { @a >= 0 && @b >= 0 }
+        check { @total == @a + @b }
+      end
+
+      contract do
+        runtime_only
+        requires { |n, _corrupt_total| n >= 0 }
+      end
+      def add_after_invariant(n, corrupt_total)
+        @b += n
+        @total += corrupt_total ? n + 1 : n
+      end
+    end
+
+    assert_equal 1, klass.trustmark_invariants.length
+
+    obj = klass.new
+    obj.add_before_invariant(2, false)
+    obj.add_after_invariant(3, false)
+    assert_equal 5, obj.total
+
+    assert_raises(Trustmark::InvariantError) { obj.add_before_invariant(1, true) }
+    obj.total = obj.a + obj.b
+    assert_raises(Trustmark::InvariantError) { obj.add_after_invariant(1, true) }
+
+    obj.legacy = true
+    obj.add_after_invariant(1, true)
+  end
+
+  def test_exceptions_propagate_without_running_ensures_or_invariants
+    ran_after = false
+    klass = Class.new do
+      extend Trustmark
+
+      invariant do
+        check do
+          ran_after = true
+          false
+        end
+      end
+
+      contract do
+        runtime_only
+        snapshot { :before }
+        ensures do |_result, _before|
+          ran_after = true
+          false
+        end
+      end
+      def boom
+        raise ArgumentError, "real error"
+      end
+    end
+
+    error = assert_raises(ArgumentError) { klass.new.boom }
+    assert_equal "real error", error.message
+    refute ran_after
+  end
+
+  def test_declaration_errors_for_invalid_stateful_and_invariant_clauses
+    assert_raises(Trustmark::DeclarationError) do
+      Trustmark::Contract.new do
+        pure
+        runtime_only
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Trustmark::Contract.new do
+        runtime_only
+        pure
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Trustmark::Contract.new { runtime_only {} }
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Trustmark::Contract.new do
+        guard { true }
+        guard { false }
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Trustmark::Contract.new do
+        snapshot { 1 }
+        snapshot { 2 }
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Trustmark::Invariant.new {}
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Trustmark::Invariant.new { check { |x| x > 0 } }
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { runtime_only }
+        invariant { check { true } }
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract do
+          runtime_only
+          snapshot { 1 }
+          ensures { |x, r, b, extra| x && r && b && extra }
+        end
+        def f(x) = x
+      end
+    end
+  end
+
+  def test_disabled_mode_does_not_evaluate_invariant_or_stateful_contract_blocks
+    script = <<~RUBY
+      require "trustmark-runtime"
+
+      class InertStateful
+        extend Trustmark.scope(:inert_stateful)
+
+        invariant do
+          raise "invariant block evaluated in disabled mode"
+        end
+
+        contract do
+          raise "contract block evaluated in disabled mode"
+        end
+        def bump(x)
+          x + 1
+        end
+      end
+
+      abort "should be disabled" if InertStateful.trustmark_enabled?
+      abort "invariants should be empty" unless InertStateful.trustmark_invariants.empty?
+      abort "bump failed" unless InertStateful.new.bump(2) == 3
+    RUBY
+
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", LIB, "-e", script)
+    assert status.success?, "subprocess failed:\n#{output}"
+  end
+
+  def test_stateful_contracts_and_invariants_work_with_class_methods_reserved_keywords_and_sorbet
+    klass = Class.new do
+      extend Trustmark
+
+      class << self
+        attr_accessor :counter
+
+        invariant do
+          check { @counter >= 0 }
+        end
+
+        contract do
+          runtime_only
+          snapshot { @counter }
+          ensures { |delta, _result, before| @counter == before + delta }
+        end
+        def bump(delta)
+          @counter += delta
+        end
+      end
+
+      @counter = 0
+
+      contract do
+        runtime_only
+        guard { |if:| if_arg = binding.local_variable_get(:if); if_arg > 0 }
+        snapshot { @last }
+        ensures { |if:, result:, before:| result == if_val(binding.local_variable_get(:if), before) }
+      end
+      def with_reserved(if: 1)
+        @last = binding.local_variable_get(:if)
+      end
+
+      def if_val(val, _before)
+        val
+      end
+    end
+
+    klass.bump(3)
+    assert_equal 3, klass.counter
+    assert_raises(Trustmark::InvariantError) { klass.bump(-10) }
+
+    obj = klass.new
+    assert_equal 5, obj.with_reserved(if: 5)
+    assert_equal(-1, obj.with_reserved(if: -1))
+
+    script = <<~RUBY
+      require "sorbet-runtime"
+      require "trustmark"
+
+      class SignedStateful
+        extend T::Sig
+        extend Trustmark
+
+        invariant do
+          check { @balance >= 0 }
+        end
+
+        def initialize
+          @balance = 0
+        end
+
+        contract do
+          runtime_only
+          snapshot { @balance }
+          ensures { |amount, result, before| result == @balance && @balance == before + amount }
+        end
+        sig { params(amount: Integer).returns(Integer) }
+        def deposit(amount)
+          @balance += amount
+        end
+      end
+
+      acct = SignedStateful.new
+      abort "deposit failed" unless acct.deposit(10) == 10
+      begin
+        acct.deposit(-20)
+        abort "invariant did not fire on signed method"
+      rescue Trustmark::InvariantError
+        nil
+      end
+    RUBY
+
+    Tempfile.create(["trustmark_signed_stateful", ".rb"]) do |file|
+      file.write(script)
+      file.flush
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", LIB, file.path)
+      assert status.success?, "subprocess failed:\n#{output}"
+    end
+  end
+
+  def test_verifier_skips_runtime_only_and_invariant_in_mixed_file_and_fails_closed_on_conflicts
+    verifier = Trustmark::Verifier::Check.new
+    mixed_source = <<~RUBY
+      class MixedClassifier
+        extend Trustmark.scope(:classifier)
+
+        invariant do
+          guard { @valid }
+          check { @count >= 0 }
+        end
+
+        contract do
+          runtime_only
+          guard { @valid }
+          snapshot { @count }
+          ensures { |_result, before| @count == before + 1 }
+        end
+        def train_one
+          @count += 1
+        end
+
+        class << self
+          contract do
+            runtime_only
+            ensures { |_items, result| result.is_a?(Array) }
+          end
+          def batch(items)
+            items
+          end
+        end
+
+        contract do
+          inputs count: Integer
+          returns Integer
+          requires { |count| count >= 0 }
+          ensures { |count, result| result == count + 1 && result > 0 }
+          pure
+        end
+        def next_count(count)
+          count + 1
+        end
+      end
+    RUBY
+
+    results = verifier.source(mixed_source)
+    assert_equal 1, results.length
+    assert_equal "MixedClassifier#next_count", results.first.name
+    assert_equal :proved, results.first.status, results.first.detail
+
+    conflict_source = <<~RUBY
+      class Conflict
+        extend Trustmark
+
+        contract do
+          inputs n: Integer
+          returns Integer
+          ensures { |n, r| r == n + 1 }
+          pure
+          runtime_only
+        end
+        def bump(n)
+          n + 1
+        end
+      end
+    RUBY
+
+    conflict_results = verifier.source(conflict_source)
+    assert_equal 1, conflict_results.length
+    assert_equal :unsupported, conflict_results.first.status
+    assert_match(/pure and runtime_only/, conflict_results.first.detail)
+
+    only_runtime_source = <<~RUBY
+      class OnlyRuntime
+        extend Trustmark
+
+        contract do
+          runtime_only
+          ensures { |_x, r| r > 0 }
+        end
+        def positive(x)
+          x
+        end
+      end
+    RUBY
+
+    only_runtime_results = verifier.source(only_runtime_source)
+    assert_equal 1, only_runtime_results.length
+    assert_equal :unsupported, only_runtime_results.first.status
+  end
+end
