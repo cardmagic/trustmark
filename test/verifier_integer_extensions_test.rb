@@ -1294,7 +1294,7 @@ class VerifierIntegerExtensionsTest < Minitest::Test
           end
           def f(x) = X
         end
-        def (Foo.const_set(:X, 9); Object).go = 1
+        def ((Foo.const_set(:X, 9); Object)).go; end
       RUBY
       interpolated_symbol_to_proc: <<~RUBY,
         class Foo
@@ -1310,7 +1310,7 @@ class VerifierIntegerExtensionsTest < Minitest::Test
         end
         :"const_\#{'set'}".to_proc.call(Foo, :X, 9)
       RUBY
-      concatenated_string_to_sym_to_proc: <<~RUBY
+      concatenated_string_to_sym_to_proc: <<~RUBY,
         class Foo
           X = 8
           extend Trustmark
@@ -1324,11 +1324,40 @@ class VerifierIntegerExtensionsTest < Minitest::Test
         end
         ("const_" + "set").to_sym.to_proc.call(Foo, :X, 9)
       RUBY
+      indirect_map_to_sym_to_proc: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        ["const_" + "set"].map(&:to_sym).map(&:to_proc).first.call(Foo, :X, 9)
+      RUBY
+      indirect_method_of_method: <<~RUBY
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        Foo.method(:method).call("const_" + "set").call(:X, 9)
+      RUBY
     }
 
     invalid_cases.each do |label, src|
       res = checker.source(src).first
       assert_equal :unsupported, res.status, "#{label} must fail closed as :unsupported, got #{res.inspect}"
+      refute_equal "invalid Ruby syntax", res.detail, "#{label} fixture has invalid Ruby syntax"
     end
 
     # Dynamic method declaration inside an unrelated def body and invalid UTF-8

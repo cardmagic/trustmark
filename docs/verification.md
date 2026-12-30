@@ -173,6 +173,11 @@ within `QF_NIA`, all checked fail-closed:
   writes (`A::X = ...`), `const_set` / `remove_const` / `autoload`, any `send`
   / `__send__` / `public_send` / `eval` / `class_eval` / `module_eval` /
   `instance_eval`, symbols, strings, aliases, or method lookups naming those
-  operations (including `public_instance_method`, `to_proc`, and dynamic
-  `alias`/`alias_method`), and `const_missing`. `Numeric` and `Comparable`
-  redefinitions are also rejected alongside `Integer` and `Trustmark`.
+  operations (including `to_sym`, `intern`, `to_proc`, `method` /
+  `public_method` / `instance_method` / `public_instance_method`, and dynamic
+  `alias`/`alias_method`), and `const_missing`. As with method redefinitions,
+  this static scan does not promise detection of arbitrary indirect
+  metaprogramming (such as invoking a computed method name via
+  `Enumerable#inject` or cross-file constant mutation). `Numeric` and
+  `Comparable` redefinitions are also rejected alongside `Integer` and
+  `Trustmark`.

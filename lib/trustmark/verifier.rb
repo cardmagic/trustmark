@@ -23,6 +23,7 @@ module Trustmark
     DANGEROUS_CONSTANT_METHODS = %w[
       const_set remove_const autoload send __send__ public_send
       eval class_eval module_eval instance_eval
+      to_sym intern to_proc method public_method instance_method public_instance_method
     ].freeze
 
     require_relative "verifier/internal_arithmetic"
