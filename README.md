@@ -229,6 +229,10 @@ exit nonzero. Repeat `--expect OWNER#METHOD` to check the exact list of proof ob
 
 See [the verification model](docs/verification.md) for supported constructs,
 assumptions and limitations, and [prior art](docs/prior-art.md) for reuse decisions.
+See [CLI verification results](https://github.com/cardmagic/trustmark/blob/main/docs/cli-results.md)
+for each result kind and its exit status, and the
+[counterexample example](https://github.com/cardmagic/trustmark/blob/main/examples/counterexample.rb)
+for a failing postcondition and a vacuous contract.
 
 ## Trustmark verifies itself
 
