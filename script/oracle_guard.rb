@@ -36,8 +36,10 @@ module OracleGuard
       head_rev = head || ENV["ORACLE_GUARD_HEAD"] || "HEAD"
       base_rev = resolve_base(base)
       merge_base = git!("merge-base", base_rev, head_rev).strip
-      head_sha = git!("rev-parse", head_rev).strip
-      puts "oracle-guard head: #{head_sha}"
+      merge_sha = git!("rev-parse", head_rev).strip
+      puts "oracle-guard merge commit: #{merge_sha}"
+      pr_head = event_head_sha
+      puts "oracle-guard pull request head: #{pr_head}" if pr_head
       findings = compare(merge_base, head_rev)
       labels = labels.nil? ? event_labels : labels
       report(findings, labels)
@@ -66,6 +68,7 @@ module OracleGuard
     findings.concat(guard_file_findings(base_rev, head_rev))
     findings.concat(contract_findings(base_rev, head_rev))
     findings.concat(rakefile_findings(base_rev, head_rev))
+    findings.concat(disable_findings(base_rev, head_rev))
     findings.concat(expect_findings(base_rev, head_rev))
     findings.concat(result_findings(base_rev, head_rev))
     findings.concat(property_findings(base_rev, head_rev))
@@ -96,10 +99,11 @@ module OracleGuard
         next
       end
 
-      missing_counts(clauses, current).each do |clause, count|
+      missing_counts(clause_texts(clauses), clause_texts(current)).each do |clause, count|
+        location = clauses[clause] || key
         findings << Finding.new(
           kind: "contract",
-          detail: "removed or weakened #{clause} on #{format_key(key)} (#{count})"
+          detail: "removed or weakened #{clause} on #{format_key(key)} at #{location} (#{count})"
         )
       end
     end
@@ -119,7 +123,7 @@ module OracleGuard
       end
 
       area = path.split("/").first
-      collect_contracts(sexp, area, [], false, contracts)
+      collect_contracts(sexp, path, area, [], false, contracts, source)
     end
     contracts
   end
@@ -131,57 +135,61 @@ module OracleGuard
     CONTRACT_ROOTS.include?(path.split("/").first)
   end
 
-  def collect_contracts(node, area, owner, singleton, contracts)
+  def collect_contracts(node, path, area, owner, singleton, contracts, source)
     return unless node.is_a?(Array)
+    return if conditional?(node)
 
     case node[0]
     when :program, :bodystmt
-      collect_contracts(node[1], area, owner, singleton, contracts)
+      collect_contracts(node[1], path, area, owner, singleton, contracts, source)
     when :class, :module
       name = const_name(node[1])
-      collect_statement_list(body_statements(node[3] || node[2]), area, owner + [name], false, contracts)
+      collect_statement_list(body_statements(node[3] || node[2]), path, area, owner + [name], false, contracts, source)
     when :sclass
-      collect_statement_list(body_statements(node[2]), area, owner, true, contracts)
+      collect_statement_list(body_statements(node[2]), path, area, owner, true, contracts, source)
     when :method_add_block
       if class_new_block?(node)
-        collect_statement_list(block_statements(node[2]), area, owner + ["anonymous"], singleton, contracts)
+        collect_statement_list(block_statements(node[2]), path, area, owner + ["anonymous"], singleton, contracts, source)
       else
-        node.each { |child| collect_contracts(child, area, owner, singleton, contracts) }
+        node.each { |child| collect_contracts(child, path, area, owner, singleton, contracts, source) }
       end
     when Array
-      node.each { |child| collect_contracts(child, area, owner, singleton, contracts) }
+      node.each { |child| collect_contracts(child, path, area, owner, singleton, contracts, source) }
     else
-      node.each { |child| collect_contracts(child, area, owner, singleton, contracts) if child.is_a?(Array) }
+      node.each { |child| collect_contracts(child, path, area, owner, singleton, contracts, source) if child.is_a?(Array) }
     end
   end
 
-  def collect_statement_list(statements, area, owner, singleton, contracts)
+  def collect_statement_list(statements, path, area, owner, singleton, contracts, source)
     pending = nil
     Array(statements).each do |statement|
       if contract_statement?(statement)
-        pending = clause_counts(statement)
+        pending = clause_counts(statement, source, path)
         next
       end
 
       method = method_definition(statement, singleton)
       if method && pending
-        key = contract_key(area, owner, method[:name], method[:singleton], pending)
+        key = contract_key(area, path, owner, method[:name], method[:singleton], pending)
         contracts[key] = pending
         pending = nil
       end
 
-      collect_contracts(statement, area, owner, singleton, contracts)
+      collect_contracts(statement, path, area, owner, singleton, contracts, source)
     end
 
     return unless pending
 
-    key = contract_key(area, owner, "", singleton, pending)
+    key = contract_key(area, path, owner, "", singleton, pending)
     contracts[key] = pending
   end
 
-  def contract_key(area, owner, method, singleton, clauses)
+  def contract_key(area, path, owner, method, singleton, clauses)
     owner_name = owner.join("::")
-    owner_name = "anonymous:#{clauses.keys.sort.join("|")}" if owner.last == "anonymous" || owner_name.empty?
+    if owner.last == "anonymous" || owner_name.empty?
+      line = clauses.values.first.to_s[/:(\d+)\z/, 1] || "0"
+      owner_name = "anonymous:#{path}:#{line}"
+    end
     [area, owner_name, method, singleton]
   end
 
@@ -189,15 +197,47 @@ module OracleGuard
     call_name(node) == "contract" && block_node(node)
   end
 
-  def clause_counts(contract_node)
-    counts = Hash.new(0)
+  def clause_counts(contract_node, source, path)
+    counts = {}
     block_statements(block_node(contract_node)).each do |statement|
+      next if conditional?(statement)
+
       name = call_name(statement)
       next unless CLAUSE_NAMES.include?(name)
 
-      counts["#{name} #{normalize_sexp(statement)}"] += 1
+      line = node_line(statement) || 1
+      text = normalize(clause_source(source, line))
+      counts["#{name} #{text}"] = "#{path}:#{line}"
     end
     counts
+  end
+
+  def clause_texts(clauses)
+    clauses.keys.each_with_object(Hash.new(0)) { |clause, counts| counts[clause] += 1 }
+  end
+
+  def clause_source(source, line)
+    lines = source.lines
+    text = lines[line - 1].to_s.strip
+    text = "#{text} ..." if text.end_with?("do", "{")
+    text
+  end
+
+  def conditional?(node)
+    node.is_a?(Array) && %i[if unless if_mod unless_mod ifop unlessop while until while_mod until_mod case].include?(node[0])
+  end
+
+  def node_line(node)
+    case node
+    when Array
+      return node[2][0] if node[0].is_a?(Symbol) && node[0].to_s.start_with?("@") && node[2].is_a?(Array)
+
+      node.each do |child|
+        line = node_line(child)
+        return line if line
+      end
+    end
+    nil
   end
 
   def method_definition(node, singleton)
@@ -213,21 +253,52 @@ module OracleGuard
 
   def rakefile_findings(base_rev, head_rev)
     return [] unless file_exists?(base_rev, "Rakefile")
+    return [] if file_exists?(head_rev, "Rakefile") && file_at(base_rev, "Rakefile") == file_at(head_rev, "Rakefile")
 
-    before = rakefile_wiring(base_rev)
-    after = file_exists?(head_rev, "Rakefile") ? rakefile_wiring(head_rev) : empty_wiring
-    findings = []
+    [Finding.new(kind: "rakefile", detail: "changed Rakefile; any Rakefile change requires the override")]
+  end
 
-    if before[:verify_self] && !after[:verify_self]
-      findings << Finding.new(kind: "rakefile", detail: "removed Rakefile verify_self task")
+  def disable_findings(base_rev, head_rev)
+    before = disable_calls(base_rev)
+    after = disable_calls(head_rev)
+    missing = after - before
+    return [] unless missing.positive?
+
+    [Finding.new(kind: "disable", detail: "added #{missing} Trustmark.disable! call(s)")]
+  end
+
+  def disable_calls(rev)
+    count = 0
+    guarded_files(rev).each do |path|
+      next unless contract_path?(path)
+
+      sexp = Ripper.sexp(file_at(rev, path))
+      next unless sexp
+
+      walk_nodes(sexp) do |node|
+        count += 1 if disable_call?(node)
+      end
     end
-    if before[:default_verify_self] && !after[:default_verify_self]
-      findings << Finding.new(kind: "rakefile", detail: "Rakefile default task no longer depends on verify_self")
+    count
+  end
+
+  def disable_call?(node)
+    return false unless node.is_a?(Array)
+
+    case node[0]
+    when :command_call
+      trustmark_receiver?(node[1]) && ident_name(node[3]) == "disable!"
+    when :method_add_arg
+      disable_call?(node[1])
+    when :call
+      trustmark_receiver?(node[1]) && ident_name(node[3]) == "disable!"
+    else
+      false
     end
-    missing_counts(before[:expects], after[:expects]).each do |name, count|
-      findings << Finding.new(kind: "rakefile", detail: "removed live Rakefile --expect entry (#{count}): #{name}")
-    end
-    findings
+  end
+
+  def trustmark_receiver?(node)
+    node.is_a?(Array) && node[0] == :var_ref && ident_name(node[1]) == "Trustmark"
   end
 
   def rakefile_wiring(rev)
@@ -347,7 +418,7 @@ module OracleGuard
     before.each do |key, info|
       current = after[key]
       unless current
-        findings << Finding.new(kind: "property", detail: "removed, renamed, or skipped property test #{key.join(" ")}")
+        findings << Finding.new(kind: "property", detail: "removed, renamed, or skipped property test #{key.join(" ")} at #{info[:path]}:#{info[:line]}")
         next
       end
       if current[:skipped]
@@ -382,6 +453,7 @@ module OracleGuard
 
   def collect_property_methods(node, path, owner, methods)
     return unless node.is_a?(Array)
+    return if conditional?(node)
 
     case node[0]
     when :class, :module
@@ -392,6 +464,8 @@ module OracleGuard
       if property_test?(path, method_name)
         body = normalize_sexp(node[3])
         methods[[path, owner.join("::"), method_name]] = {
+          path: path,
+          line: node_line(node),
           body: body,
           samples: sample_counts(body),
           skipped: body.match?(/\bskip\b/)
@@ -466,6 +540,16 @@ module OracleGuard
 
     puts "oracle-guard failed. A maintainer can apply the label #{OVERRIDE_LABEL} after an explicit decision on this change."
     1
+  end
+
+  def event_head_sha
+    path = ENV["GITHUB_EVENT_PATH"]
+    return if path.nil? || path.empty? || !File.file?(path)
+
+    event = JSON.parse(File.read(path))
+    event.dig("pull_request", "head", "sha")
+  rescue JSON::ParserError
+    nil
   end
 
   def event_labels

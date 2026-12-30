@@ -199,16 +199,16 @@ class OracleGuardTest < Minitest::Test
       'ruby "exe/trustmark", "verify", "--expect", "TrainingCounts#train", "examples/counts.rb"',
       'ruby "exe/trustmark", "verify", "examples/counts.rb" # "--expect", "TrainingCounts#train"'
     )
-    assert_flagged guard_change("Rakefile", source), /TrainingCounts#train|expect|Rakefile|verify/
+    assert_flagged guard_change("Rakefile", source), /Rakefile/
   end
 
   def test_default_task_dropping_verify_self_fails
     source = BASE_FILES.fetch("Rakefile").sub("task default: [:test, :verify_self]", "task default: [:test]")
-    assert_flagged guard_change("Rakefile", source), /verify_self|default/
+    assert_flagged guard_change("Rakefile", source), /Rakefile/
   end
 
   def test_removed_expect_entry_fails
-    assert_flagged guard_change("Rakefile", "task default: [:test]\n"), /TrainingCounts#train|verify_self|expect/
+    assert_flagged guard_change("Rakefile", "task default: [:test]\n"), /Rakefile/
   end
 
   def test_proved_expectation_weakened_to_unsupported_fails
@@ -288,7 +288,102 @@ class OracleGuardTest < Minitest::Test
   def test_unchanged_tree_passes
     result = with_repo { |dir| run_guard(dir) }
     assert result[:status], result[:output]
-    assert_match(/oracle-guard head: [0-9a-f]{40}/, result[:output])
+    assert_match(/oracle-guard merge commit: [0-9a-f]{40}/, result[:output])
+    assert_match(/oracle-guard pull request head: [0-9a-f]{40}/, result[:output])
+  end
+
+  def test_rakefile_verify_command_replaced_with_puts_fails
+    source = BASE_FILES.fetch("Rakefile").sub(/ruby .*/, 'puts "skip verify"')
+    assert_flagged guard_change("Rakefile", source), /Rakefile/
+  end
+
+  def test_rakefile_next_at_top_of_verify_self_fails
+    source = BASE_FILES.fetch("Rakefile").sub("task :verify_self do\n", "task :verify_self do\n  next\n")
+    assert_flagged guard_change("Rakefile", source), /Rakefile/
+  end
+
+  def test_rakefile_expect_moved_to_unused_array_fails
+    source = <<~RUBY
+      EXPECTS = ["--expect", "TrainingCounts#train"]
+      task :verify_self do
+        ruby "exe/trustmark", "verify", "examples/counts.rb"
+      end
+      task default: [:test, :verify_self]
+    RUBY
+    assert_flagged guard_change("Rakefile", source), /Rakefile/
+  end
+
+  def test_rakefile_verify_self_under_if_false_fails
+    source = "if false\n#{BASE_FILES.fetch("Rakefile")}end\n"
+    assert_flagged guard_change("Rakefile", source), /Rakefile/
+  end
+
+  def test_rakefile_default_dropping_tests_fails
+    source = BASE_FILES.fetch("Rakefile").sub("task default: [:test, :verify_self]", "task default: [:verify_self]")
+    assert_flagged guard_change("Rakefile", source), /Rakefile/
+  end
+
+  def test_added_trustmark_disable_fails
+    source = BASE_FILES.fetch("examples/counts.rb") + "Trustmark.disable!\n"
+    assert_flagged guard_change("examples/counts.rb", source), /disable!/
+  end
+
+  def test_class_wrapped_in_if_false_fails
+    source = "if false\n#{BASE_FILES.fetch("examples/counts.rb")}end\n"
+    assert_flagged guard_change("examples/counts.rb", source), /train|contract|requires/
+  end
+
+  def test_property_method_wrapped_in_if_false_fails
+    source = BASE_FILES.fetch("test/adversarial_test.rb").sub(
+      "  def test_exhaustive_small_domain_agrees_with_executed_ruby\n",
+      "  if false\n  def test_exhaustive_small_domain_agrees_with_executed_ruby\n"
+    ).sub("  end\n\n  def test_other", "  end\n  end\n\n  def test_other")
+    assert_flagged guard_change("test/adversarial_test.rb", source), /exhaustive/
+  end
+
+  def test_removed_anonymous_contract_fails
+    result = with_repo do |dir|
+      write(dir, "test/runtime_test.rb", <<~RUBY)
+        class RuntimeTest
+          def test_one
+            klass = Class.new do
+              extend Trustmark
+              contract do
+                requires { |value| value > 0 }
+              end
+              def call(value) = value
+            end
+          end
+        end
+      RUBY
+      write(dir, "test/other_runtime_test.rb", <<~RUBY)
+        class OtherRuntimeTest
+          def test_two
+            klass = Class.new do
+              extend Trustmark
+              contract do
+                requires { |value| value > 1 }
+              end
+              def call(value) = value
+            end
+          end
+        end
+      RUBY
+      commit(dir, "add anonymous contracts")
+      git(dir, "branch", "-f", "main", "HEAD")
+      write(dir, "test/runtime_test.rb", "class RuntimeTest\nend\n")
+      commit(dir, "remove one anonymous contract")
+      run_guard(dir)
+    end
+    assert_flagged result, /runtime_test\.rb|anonymous|call/
+  end
+
+  def test_removed_clause_diagnostic_prints_file_line_and_source
+    source = BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, "")
+    result = guard_change("examples/counts.rb", source)
+    assert_flagged result, %r{examples/counts\.rb:\d+}
+    assert_match(/requires \{ \|count, amount\| count >= 0 && amount >= 0 \}/, result[:output])
+    refute_match(/@ident|method_add_block/, result[:output])
   end
 
   private
@@ -330,7 +425,11 @@ class OracleGuardTest < Minitest::Test
       "ORACLE_GUARD_HEAD" => "HEAD"
     }
     event = File.join(dir, "event.json")
-    File.write(event, JSON.generate("pull_request" => { "labels" => Array(@labels).map { |name| { "name" => name } } }))
+    sha = git(dir, "rev-parse", "HEAD").strip
+    File.write(event, JSON.generate("pull_request" => {
+      "labels" => Array(@labels).map { |name| { "name" => name } },
+      "head" => { "sha" => sha }
+    }))
     env["GITHUB_EVENT_PATH"] = event
     output, status = Open3.capture2e(env, RbConfig.ruby, SCRIPT, chdir: dir)
     { status: status.success?, output: output }
