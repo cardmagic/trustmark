@@ -47,7 +47,7 @@ end
 ```
 
 In Rails apps the main value is runtime and test-time contract checks. Z3
-proofs apply only to small, pure Integer functions. They do not prove general
+proofs apply only to small, pure Integer/Boolean functions. They do not prove general
 Ruby, floating point, or a whole program. Keep `NOT NULL`, `UNIQUE`, and
 `CHECK` on the database where they fit, and use Trustmark for behavioral
 guarantees across method calls.

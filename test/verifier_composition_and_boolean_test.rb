@@ -511,7 +511,7 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
         end
         A.class_exec { def self.f(x) = x - 1 }
       RUBY
-      external_singleton_class_class_exec_def: <<~RUBY
+      external_singleton_class_class_exec_def: <<~RUBY,
         class A
           extend Trustmark
           contract do
@@ -523,6 +523,59 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
           def self.f(x) = x + 1
         end
         A.singleton_class.class_exec { def f(x) = x - 1 }
+      RUBY
+      class_exec_define_singleton_method: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.class_exec { define_singleton_method(:f) { |x| x - 1 } }
+      RUBY
+      instance_exec_define_singleton_method: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.instance_exec { define_singleton_method(:f) { |x| x - 1 } }
+      RUBY
+      module_exec_named_module_function: <<~RUBY,
+        module A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          def f(x) = x - 1
+        end
+        A.module_exec { module_function :f }
+      RUBY
+      module_exec_bare_module_function: <<~RUBY
+        module A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.module_exec { module_function }
       RUBY
     }
 

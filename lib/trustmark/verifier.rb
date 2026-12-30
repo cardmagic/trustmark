@@ -512,12 +512,24 @@ module Trustmark
       end
 
       def record_external_singleton_call(node, inventory_state)
-        return unless [:alias_method, :define_method, :remove_method, :undef_method, :attr_reader, :attr_writer, :attr_accessor, :attr].include?(node.name)
-
         args = node.arguments&.arguments || []
-        return mark_invalid_singleton_arg(args.first, inventory_state) if [:alias_method, :define_method].include?(node.name)
+        return mark_invalid_singleton_arg(args.first, inventory_state) if [:alias_method, :define_method, :define_singleton_method].include?(node.name)
+        return mark_external_module_function(args, inventory_state) if node.name == :module_function
+        return unless [:remove_method, :undef_method, :attr_reader, :attr_writer, :attr_accessor, :attr].include?(node.name)
 
         args.each { |arg| mark_invalid_singleton_arg(arg, inventory_state) }
+      end
+
+      def mark_external_module_function(args, inventory_state)
+        return inventory_state[:singleton_invalid_all] = true if args.empty?
+
+        args.each { |arg| mark_external_module_function_arg(arg, inventory_state) }
+      end
+
+      def mark_external_module_function_arg(arg, inventory_state)
+        return inventory_state[:singleton_invalid_names][arg.name] = true if arg.is_a?(Prism::DefNode)
+
+        mark_invalid_singleton_arg(arg, inventory_state)
       end
 
       def mark_invalid_singleton_arg(arg, inventory_state)
