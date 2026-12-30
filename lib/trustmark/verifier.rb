@@ -235,36 +235,103 @@ module Trustmark
           end
           if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
             walk(node.body, owner_scope(scope, node.constant_path), results, definitions)
-          elsif node.is_a?(Prism::CallNode) && !node.receiver && node.name == :contract
-            method = nodes[contracted_method_index(nodes, index)]
-            if method.is_a?(Prism::DefNode)
-              name = [scope.join("::"), method.name].join("#")
-              duplicate = definitions[[scope, method.name]] != 1
-              results << if !enabled
-                Result.new(name, method.location.start_line, :unsupported, "requires preceding extend Trustmark in the same lexical scope")
-              elsif duplicate
-                Result.new(name, method.location.start_line, :unsupported, "duplicate method declaration")
-              else
-                method_index = nodes.index(method)
-                if !canonical_declaration_window?(nodes, index, method_index)
-                  Result.new(name, method.location.start_line, :unsupported, "sig layout is not a recognized contract declaration")
-                else
-                  verify(name, node, method, nodes, index)
-                end
-              end
-            else
-              results << Result.new(scope.join("::"), node.location.start_line, :unsupported, "contract must immediately precede a method")
-            end
+          elsif self_singleton_class?(node)
+            walk_singleton_class(node.body, scope, results)
+          elsif invariant_declaration?(node)
+            report_nested(node.block, scope, results)
+          elsif runtime_only_contract_node?(node)
+            verify_runtime_only_contract_node(nodes, index, node, scope, results)
+          elsif contract_declaration?(node)
+            verify_contract_node(nodes, index, node, scope, enabled, results, definitions)
           else
             report_nested(node, scope, results)
           end
         end
       end
 
+      def self_singleton_class?(node)
+        node.is_a?(Prism::SingletonClassNode) && node.expression.is_a?(Prism::SelfNode)
+      end
+
+      def walk_singleton_class(statements, scope, results)
+        return report_nested(statements, scope, results) unless statements.nil? || statements.is_a?(Prism::StatementsNode)
+
+        nodes = statements&.body || []
+        nodes.each_with_index do |node, index|
+          if invariant_declaration?(node)
+            report_nested(node.block, scope, results)
+          elsif runtime_only_contract_node?(node)
+            verify_runtime_only_contract_node(nodes, index, node, scope, results)
+          else
+            report_nested(node, scope, results)
+          end
+        end
+      end
+
+      def verify_runtime_only_contract_node(nodes, index, node, scope, results)
+        method = nodes[contracted_method_index(nodes, index)]
+        unless method.is_a?(Prism::DefNode)
+          results << Result.new(scope.join("::"), node.location.start_line, :unsupported, "contract must immediately precede a method")
+        end
+        report_nested(node.block, scope, results)
+      end
+
+      def runtime_only_contract_node?(node)
+        contract_declaration?(node) && runtime_only_contract?(node)
+      end
+
+      def verify_contract_node(nodes, index, node, scope, enabled, results, definitions)
+        method = nodes[contracted_method_index(nodes, index)]
+        unless method.is_a?(Prism::DefNode)
+          results << Result.new(scope.join("::"), node.location.start_line, :unsupported, "contract must immediately precede a method")
+          return
+        end
+
+        name = [scope.join("::"), method.name].join("#")
+        return results << Result.new(name, method.location.start_line, :unsupported, "requires preceding extend Trustmark in the same lexical scope") unless enabled
+        return results << Result.new(name, method.location.start_line, :unsupported, "duplicate method declaration") if definitions[[scope, method.name]] != 1
+
+        method_index = nodes.index(method)
+        return results << Result.new(name, method.location.start_line, :unsupported, "sig layout is not a recognized contract declaration") unless canonical_declaration_window?(nodes, index, method_index)
+
+        results << verify(name, node, method, nodes, index)
+      end
+
       def trustmark_extension?(node)
         return false unless node.is_a?(Prism::CallNode) && !node.receiver && node.name == :extend && !node.block
+
         args = node.arguments&.arguments
-        args&.length == 1 && args.first.is_a?(Prism::ConstantReadNode) && args.first.name == :Trustmark
+        return false unless args&.length == 1
+
+        arg = args.first
+        return true if arg.is_a?(Prism::ConstantReadNode) && arg.name == :Trustmark
+
+        trustmark_scope_call?(arg)
+      end
+
+      def trustmark_scope_call?(arg)
+        return false unless arg.is_a?(Prism::CallNode) && arg.name == :scope && !arg.block && !arg.safe_navigation?
+        return false unless arg.receiver.is_a?(Prism::ConstantReadNode) && arg.receiver.name == :Trustmark
+
+        scope_args = arg.arguments&.arguments
+        scope_args&.length == 1 && scope_args.first.is_a?(Prism::SymbolNode)
+      end
+
+      def invariant_declaration?(node)
+        node.is_a?(Prism::CallNode) && !node.receiver && node.name == :invariant && !node.arguments && node.block.is_a?(Prism::BlockNode)
+      end
+
+      def runtime_only_contract?(declaration)
+        return false unless declaration.block.is_a?(Prism::BlockNode) && !declaration.arguments && !declaration.block.parameters
+
+        fields = declaration.block.body&.body || []
+        has_runtime_only = fields.any? { |field| bare_clause?(field, :runtime_only) }
+        has_pure = fields.any? { |field| bare_clause?(field, :pure) }
+        has_runtime_only && !has_pure
+      end
+
+      def bare_clause?(node, name)
+        node.is_a?(Prism::CallNode) && !node.receiver && node.name == name && !node.arguments && !node.block
       end
 
       # Sorbet `sig` declarations may sit between a contract and the method.
@@ -416,6 +483,7 @@ module Trustmark
         reject!("empty declaration") if fields.empty?
         clauses = Hash.new { |h, k| h[k] = [] }
         fields.each do |field|
+          reject!("contract cannot be both pure and runtime_only") if bare_clause?(field, :runtime_only)
           reject!("unsupported contract declaration") unless field.is_a?(Prism::CallNode) && !field.receiver && [:inputs, :returns, :requires, :ensures, :pure].include?(field.name)
           clauses[field.name] << field
         end

@@ -121,14 +121,19 @@ class SeatCredits
 end
 ```
 
-A gem can use `spec.add_dependency "trustmark-runtime"` and declare its proof
-tool as a development dependency. Applications opt into checks before loading
-contracted classes (`Trustmark.enable!`); `Trustmark.disable!` selects inert
-mode for subsequent class extensions. These switches do not retrofit or
-remove wrappers on already-loaded classes. `SeatCredits.trustmark_enabled?`
-reports the class's selected mode. The full `require "trustmark"` entrypoint
-continues to enable checks by default for existing users, unless the
-application has explicitly chosen a mode.
+A gem can use `spec.add_dependency "trustmark-runtime"` and isolate its own
+checks with a named scope (`extend Trustmark.scope(:my_gem)`). Named scopes
+default to inert even if the host application calls `require "trustmark"` or
+`Trustmark.enable!`; callers opt in explicitly with
+`Trustmark.enable!(:my_gem)` before loading the gem's classes.
+
+Applications opt into global checks before loading contracted classes
+(`Trustmark.enable!`); `Trustmark.disable!` selects inert mode for subsequent
+class extensions. These switches do not retrofit or remove wrappers on
+already-loaded classes. `SeatCredits.trustmark_enabled?` reports the class's
+selected mode. The full `require "trustmark"` entrypoint continues to enable
+checks by default for existing users, unless the application has explicitly
+chosen a mode.
 
 **A proof is conditional on its preconditions.** A verified method satisfies
 its `ensures` clauses only for inputs satisfying its declared types and
@@ -213,6 +218,44 @@ end
 ```
 
 This has runtime enforcement, not a static proof of floating-point behavior.
+
+For stateful methods and mixed files that also contain Z3-proved `pure`
+helpers, `contract` supports `runtime_only`, `guard`, and `snapshot`, and
+classes can declare `invariant` blocks:
+
+```ruby
+class Ledger
+  extend Trustmark.scope(:ledger)
+
+  invariant do
+    guard { @consistent }
+    check { @total >= 0 }
+  end
+
+  contract do
+    runtime_only
+    guard { @consistent }
+    snapshot { @total }
+    ensures { |amount, _result, before| @total == before + amount }
+  end
+  def deposit(amount)
+    @total += amount
+  end
+end
+```
+
+`runtime_only` contracts and `invariant` blocks are skipped by
+`trustmark verify` (so proved `pure` methods in the same file remain verifiable
+with `--expect`) and are not evaluated at all when the scope is disabled.
+Declare `invariant` blocks before aliasing contracted methods so aliases
+include the invariant check; module `invariant` blocks apply to instance
+methods rather than `module_function` singleton copies. Plain (non-stateful)
+subclass contracts are not automatically rewrapped if an unmarked superclass
+later includes an unmarked module that already includes an invariant module;
+perform such includes before defining subclass contracts or use a stateful
+contract. Reentrant invariant deferral is tracked per fiber, so calling a
+contracted method on `self` from inside another fiber (such as
+`Enumerator#next`) is checked as an outermost call.
 
 ## Sorbet
 
