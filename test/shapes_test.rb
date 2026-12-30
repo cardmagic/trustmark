@@ -342,6 +342,30 @@ class ShapesTest < Minitest::Test
     end
     assert_equal 6, added.call(6)
     assert_raises(Trustmark::PreconditionError) { added.call(-1) }
+
+    with_empty_operand = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self.call(x) = x" + "", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 7, with_empty_operand.call(7)
+    assert_raises(Trustmark::PreconditionError) { with_empty_operand.call(-1) }
+
+    with_empty_prefix = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("" + "def self.call(x) = x", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 8, with_empty_prefix.call(8)
+    assert_raises(Trustmark::PreconditionError) { with_empty_prefix.call(-1) }
+
+    with_adjacent_empty = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self." "" "call(x) = x", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 9, with_adjacent_empty.call(9)
+    assert_raises(Trustmark::PreconditionError) { with_adjacent_empty.call(-1) }
   end
 
   def test_named_eval_string_from_local_variable_keeps_singleton_contracts
@@ -431,6 +455,54 @@ class ShapesTest < Minitest::Test
             def call(x) = x
           end
         RUBY
+      end
+    end
+  end
+
+  def test_named_eval_string_rejects_pending_singleton_when_any_sibling_eval_is_unverifiable
+    name = "call"
+    source = "def self.#{name}(x) = x"
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(source, __FILE__, __LINE__ + 1); false && class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    end
+  end
+
+  def test_pending_contract_rejects_generated_singleton_aliases_in_eval_strings
+    method_alias_source = "if false\n  def self.to_s(x) = x\nend\nclass << self\n  alias_method :call, :to_s\nend"
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(method_alias_source, __FILE__, __LINE__ + 1)
+      end
+    end
+
+    keyword_alias_source = "if false\n  def self.to_s(x) = x\nend\nclass << self\n  alias call to_s\nend"
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(keyword_alias_source, __FILE__, __LINE__ + 1)
+      end
+    end
+
+    decoy_alias_source = <<~RUBY
+      if false
+        def self.call(x) = x
+      end
+      class << self
+        alias call to_s
+      end
+    RUBY
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(decoy_alias_source, __FILE__, __LINE__ + 1)
       end
     end
   end

@@ -80,7 +80,11 @@ module Trustmark
 
       eval_frame = frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
       if eval_frame
-        return true if eval_source_declares_singleton?(method, eval_frame, name)
+        # An eval-string alias names its original method, not the method it
+        # creates. Reject it even when the string also declares a method with
+        # the alias's name, such as a declaration in an unexecuted branch.
+        return false if method.name != method.original_name
+        return true if eval_source_declares_singleton?(method, eval_frame, method.name)
 
         path, line = method.source_location
         if path && line && eval_frame.path == path && !File.file?(path)
@@ -99,7 +103,7 @@ module Trustmark
 
     EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
     GENERATED_SINGLETON_FRAME_LABELS = %w[
-      define_singleton_method define_method attr attr_reader attr_writer attr_accessor
+      define_singleton_method define_method attr attr_reader attr_writer attr_accessor alias_method
     ].freeze
 
     def generated_singleton_frame?(location)
@@ -130,7 +134,10 @@ module Trustmark
       return false unless sexp
 
       context = { source: source, records: nil }
-      eval_call_sources(sexp, line, context).any? do |call|
+      calls = eval_call_sources(sexp, line, context)
+      return false if calls.empty?
+
+      calls.all? do |call|
         target = eval_target_path(method, eval_frame, call)
         next false unless target && File.file?(target) && read_source(target)
 
@@ -146,11 +153,9 @@ module Trustmark
       arguments = eval_call_arguments_at(node, line)
       if arguments
         args = eval_call_arguments(arguments)
-        if args.length >= 2
-          position = eval_first_position(args[0]) || [line, 0]
-          source = eval_source_value(args[0], context, position, parents)
-          calls << { source: source, file_argument: args[1] } if source
-        end
+        position = eval_first_position(args[0]) || [line, 0]
+        source = args.empty? ? nil : eval_source_value(args[0], context, position, parents)
+        calls << { source: source, file_argument: args[1] }
       end
 
       parents.push(node)
@@ -366,6 +371,7 @@ module Trustmark
     def eval_string_template(node, context)
       content = node[1]
       return nil unless content.is_a?(Array) && content[0] == :string_content
+      return String.new(encoding: context[:source].encoding) if content.length == 1
 
       build_eval_string_records(context)
       record = eval_string_record(content, context)
@@ -624,6 +630,8 @@ module Trustmark
     end
 
     def eval_content_declares_singleton?(content, name)
+      return false unless content.is_a?(String)
+
       sexp = Ripper.sexp(content)
       return false unless sexp
 

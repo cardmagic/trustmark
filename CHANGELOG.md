@@ -7,9 +7,8 @@
   the source from a literal string (with escapes, heredocs, concatenated
   literals, and interpolation when the declaration itself is written in the
   literal) or from a single earlier local-variable or constant assignment. A
-  pending
-  contract followed by `define_singleton_method`, another generated singleton
-  method, a singleton method not declared with `def self.x` or inside
+  pending contract followed by `define_singleton_method`, another generated
+  singleton method, a singleton method not declared with `def self.x` or inside
   `class << self`, or a singleton declaration in a `class_eval` or `module_eval`
   string that does not name a file or whose source cannot be resolved now
   raises `Trustmark::DeclarationError` at load.
