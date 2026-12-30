@@ -506,6 +506,27 @@ class OracleGuardTest < Minitest::Test
     assert_flagged guard_change("test/adversarial_test.rb", source), /early exit|adversarial_test/
   end
 
+  def test_runtime_return_moved_past_endless_def_and_modifier_if_fails
+    with_repo do |dir|
+      original = <<~RUBY
+        class RuntimeTest
+          def test_one
+            true
+          end
+        end
+        def helper = 1
+        helper if false
+        return
+      RUBY
+      write(dir, "test/runtime_test.rb", original)
+      commit(dir, "add trailing return")
+      git(dir, "branch", "-f", "main", "HEAD")
+      write(dir, "test/runtime_test.rb", "return\n#{original.sub(/\nreturn\n\z/, "\n")}")
+      commit(dir, "move return to the top")
+      assert_flagged run_guard(dir), /early exit|runtime_test/
+    end
+  end
+
   def test_trailing_return_moved_to_top_fails
     with_repo do |dir|
       original = BASE_FILES.fetch("test/adversarial_test.rb")

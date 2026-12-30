@@ -25,7 +25,7 @@ Contracts and proofs are the project's source of truth. A contract says what a m
 - removes or edits a live `requires`, `ensures`, `pure`, `inputs`, or `returns` clause in `lib/`, `examples/`, or `test/`. Contracts are read from the parsed syntax tree, including contracts inside `Class.new`, `Module.new`, `class_eval`, `module_eval`, and `instance_eval` blocks, with or without an explicit receiver. Named contracts are keyed by owner, method, and instance or singleton definition. Anonymous contracts are matched by content within a file. A rename passes only when the destination stays in the same top-level area and is still discovered by `test/**/*_test.rb` or loaded the same way. A clause that survives only in a string, heredoc, comment, or conditional does not count. Adding a clause is allowed.
 - changes the `Rakefile` in any way, including deletion or rename. Any Rakefile change needs the override.
 - adds a `Trustmark.disable!` call in `lib/`, `test/`, or `examples/`.
-- adds or moves a file-level early exit in `lib/`, `test/`, `examples/`, or the `Rakefile`. A file-level early exit is a `return`, or a call to `exit`, `exit!`, or `abort` with any receiver, that is not inside a method, block, or lambda. An existing early exit moved before contracts, classes, or methods it previously followed counts as new. `__END__` placed above existing code also fails. `__END__` at the end of a file does not.
+- adds or moves a file-level early exit in `lib/`, `test/`, `examples/`, or the `Rakefile`. A file-level early exit is a `return`, or a call to `exit`, `exit!`, or `abort` with any receiver, that is not inside a method, block, or lambda. An existing early exit moved before contracts, classes, or methods it previously followed counts as new. Any newly added `__END__` is flagged.
 - removes a live `--expect` proof name outside the Rakefile, or changes a self-verification expectation from `PROVED` to a weaker result such as `UNSUPPORTED`, `UNKNOWN`, or `VACUOUS`.
 - removes, renames, skips, or changes a property test, or reduces an integer sample count in one. The repository currently identifies these by a `property` name, and by the exhaustive small-domain check `test_exhaustive_small_domain_agrees_with_executed_ruby`. A property test under a conditional does not count as live.
 - changes `script/oracle_guard.rb`, `.github/workflows/oracle-guard.yml`, or `.github/workflows/ci.yml`.
@@ -45,7 +45,7 @@ The guard looks for removed or weakened oracles in the pull request diff. It doe
 
 Under `pull_request`, GitHub runs the workflow definition from the pull request. A deliberate edit to that workflow is a known limit. Workflow changes are flagged only when the modified workflow still runs the guard. Maintainers review workflow changes. After the guard exists on the base branch, the job runs the base branch copy of `script/oracle_guard.rb`. Edits to live contract clauses fail because each clause is compared by its complete syntax tree, including string contents.
 
-Metaprogramming that redefines the contract DSL is out of scope for this check. The test suite is what catches those changes.
+Metaprogramming that redefines the contract DSL is out of scope for this check. The test suite is what catches those changes. Eval strings and dynamic dispatch such as `send(:exit)` are also out of scope.
 
 Any Rakefile change needs the override, including changes that leave the same task names and `--expect` strings in the file.
 

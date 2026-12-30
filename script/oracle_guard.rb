@@ -5,6 +5,7 @@
 
 require "json"
 require "open3"
+require "prism"
 require "ripper"
 require "set"
 
@@ -342,7 +343,7 @@ module OracleGuard
       next unless after_line
       next if before_line && after_line >= before_line
 
-      findings << Finding.new(kind: "exit", detail: "added __END__ above existing code in #{path}")
+      findings << Finding.new(kind: "exit", detail: "added __END__ in #{path}")
     end
     findings
   end
@@ -360,85 +361,40 @@ module OracleGuard
   end
 
   def early_exits(source)
-    sexp = Ripper.sexp(source)
-    return [] unless sexp
+    result = Prism.parse(source)
+    return [] unless result.success?
 
-    oracle_lines = []
-    collect_oracle_lines(sexp, oracle_lines)
+    oracle_offsets = []
     exits = []
-    collect_early_exits(sexp, false, exits)
-    lines = file_level_exit_lines(source)
-    exits.each_with_index.map do |node, index|
-      line = node_line(node) || lines[index] || 1
-      before = oracle_lines.count { |oracle_line| oracle_line < line }
-      "#{normalize_sexp(node)} before #{before} oracle(s)"
+    collect_prism_exits(result.value, false, oracle_offsets, exits)
+    exits.map do |node|
+      offset = node.location.start_offset
+      before = oracle_offsets.count { |oracle_offset| oracle_offset < offset }
+      "#{node.location.slice.strip} before #{before} oracle(s)"
     end
   end
 
-  def file_level_exit_lines(source)
-    stack = []
-    lines = []
-    Ripper.lex(source).each do |(lineno, _), event, token|
-      if event == :on_kw && %w[class module def begin if unless case while until for do].include?(token)
-        stack << token
-      elsif event == :on_kw && token == "end"
-        stack.pop
-      elsif event == :on_lbrace
-        stack << "brace"
-      elsif event == :on_rbrace
-        stack.pop if stack.last == "brace"
-      end
+  def collect_prism_exits(node, inside_scope, oracle_offsets, exits)
+    return unless node.is_a?(Prism::Node)
 
-      next if stack.any? { |frame| %w[def do brace].include?(frame) }
-      next unless (event == :on_kw && token == "return") || (%w[exit exit! abort].include?(token) && %i[on_ident on_kw].include?(event))
+    oracle_offsets << node.location.start_offset if oracle_node?(node)
 
-      lines << lineno
-    end
-    lines
+    nested = inside_scope || node.is_a?(Prism::DefNode) || node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
+    exits << node if !nested && early_exit_node?(node)
+    node.compact_child_nodes.each { |child| collect_prism_exits(child, nested, oracle_offsets, exits) }
   end
 
-  def collect_early_exits(node, inside_scope, exits)
-    return unless node.is_a?(Array)
+  def oracle_node?(node)
+    return true if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode) || node.is_a?(Prism::DefNode)
 
-    case node[0]
-    when :def, :defs, :do_block, :brace_block, :lambda
-      return
-    when :return, :return0
-      exits << node unless inside_scope
-      return
-    end
-
-    if !inside_scope && %w[exit exit! abort].include?(exit_call_name(node))
-      exits << node
-      return
-    end
-
-    node.each { |child| collect_early_exits(child, inside_scope, exits) if child.is_a?(Array) }
+    node.is_a?(Prism::CallNode) && node.name == :contract
   end
 
-  def exit_call_name(node)
-    return unless node.is_a?(Array)
+  def early_exit_node?(node)
+    return true if node.is_a?(Prism::ReturnNode)
+    return false unless node.is_a?(Prism::CallNode)
 
-    case node[0]
-    when :method_add_arg, :method_add_block
-      exit_call_name(node[1])
-    when :call, :command_call
-      ident_name(node[3])
-    when :fcall, :vcall, :command
-      ident_name(node[1])
-    end
-  end
-
-  def collect_oracle_lines(node, lines)
-    return unless node.is_a?(Array)
-
-    case node[0]
-    when :class, :module, :def, :defs
-      lines << (node_line(node) || 1)
-    when :method_add_block
-      lines << (node_line(node) || 1) if call_name(node) == "contract"
-    end
-    node.each { |child| collect_oracle_lines(child, lines) if child.is_a?(Array) }
+    %i[exit exit! abort].include?(node.name)
   end
 
   def end_marker_line(source)
