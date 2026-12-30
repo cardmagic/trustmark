@@ -149,7 +149,7 @@ module OracleGuard
     when :sclass
       collect_statement_list(body_statements(node[2]), path, area, owner, true, contracts, source)
     when :method_add_block
-      if class_new_block?(node)
+      if anonymous_class_block?(node)
         collect_statement_list(block_statements(node[2]), path, area, owner + ["anonymous"], singleton, contracts, source)
       else
         node.each { |child| collect_contracts(child, path, area, owner, singleton, contracts, source) }
@@ -206,7 +206,9 @@ module OracleGuard
     unmatched_after = after_groups.keys - before_groups.keys
 
     unmatched_before.each do |path|
-      renamed = unmatched_after.find { |candidate| after_groups[candidate] == before_groups[path] }
+      renamed = unmatched_after.find do |candidate|
+        after_groups[candidate] == before_groups[path] && rename_keeps_discovery?(path, candidate)
+      end
       if renamed
         unmatched_after.delete(renamed)
         before_groups.delete(path)
@@ -227,6 +229,17 @@ module OracleGuard
       end
     end
     findings
+  end
+
+  def rename_keeps_discovery?(before_path, after_path)
+    return false unless before_path.split("/").first == after_path.split("/").first
+    return false unless discovered_test?(before_path) == discovered_test?(after_path)
+
+    true
+  end
+
+  def discovered_test?(path)
+    path.match?(%r{\Atest/.+_test\.rb\z})
   end
 
   def anonymous_groups(records)
@@ -649,13 +662,15 @@ module OracleGuard
     end
   end
 
-  def class_new_block?(node)
+  def anonymous_class_block?(node)
     call = node[1]
-    return false unless call.is_a?(Array) && call[0] == :call
+    call = call[1] if call.is_a?(Array) && call[0] == :method_add_arg
+    return false unless call.is_a?(Array) && %i[call command_call].include?(call[0])
 
     receiver = call[1]
-    receiver.is_a?(Array) && receiver[0] == :var_ref && ident_name(receiver[1]) == "Class" && ident_name(call[3]) == "new" ||
-      receiver.is_a?(Array) && receiver[0] == :var_ref && ident_name(receiver[1]) == "Module" && ident_name(call[3]) == "new"
+    method = ident_name(call[3])
+    constructor = receiver.is_a?(Array) && receiver[0] == :var_ref && %w[Class Module].include?(ident_name(receiver[1])) && method == "new"
+    constructor || %w[class_eval module_eval instance_eval].include?(method)
   end
 
   def call_name(node)

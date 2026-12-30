@@ -22,7 +22,7 @@ Contracts and proofs are the project's source of truth. A contract says what a m
 
 `oracle-guard` fails when a pull request:
 
-- removes or edits a live `requires`, `ensures`, `pure`, `inputs`, or `returns` clause in `lib/`, `examples/`, or `test/`. Contracts are read from the parsed syntax tree and keyed by owner, method, and instance or singleton definition. A file move passes when that key stays the same. A clause that survives only in a string, heredoc, comment, or conditional does not count. Adding a clause is allowed.
+- removes or edits a live `requires`, `ensures`, `pure`, `inputs`, or `returns` clause in `lib/`, `examples/`, or `test/`. Contracts are read from the parsed syntax tree, including contracts inside `Class.new`, `Module.new`, `class_eval`, `module_eval`, and `instance_eval` blocks. Named contracts are keyed by owner, method, and instance or singleton definition. Anonymous contracts are matched by content within a file. A rename passes only when the destination stays in the same top-level area and is still discovered by `test/**/*_test.rb` or loaded the same way. A clause that survives only in a string, heredoc, comment, or conditional does not count. Adding a clause is allowed.
 - changes the `Rakefile` in any way, including deletion or rename. Any Rakefile change needs the override.
 - adds a `Trustmark.disable!` call in `lib/`, `test/`, or `examples/`.
 - removes a live `--expect` proof name outside the Rakefile, or changes a self-verification expectation from `PROVED` to a weaker result such as `UNSUPPORTED`, `UNKNOWN`, or `VACUOUS`.

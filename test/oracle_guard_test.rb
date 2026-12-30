@@ -433,6 +433,54 @@ class OracleGuardTest < Minitest::Test
     assert result[:status], result[:output]
   end
 
+  def test_weakened_class_new_parent_contract_fails
+    with_block_contract_repo do |dir|
+      path = File.join(dir, "test/runtime_test.rb")
+      write(dir, "test/runtime_test.rb", File.read(path).sub("ensures { |x, result| result == x + 1 }", "ensures { true }"))
+      commit(dir, "weaken Class.new(parent) contract")
+      assert_flagged run_guard(dir), /runtime_test\.rb|anonymous|ensures/
+    end
+  end
+
+  def test_deleted_class_eval_contract_fails
+    with_block_contract_repo do |dir|
+      path = File.join(dir, "test/runtime_test.rb")
+      source = File.read(path).sub(/contract do\n\s*ensures \{ \|result\| result == 1 \}\n\s*end\n/, "")
+      write(dir, "test/runtime_test.rb", source)
+      commit(dir, "delete class_eval contract")
+      assert_flagged run_guard(dir), /runtime_test\.rb|anonymous|ensures/
+    end
+  end
+
+  def test_comment_above_class_new_block_passes
+    with_block_contract_repo do |dir|
+      path = File.join(dir, "test/runtime_test.rb")
+      write(dir, "test/runtime_test.rb", File.read(path).sub("child = Class.new(parent) do", "# harmless\n    child = Class.new(parent) do"))
+      commit(dir, "comment above Class.new")
+      result = run_guard(dir)
+      assert result[:status], result[:output]
+    end
+  end
+
+  def test_anonymous_contract_file_renamed_out_of_test_discovery_fails
+    result = anonymous_repo do |dir|
+      FileUtils.mv(File.join(dir, "test/runtime_test.rb"), File.join(dir, "test/runtime_disabled.rb"))
+      commit(dir, "rename out of discovery")
+      run_guard(dir)
+    end
+    assert_flagged result, /runtime_test\.rb|anonymous/
+  end
+
+  def test_anonymous_contract_file_moved_to_examples_fails
+    result = anonymous_repo do |dir|
+      FileUtils.mkdir_p(File.join(dir, "examples"))
+      FileUtils.mv(File.join(dir, "test/runtime_test.rb"), File.join(dir, "examples/runtime_test.rb"))
+      commit(dir, "move anonymous contracts to examples")
+      run_guard(dir)
+    end
+    assert_flagged result, /runtime_test\.rb|anonymous/
+  end
+
   def test_top_level_trustmark_disable_fails
     source = BASE_FILES.fetch("examples/counts.rb") + "::Trustmark.disable!\n"
     assert_flagged guard_change("examples/counts.rb", source), /disable!/
@@ -462,6 +510,41 @@ class OracleGuardTest < Minitest::Test
     with_repo do |dir|
       write(dir, path, contents)
       commit(dir, "update base #{path}")
+      git(dir, "branch", "-f", "main", "HEAD")
+      yield dir
+    end
+  end
+
+  def with_block_contract_repo
+    with_repo do |dir|
+      write(dir, "test/runtime_test.rb", <<~RUBY)
+        class RuntimeTest
+          def test_super_and_original_receiver
+            parent = Class.new { def calculate(x) = x }
+            child = Class.new(parent) do
+              extend Trustmark
+              contract do
+                ensures { |x, result| result == x + 1 }
+              end
+              def calculate(x)
+                super + 1
+              end
+            end
+          end
+
+          def test_class_method_contract_does_not_attach_to_the_next_instance_method
+            klass = Class.new { extend Trustmark }
+            klass.class_eval do
+              contract do
+                ensures { |result| result == 1 }
+              end
+              def self.bad = 0
+              def normal = 2
+            end
+          end
+        end
+      RUBY
+      commit(dir, "add block-bodied contracts")
       git(dir, "branch", "-f", "main", "HEAD")
       yield dir
     end
