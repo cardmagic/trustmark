@@ -129,7 +129,8 @@ module Trustmark
       sexp = Ripper.sexp(source)
       return false unless sexp
 
-      eval_call_sources(sexp, line).any? do |call|
+      context = { source: source, records: nil }
+      eval_call_sources(sexp, line, context).any? do |call|
         target = eval_target_path(method, eval_frame, call)
         next false unless target && File.file?(target) && read_source(target)
 
@@ -139,21 +140,24 @@ module Trustmark
       false
     end
 
-    def eval_call_sources(node, line, calls = [])
+    def eval_call_sources(node, line, context, calls = [], parents = [])
       return calls unless node.is_a?(Array)
 
       arguments = eval_call_arguments_at(node, line)
       if arguments
         args = eval_call_arguments(arguments)
         if args.length >= 2
-          source = static_string_value(args[0])
+          position = eval_first_position(args[0]) || [line, 0]
+          source = eval_source_value(args[0], context, position, parents)
           calls << { source: source, file_argument: args[1] } if source
         end
       end
 
+      parents.push(node)
       node.each do |child|
-        eval_call_sources(child, line, calls) if child.is_a?(Array)
+        eval_call_sources(child, line, context, calls, parents) if child.is_a?(Array)
       end
+      parents.pop
       calls
     end
 
@@ -212,6 +216,382 @@ module Trustmark
         value << part[1]
       end
       value
+    end
+
+    EVAL_SCOPE_TAGS = %i[def defs class module sclass program].freeze
+    EVAL_CONSTANT_SCOPE_TAGS = %i[class module sclass program].freeze
+    EVAL_SOURCE_TOKEN_TYPES = %i[@ident @const @ivar @cvar @gvar].freeze
+    EVAL_REFERENCE_TOKEN_TYPES = %i[@ident @const].freeze
+    EVAL_STRING_METHODS = %w[freeze dup to_s].freeze
+    EVAL_PLACEHOLDER = "trustmark_eval_source".freeze
+
+    def eval_source_value(node, context, position, parents = [])
+      return nil unless node.is_a?(Array)
+
+      case node[0]
+      when :string_literal
+        eval_string_template(node, context)
+      when :string_concat
+        parts = node.drop(1).map do |part|
+          eval_source_value(part, context, eval_first_position(part) || position, parents)
+        end
+        parts.empty? || parts.any?(&:nil?) ? nil : parts.join
+      when :paren
+        eval_source_value(node[1], context, position, parents)
+      when :var_ref, :vcall
+        token = node[1]
+        return nil unless token.is_a?(Array) && EVAL_REFERENCE_TOKEN_TYPES.include?(token[0])
+
+        eval_identifier_template(token, context, token[2] || position, parents)
+      when :top_const_ref
+        token = node[1]
+        return nil unless token.is_a?(Array) && token[0] == :@const
+
+        eval_identifier_template(token, context, token[2] || position, parents, top_level: true)
+      when :call
+        method = node[3]
+        return nil unless node.length == 4 && method.is_a?(Array) && method[0] == :@ident &&
+          EVAL_STRING_METHODS.include?(method[1])
+
+        eval_source_value(node[1], context, eval_first_position(node[1]) || position, parents)
+      end
+    end
+
+    def eval_identifier_template(token, context, position, parents, top_level: false)
+      name = token[1]
+      return nil unless name.is_a?(String) && !name.empty? && position.is_a?(Array)
+
+      scopes =
+        if top_level
+          [parents.reverse.find { |node| node[0] == :program }].compact
+        elsif token[0] == :@const
+          eval_constant_scopes(parents)
+        else
+          [eval_enclosing_scope(parents)].compact
+        end
+
+      scopes.each do |scope|
+        candidates = eval_scope_assignments(scope, name, position)
+        next if candidates.empty?
+
+        return nil unless candidates.length == 1
+
+        candidate = candidates.first
+        value = candidate[:value]
+        return nil unless value
+
+        value_position = eval_first_position(value) || candidate[:position]
+        return eval_source_value(value, context, value_position, parents)
+      end
+      nil
+    end
+
+    def eval_scope_assignments(scope, name, position)
+      found = []
+      collect_eval_assignments(scope, scope, name, found)
+      found.select { |candidate| eval_position_before?(candidate[:position], position) }
+    end
+
+    def collect_eval_assignments(node, root, name, found)
+      return unless node.is_a?(Array)
+      return if !node.equal?(root) && EVAL_SCOPE_TAGS.include?(node[0])
+
+      case node[0]
+      when :assign
+        if eval_var_field_name(node[1]) == name
+          found << { value: node[2], position: eval_first_position(node[1]) }
+        end
+      when :opassign, :massign
+        if eval_assignment_target_contains?(node[1], name)
+          found << { value: nil, position: eval_first_position(node[1]) }
+        end
+      end
+
+      node.each do |child|
+        collect_eval_assignments(child, root, name, found) if child.is_a?(Array)
+      end
+    end
+
+    def eval_var_field_name(node)
+      return nil unless node.is_a?(Array) && node[0] == :var_field
+
+      token = node[1]
+      token[1] if token.is_a?(Array) && EVAL_SOURCE_TOKEN_TYPES.include?(token[0])
+    end
+
+    def eval_assignment_target_contains?(node, name)
+      return false unless node.is_a?(Array)
+      return true if eval_var_field_name(node) == name
+
+      node.any? { |child| child.is_a?(Array) && eval_assignment_target_contains?(child, name) }
+    end
+
+    def eval_enclosing_scope(parents)
+      parents.reverse.find { |node| EVAL_SCOPE_TAGS.include?(node[0]) }
+    end
+
+    def eval_constant_scopes(parents)
+      parents.reverse.select { |node| EVAL_CONSTANT_SCOPE_TAGS.include?(node[0]) }
+    end
+
+    def eval_position_before?(earlier, later)
+      return false unless earlier.is_a?(Array) && later.is_a?(Array)
+
+      earlier[0] < later[0] || (earlier[0] == later[0] && earlier[1] < later[1])
+    end
+
+    def eval_first_position(node)
+      return nil unless node.is_a?(Array)
+
+      if node[0].is_a?(Symbol) && node[0].to_s.start_with?("@") &&
+         node[2].is_a?(Array) && node[2][0].is_a?(Integer) && node[2][1].is_a?(Integer)
+        return node[2]
+      end
+
+      node.each do |child|
+        found = eval_first_position(child)
+        return found if found
+      end
+      nil
+    end
+
+    def eval_string_template(node, context)
+      content = node[1]
+      return nil unless content.is_a?(Array) && content[0] == :string_content
+
+      build_eval_string_records(context)
+      record = eval_string_record(content, context)
+      return nil unless record
+
+      eval_record_template(record, context)
+    end
+
+    def build_eval_string_records(context)
+      return if context[:records]
+
+      source = context[:source]
+      raw = source.b
+      offsets = eval_line_offsets(raw)
+      tokens = []
+      Ripper.lex(source).each do |(position, event, text)|
+        start = eval_offset(offsets, position)
+        next unless start
+
+        tokens << {
+          index: tokens.length, position: position, event: event, text: text,
+          start: start, finish: start + text.bytesize
+        }
+      end
+
+      records = []
+      content_map = {}
+      strings = []
+      heredocs = []
+
+      tokens.each do |token|
+        case token[:event]
+        when :on_tstring_beg
+          record = {
+            kind: :string, beg_text: token[:text], begin_offset: token[:start], open_offset: token[:start],
+            spans: [], depth: 0
+          }
+          strings << record
+          records << record
+        when :on_tstring_end
+          record = strings.pop
+          record[:end_offset] = token[:finish] if record
+        when :on_heredoc_beg
+          record = {
+            kind: :heredoc, beg_text: token[:text], beg_position: token[:position],
+            marker: eval_heredoc_marker(token[:text]), open_offset: token[:start],
+            spans: [], depth: 0
+          }
+          heredocs << record
+          records << record
+        when :on_heredoc_end
+          marker = token[:text].strip
+          index = heredocs.index { |candidate| candidate[:marker] == marker }
+          record = index ? heredocs.delete_at(index) : heredocs.shift
+          if record
+            record[:heredoc_end_start] = token[:start]
+            record[:end_offset] = token[:finish]
+          end
+        when :on_tstring_content
+          record = eval_active_record(strings, heredocs)
+          content_map[token[:start]] = record if record
+        when :on_embexpr_beg
+          record = eval_active_record(strings, heredocs)
+          if record
+            record[:span_start] = token[:start] if record[:depth].zero?
+            record[:depth] += 1
+          end
+        when :on_embexpr_end
+          record = eval_active_record(strings, heredocs)
+          next unless record && record[:depth].positive?
+
+          record[:depth] -= 1
+          if record[:depth].zero? && record[:span_start]
+            record[:spans] << [record[:span_start], token[:finish]]
+            record[:span_start] = nil
+          end
+        when :on_embvar
+          record = eval_active_record(strings, heredocs)
+          following = tokens[token[:index] + 1]
+          record[:spans] << [token[:start], following[:finish]] if record && following
+        end
+      end
+
+      records.select { |record| record[:kind] == :heredoc }
+        .group_by { |record| record[:beg_position][0] }
+        .each_value { |group| group.each { |record| record[:multi] = true } if group.size > 1 }
+
+      records.each do |record|
+        next unless record[:kind] == :heredoc
+        next if record[:multi]
+
+        body_start = offsets[record[:beg_position][0]]
+        body_end = record[:heredoc_end_start]
+        next unless body_start && body_end && body_end >= body_start
+
+        record[:body_start] = body_start
+        record[:body_end] = body_end
+      end
+
+      context[:raw] = raw
+      context[:offsets] = offsets
+      context[:records] = records
+      context[:content_map] = content_map
+    end
+
+    def eval_active_record(strings, heredocs)
+      string = strings.last
+      heredoc = eval_active_heredoc(heredocs)
+      return string if heredoc.nil?
+      return heredoc if string.nil?
+
+      string[:open_offset] > heredoc[:open_offset] ? string : heredoc
+    end
+
+    def eval_active_heredoc(heredocs)
+      return nil if heredocs.empty?
+
+      latest = heredocs.map { |record| record[:beg_position][0] }.max
+      heredocs.find { |record| record[:beg_position][0] == latest }
+    end
+
+    def eval_heredoc_marker(beg_text)
+      modifier = beg_text[/\A<<([~-]?)/, 1]
+      return nil unless modifier
+
+      beg_text[(2 + modifier.length)..].delete_prefix("'").delete_prefix('"').delete_suffix("'").delete_suffix('"')
+    end
+
+    def eval_line_offsets(raw)
+      offsets = [0]
+      index = 0
+      while (newline = raw.index("\n".b, index))
+        offsets << newline + 1
+        index = newline + 1
+      end
+      offsets
+    end
+
+    def eval_offset(offsets, position)
+      line, column = position
+      return nil unless line.is_a?(Integer) && column.is_a?(Integer) && line >= 1
+
+      start = offsets[line - 1]
+      start && start + column
+    end
+
+    def eval_string_record(parts, context)
+      first_chunk = parts.drop(1).find { |part| part.is_a?(Array) && part[0] == :@tstring_content }
+      if first_chunk
+        offset = eval_offset(context[:offsets], first_chunk[2])
+        record = context[:content_map][offset] if offset
+        return record if record
+      end
+
+      position = eval_first_position(parts)
+      return nil unless position
+
+      offset = eval_offset(context[:offsets], position)
+      return nil unless offset
+
+      candidates = context[:records].select do |record|
+        start_offset = record[:begin_offset] || record[:body_start]
+        end_offset = record[:end_offset] || record[:body_end]
+        start_offset && end_offset && offset >= start_offset && offset <= end_offset
+      end
+      candidates.min_by { |record| record[:begin_offset] || record[:body_start] }
+    end
+
+    def eval_record_template(record, context)
+      source_encoding = context[:source].encoding
+      placeholder = EVAL_PLACEHOLDER.b
+      if record[:kind] == :string
+        return nil unless record[:end_offset]
+        return nil if record[:beg_text].start_with?("`", "%x", "%X")
+
+        bytes = context[:raw].byteslice(record[:begin_offset]...record[:end_offset])
+        modified = eval_replace_spans(bytes, record[:begin_offset], record[:spans], placeholder)
+      else
+        return nil unless record[:body_start] && record[:body_end]
+
+        beg = record[:beg_text]
+        return nil if beg.include?("`")
+
+        modifier = beg[/\A<<([~-]?)/, 1]
+        return nil unless modifier
+
+        rest = beg[(2 + modifier.length)..]
+        single = rest.start_with?("'")
+        marker = rest.delete_prefix("'").delete_prefix('"').delete_suffix("'").delete_suffix('"')
+        return nil if marker.empty?
+
+        bytes = context[:raw].byteslice(record[:body_start]...record[:body_end])
+        body = eval_replace_spans(bytes, record[:body_start], record[:spans], placeholder)
+        synthetic = "TRUSTMARK_EVAL_HEREDOC"
+        synthetic += "_" while body.split("\n").any? { |line| line.strip == synthetic }
+        quoted = single ? "'#{synthetic}'" : synthetic
+        modified = +"<<#{modifier}#{quoted}\n".b
+        modified << body
+        modified << "#{synthetic}\n".b
+      end
+      modified = modified.force_encoding(source_encoding)
+
+      sexp = Ripper.sexp(modified)
+      return nil unless sexp
+      return nil if eval_active_interpolation?(sexp)
+
+      value = eval(modified)
+      value.is_a?(String) ? value : nil
+    rescue SyntaxError, ArgumentError, EncodingError
+      nil
+    end
+
+    def eval_replace_spans(bytes, origin, spans, placeholder)
+      out = +"".b
+      finish = origin + bytes.bytesize
+      cursor = origin
+      spans.select { |start_offset, end_offset| start_offset >= origin && start_offset < finish && end_offset > origin }
+           .sort_by(&:first).each do |start_offset, end_offset|
+        end_offset = [end_offset, finish].min
+        next if end_offset <= cursor
+
+        out << bytes.byteslice(cursor - origin, start_offset - cursor) if start_offset > cursor
+        out << placeholder
+        cursor = end_offset
+      end
+      out << bytes.byteslice(cursor - origin, finish - cursor) if cursor < finish
+      out
+    end
+
+    def eval_active_interpolation?(node)
+      return false unless node.is_a?(Array)
+      return true if %i[string_embexpr string_dvar xstring_literal].include?(node[0])
+
+      node.any? { |child| child.is_a?(Array) && eval_active_interpolation?(child) }
     end
 
     def eval_target_path(method, eval_frame, call)

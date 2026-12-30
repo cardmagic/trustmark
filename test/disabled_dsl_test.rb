@@ -134,6 +134,48 @@ class DisabledDslTest < Minitest::Test
     RUBY
   }.freeze
 
+  NAMED_EVAL_INERT_CASES = {
+    "named_eval_escaped_self" => <<~RUBY,
+      klass = Class.new do
+        extend Trustmark
+        class_eval("contract { requires { |value| value > 0 } }\\ndef self.call(value) = value", __FILE__, __LINE__ + 1)
+      end
+      RESULT = klass.call(-1)
+    RUBY
+    "named_eval_interpolated_self" => <<~RUBY,
+      klass = Class.new do
+        extend Trustmark
+        minimum = 0
+        class_eval(<<~EVAL, __FILE__, __LINE__ + 1)
+          contract { requires { |value| value > \#{minimum} } }
+          def self.call(value) = value
+        EVAL
+      end
+      RESULT = klass.call(-1)
+    RUBY
+    "named_eval_variable_self" => <<~RUBY,
+      klass = Class.new do
+        extend Trustmark
+        source = <<~EVAL
+          contract { requires { |value| value > 0 } }
+          def self.call(value) = value
+        EVAL
+        class_eval(source, __FILE__, __LINE__ + 1)
+      end
+      RESULT = klass.call(-1)
+    RUBY
+    "named_eval_generated_interpolated" => <<~RUBY
+      klass = Class.new do
+        extend Trustmark
+        contract { requires { |value| value > 0 } }
+        class_eval(<<~EVAL, __FILE__, __LINE__ + 1)
+          define_singleton_method(:call) { |value| value }
+        EVAL
+      end
+      RESULT = klass.call(-1)
+    RUBY
+  }.freeze
+
   def test_dsl_entry_points_load_and_enforce_only_when_enabled
     %w[trustmark trustmark-runtime].each do |library|
       [false, true].each do |enabled|
@@ -153,6 +195,17 @@ class DisabledDslTest < Minitest::Test
 
   def test_disabled_file_less_eval_singleton_methods_are_inert
     INERT_CASES.each do |name, body|
+      %w[trustmark trustmark-runtime].each do |library|
+        status, stdout, stderr = run_case(library, false, body)
+        detail = "#{stdout}#{stderr}"
+        assert status, "#{library} disabled #{name}: #{detail}"
+        assert_equal "-1", stdout.strip, "#{library} disabled #{name}: #{detail}"
+      end
+    end
+  end
+
+  def test_disabled_named_eval_singleton_methods_are_inert
+    NAMED_EVAL_INERT_CASES.each do |name, body|
       %w[trustmark trustmark-runtime].each do |library|
         status, stdout, stderr = run_case(library, false, body)
         detail = "#{stdout}#{stderr}"

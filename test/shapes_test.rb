@@ -297,6 +297,139 @@ class ShapesTest < Minitest::Test
     assert_raises(Trustmark::PreconditionError) { other.call(-1) }
   end
 
+  def test_named_eval_string_with_escapes_and_interpolation_keeps_singleton_contracts
+    escaped = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self.call(x)\n  x\nend", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 2, escaped.call(2)
+    assert_raises(Trustmark::PreconditionError) { escaped.call(-1) }
+
+    limit = 0
+    interpolated = Class.new do
+      extend Trustmark
+      class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+        contract { requires { |x| x > #{limit} } }
+        def self.call(x) = x
+      RUBY
+    end
+    assert_equal 3, interpolated.call(3)
+    assert_raises(Trustmark::PreconditionError) { interpolated.call(-1) }
+
+    frozen = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self.call(x) = x".freeze, __FILE__, __LINE__ + 1)
+    end
+    assert_equal 4, frozen.call(4)
+    assert_raises(Trustmark::PreconditionError) { frozen.call(-1) }
+  end
+
+  def test_named_eval_string_from_local_variable_keeps_singleton_contracts
+    klass = Class.new do
+      extend Trustmark
+      source = <<~RUBY
+        contract { requires { |x| x > 0 } }
+        def self.call(x) = x
+      RUBY
+      class_eval(source, __FILE__, __LINE__ + 1)
+    end
+    assert_equal 2, klass.call(2)
+    assert_raises(Trustmark::PreconditionError) { klass.call(-1) }
+
+    other = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      body = "def self.call(x) = x"
+      module_eval(body, __FILE__, __LINE__ + 1)
+    end
+    assert_equal 3, other.call(3)
+    assert_raises(Trustmark::PreconditionError) { other.call(-1) }
+  end
+
+  def test_named_eval_string_from_ambiguous_or_computed_source_raises_declaration_error
+    assert_raises(Trustmark::DeclarationError) do
+      ambiguous = "def self.call(x) = x"
+      ambiguous = "def self.call(x) = x + 1"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(ambiguous, __FILE__, __LINE__ + 1)
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      parts = ["def self.call(x) = x"]
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(parts.join, __FILE__, __LINE__ + 1)
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      name = "call"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          def self.#{name}(x) = x
+        RUBY
+      end
+    end
+  end
+
+  def test_pending_contract_rejects_generated_singletons_in_resolvable_eval_strings
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("define_singleton_method(:call) { |x| x }", __FILE__, __LINE__ + 1)
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      tag = "call"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          define_singleton_method(:#{tag}) { |x| x }
+        RUBY
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      generated = "define_singleton_method(:call) { |x| x }"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(generated, __FILE__, __LINE__ + 1)
+      end
+    end
+  end
+
+  def test_resolvable_named_eval_strings_keep_singleton_contracts_in_full_gem
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_resolvable_eval_singletons.rb")
+    File.write(path, resolvable_eval_singleton_source("trustmark"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+    assert_equal "ok", output.lines.last.to_s.strip, output
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_runtime_only_resolvable_named_eval_strings_keep_singleton_contracts
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_runtime_resolvable_eval_singletons.rb")
+    File.write(path, resolvable_eval_singleton_source("trustmark-runtime"))
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, output
+    assert_includes output, "ok"
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   HEREDOC_DECOY_LINE = __LINE__ + 2
   HEREDOC_DECOY = <<~RUBY
     class << self
@@ -1021,6 +1154,140 @@ class ShapesTest < Minitest::Test
         raise "sig skipped"
       rescue TypeError
       end
+    OUTER
+  end
+
+  def resolvable_eval_singleton_source(library)
+    enable = library == "trustmark-runtime" ? "Trustmark.enable!" : ""
+    <<~OUTER
+      require #{library.inspect}
+      require "sorbet-runtime"
+      #{enable}
+
+      def reject(label)
+        yield
+        raise "\#{label}: accepted"
+      rescue Trustmark::DeclarationError => error
+        raise "\#{label}: \#{error.message}" unless error.message.include?("does not support singleton methods")
+      end
+
+      def assert_enforced(label, klass, expected)
+        raise "\#{label}: result" unless klass.call(expected) == expected
+        begin
+          klass.call(-1)
+          raise "\#{label}: contract skipped"
+        rescue Trustmark::PreconditionError
+        end
+      end
+
+      def escaped_case
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval("def self.call(x)\\n  x\\nend", __FILE__, __LINE__ + 1)
+        end
+      end
+      assert_enforced("escaped", escaped_case, 2)
+
+      def interpolated_case
+        limit = 0
+        Class.new do
+          extend Trustmark
+          class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+            contract { requires { |x| x > \#{limit} } }
+            def self.call(x) = x
+          RUBY
+        end
+      end
+      assert_enforced("interpolated", interpolated_case, 3)
+
+      def variable_case
+        source = <<~RUBY
+          contract { requires { |x| x > 0 } }
+          def self.call(x) = x
+        RUBY
+        Class.new do
+          extend Trustmark
+          class_eval(source, __FILE__, __LINE__ + 1)
+        end
+      end
+      assert_enforced("variable", variable_case, 4)
+
+      def module_eval_variable_case
+        source = "def self.call(x) = x"
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          module_eval(source, __FILE__, __LINE__ + 1)
+        end
+      end
+      assert_enforced("module_eval variable", module_eval_variable_case, 5)
+
+      class ResolvableEvalConstantContract
+        SOURCE = "def self.call(x) = x".freeze
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(SOURCE, __FILE__, __LINE__ + 1)
+      end
+      assert_enforced("constant", ResolvableEvalConstantContract, 6)
+
+      TOP_SOURCE = "def self.call(x) = x"
+      def top_constant_case
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(::TOP_SOURCE, __FILE__, __LINE__ + 1)
+        end
+      end
+      assert_enforced("top constant", top_constant_case, 7)
+
+      reject("escaped generated") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval("define_singleton_method(:call) { |x| x }", __FILE__, __LINE__ + 1)
+        end
+      end
+
+      reject("interpolated generated") do
+        tag = "call"
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+            define_singleton_method(:\#{tag}) { |x| x }
+          RUBY
+        end
+      end
+
+      reject("variable generated") do
+        generated = "define_singleton_method(:call) { |x| x }"
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(generated, __FILE__, __LINE__ + 1)
+        end
+      end
+
+      reject("module_eval escaped generated") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          module_eval("define_singleton_method(:call) { |x| x }", __FILE__, __LINE__ + 1)
+        end
+      end
+
+      reject("ambiguous variable") do
+        ambiguous = "def self.call(x) = x"
+        ambiguous = "def self.call(x) = x + 1"
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(ambiguous, __FILE__, __LINE__ + 1)
+        end
+      end
+
+      print "ok"
     OUTER
   end
 

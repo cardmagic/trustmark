@@ -88,10 +88,17 @@ when those methods are defined. A signed `module_function` keeps both the
 Sorbet check and the contract, and a literal default matches plain Ruby.
 A pending contract on `def self.x` or on a method inside `class << self`
 still loads when that declaration is written in a `class_eval` or `module_eval`
-string that names a file. A pending contract followed by `define_singleton_method`,
-by any other singleton method that was not declared with `def self.x` or inside
-`class << self`, or by a singleton declaration in a `class_eval` or `module_eval`
-string that does not name a file, raises `Trustmark::DeclarationError` at load. Contracts preserve normal return
+string that names a file and Trustmark can resolve the source from the call
+site: a literal string (including escapes and heredocs) or a single earlier
+local-variable or constant assignment whose value is a literal. Interpolation
+is allowed when the declaration itself is written in the literal; a declaration
+whose name or form comes from interpolation cannot be verified and raises
+`Trustmark::DeclarationError`. A pending contract followed by
+`define_singleton_method`, by any other singleton
+method that was not declared with `def self.x` or inside `class << self`, or by
+a singleton declaration in a `class_eval` or `module_eval` string that does not
+name a file or whose source Trustmark cannot resolve, raises
+`Trustmark::DeclarationError` at load. Contracts preserve normal return
 values and pass the caller's block through unchanged.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
