@@ -812,6 +812,147 @@ class StatefulContractsTest < Minitest::Test
     assert_equal 1, custom_lt_class.new.ok(1)
   end
 
+  def test_concern_style_block_only_included_and_prepended_hooks_work_after_extend_trustmark
+    concern_style = Module.new do
+      def included(base = nil, &block)
+        return (@included_blocks ||= []) << block if base.nil? && block
+
+        super
+      end
+
+      def prepended(base = nil, &block)
+        return (@prepended_blocks ||= []) << block if base.nil? && block
+
+        super
+      end
+
+      def extended(base = nil, &block)
+        return (@extended_blocks ||= []) << block if base.nil? && block
+
+        super
+      end
+    end
+
+    mod = Module.new do
+      extend concern_style
+      extend Trustmark
+
+      included { :included_hook }
+      prepended { :prepended_hook }
+      extended { :extended_hook }
+    end
+
+    assert_equal 1, mod.instance_variable_get(:@included_blocks).length
+    assert_equal 1, mod.instance_variable_get(:@prepended_blocks).length
+    assert_equal 1, mod.instance_variable_get(:@extended_blocks).length
+  end
+
+  def test_live_invariant_lookup_sees_late_extend_and_unmarked_ancestor_changes
+    inv_mod = Module.new do
+      extend Trustmark
+
+      invariant { check { @v >= 0 } }
+    end
+
+    # Case 1: class method with stateful contract (and plain contract) extended
+    # with an invariant-bearing module after warming calls.
+    klass_with_class_methods = Class.new do
+      extend Trustmark
+
+      @v = 0
+
+      class << self
+        contract do
+          runtime_only
+          snapshot { @v }
+          ensures { |_x, _r, _b| true }
+        end
+        def set_stateful(x)
+          @v = x
+        end
+
+        contract do
+          runtime_only
+          ensures { |_x, _r| true }
+        end
+        def set_plain(x)
+          @v = x
+        end
+      end
+    end
+
+    assert_equal 1, klass_with_class_methods.set_stateful(1)
+    assert_equal 2, klass_with_class_methods.set_plain(2)
+    klass_with_class_methods.extend(inv_mod)
+    assert_raises(Trustmark::InvariantError) { klass_with_class_methods.set_stateful(-1) }
+    assert_raises(Trustmark::InvariantError) { klass_with_class_methods.set_plain(-1) }
+
+    # Case 2: plain unmarked superclass includes a plain unmarked module that
+    # already includes an invariant-bearing module, after warming the subclass.
+    plain_intermediate = Module.new do
+      include inv_mod
+    end
+    unmarked_super = Class.new do
+      def initialize
+        @v = 0
+      end
+    end
+    subclass = Class.new(unmarked_super) do
+      extend Trustmark
+
+      contract do
+        runtime_only
+        snapshot { @v }
+        ensures { |_x, _r, _b| true }
+      end
+      def set(x)
+        @v = x
+      end
+    end
+
+    obj = subclass.new
+    assert_equal 1, obj.set(1)
+    unmarked_super.include(plain_intermediate)
+    assert_raises(Trustmark::InvariantError) { obj.set(-1) }
+
+    # Extending a BasicObject with a Trustmark module must not call is_a?
+    plain_tm_mod = Module.new do
+      extend Trustmark
+    end
+    basic_obj = BasicObject.new
+    Kernel.instance_method(:extend).bind_call(basic_obj, plain_tm_mod)
+    Kernel.instance_method(:extend).bind_call(basic_obj, inv_mod)
+
+    # Nearest-ancestor invariant runs before parent invariant when both fail
+    order = []
+    parent_order = Class.new do
+      extend Trustmark
+      invariant do
+        check do
+          order << :parent
+          @v >= 0
+        end
+      end
+      def initialize = (@v = 0)
+    end
+    child_order = Class.new(parent_order) do
+      extend Trustmark
+      invariant do
+        check do
+          order << :child
+          @v >= 0
+        end
+      end
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def set(x) = (@v = x)
+    end
+    assert_raises(Trustmark::InvariantError) { child_order.new.set(-1) }
+    assert_equal [:child], order
+  end
+
   def test_cross_fiber_nested_call_checks_invariant_independently
     klass = Class.new do
       extend Trustmark
