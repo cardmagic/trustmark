@@ -20,9 +20,9 @@ module Trustmark
       clamp: "clamp requires proved min <= max"
     }.freeze
 
-    DANGEROUS_CONSTANT_METHODS = [
-      :const_set, :remove_const, :autoload, :send, :__send__, :public_send,
-      :eval, :class_eval, :module_eval, :instance_eval
+    DANGEROUS_CONSTANT_METHODS = %w[
+      const_set remove_const autoload send __send__ public_send
+      eval class_eval module_eval instance_eval
     ].freeze
 
     require_relative "verifier/internal_arithmetic"
@@ -333,14 +333,17 @@ module Trustmark
           inventory_container(node, scope, definitions, constants_state, direct_body)
         when Prism::DefNode
           inventory_def(node, scope, definitions, constants_state)
-          scan_constant_hazards(node.body, constants_state)
+          node.compact_child_nodes.each { |child| scan_constant_hazards(child, constants_state) }
         when Prism::AliasMethodNode
           definitions[[scope, literal_method_name(node.new_name)]] += 1
           record_alias_hazard(node.old_name, constants_state)
         when Prism::UndefNode
           node.names.each { |name| definitions[[scope, literal_method_name(name)]] += 1 }
         when Prism::SymbolNode, Prism::StringNode
-          record_dangerous_symbol(node, constants_state)
+          record_dangerous_name(node, constants_state)
+        when Prism::InterpolatedSymbolNode
+          constants_state[:invalid_all] = true
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
         when Prism::ConstantWriteNode
           record_constant_write(node, scope, container_id, constants_state, direct_body)
           inventory(node.value, scope, container_id, definitions, constants_state, false)
@@ -380,7 +383,9 @@ module Trustmark
         when Prism::AliasMethodNode
           record_alias_hazard(node.old_name, constants_state)
         when Prism::SymbolNode, Prism::StringNode
-          record_dangerous_symbol(node, constants_state)
+          record_dangerous_name(node, constants_state)
+        when Prism::InterpolatedSymbolNode
+          constants_state[:invalid_all] = true
         when Prism::ConstantWriteNode, Prism::ConstantOrWriteNode, Prism::ConstantAndWriteNode,
              Prism::ConstantOperatorWriteNode, Prism::ConstantTargetNode
           invalidate_constant_name(constants_state, node.name)
@@ -480,6 +485,7 @@ module Trustmark
         record_eval_call(node, constants_state)
         record_method_lookup_call(node, constants_state)
         record_alias_method_call(node, constants_state)
+        record_to_proc_call(node, constants_state)
       end
 
       def record_constant_call(node, constants_state)
@@ -503,8 +509,8 @@ module Trustmark
       def record_method_lookup_call(node, constants_state)
         return unless [:method, :public_method, :instance_method, :public_instance_method].include?(node.name)
 
-        target = literal_symbol_or_string(node.arguments&.arguments&.first)
-        constants_state[:invalid_all] = true if target.nil? || DANGEROUS_CONSTANT_METHODS.include?(target)
+        target = literal_name_string(node.arguments&.arguments&.first)
+        constants_state[:invalid_all] = true if target.nil? || dangerous_constant_name?(target)
       end
 
       def record_alias_method_call(node, constants_state)
@@ -514,25 +520,37 @@ module Trustmark
         record_alias_hazard(old_arg, constants_state)
       end
 
-      def record_alias_hazard(node, constants_state)
-        sym = literal_symbol_or_string(node)
-        constants_state[:invalid_all] = true if sym.nil? || DANGEROUS_CONSTANT_METHODS.include?(sym)
-      end
-
-      def record_dangerous_symbol(node, constants_state)
-        sym = literal_symbol_or_string(node)
-        constants_state[:invalid_all] = true if sym && DANGEROUS_CONSTANT_METHODS.include?(sym)
-      end
-
-      def invalidate_named_arg(arg, constants_state)
-        name = literal_symbol_or_string(arg)
-        return constants_state[:invalid_names][name] = true if name
+      def record_to_proc_call(node, constants_state)
+        return constants_state[:invalid_all] = true if [:to_sym, :intern].include?(node.name)
+        return unless node.name == :to_proc
+        return if node.receiver.is_a?(Prism::SymbolNode) && !dangerous_constant_name?(node.receiver.unescaped)
 
         constants_state[:invalid_all] = true
       end
 
-      def literal_symbol_or_string(node)
-        return node.unescaped.to_sym if node.is_a?(Prism::SymbolNode) || node.is_a?(Prism::StringNode)
+      def record_alias_hazard(node, constants_state)
+        name = literal_name_string(node)
+        constants_state[:invalid_all] = true if name.nil? || dangerous_constant_name?(name)
+      end
+
+      def record_dangerous_name(node, constants_state)
+        name = literal_name_string(node)
+        constants_state[:invalid_all] = true if name && dangerous_constant_name?(name)
+      end
+
+      def dangerous_constant_name?(text)
+        text.valid_encoding? && text.ascii_only? && DANGEROUS_CONSTANT_METHODS.include?(text)
+      end
+
+      def invalidate_named_arg(arg, constants_state)
+        name = literal_name_string(arg)
+        return constants_state[:invalid_names][name.to_sym] = true if name && name.valid_encoding?
+
+        constants_state[:invalid_all] = true
+      end
+
+      def literal_name_string(node)
+        return node.unescaped if node.is_a?(Prism::SymbolNode) || node.is_a?(Prism::StringNode)
 
         nil
       end

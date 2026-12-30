@@ -1243,7 +1243,7 @@ class VerifierIntegerExtensionsTest < Minitest::Test
         end
         "const_set".to_sym.to_proc.call(Foo, :X, 9)
       RUBY
-      inherited_compact_path_prefix: <<~RUBY
+      inherited_compact_path_prefix: <<~RUBY,
         class Base
           class Foo; end
         end
@@ -1266,6 +1266,64 @@ class VerifierIntegerExtensionsTest < Minitest::Test
           end
         end
       RUBY
+      def_default_param_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        class Zed
+          def self.go(v = Foo.const_set(:X, 9)) = v
+        end
+      RUBY
+      def_receiver_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        def (Foo.const_set(:X, 9); Object).go = 1
+      RUBY
+      interpolated_symbol_to_proc: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        :"const_\#{'set'}".to_proc.call(Foo, :X, 9)
+      RUBY
+      concatenated_string_to_sym_to_proc: <<~RUBY
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        ("const_" + "set").to_sym.to_proc.call(Foo, :X, 9)
+      RUBY
     }
 
     invalid_cases.each do |label, src|
@@ -1273,11 +1331,12 @@ class VerifierIntegerExtensionsTest < Minitest::Test
       assert_equal :unsupported, res.status, "#{label} must fail closed as :unsupported, got #{res.inspect}"
     end
 
-    # Dynamic method declaration inside an unrelated def body must NOT reject
-    # contracts in the file that do not rely on constants.
+    # Dynamic method declaration inside an unrelated def body and invalid UTF-8
+    # binary strings must NOT reject or crash contracts that do not rely on them.
     unrelated_dynamic_def = <<~RUBY
       class HelperBuilder
         extend Trustmark
+        SIG = "\\xff\\xd8"
 
         def self.build(name)
           define_method(name) { 1 }
