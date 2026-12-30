@@ -223,7 +223,9 @@ module Trustmark
     EVAL_SOURCE_TOKEN_TYPES = %i[@ident @const @ivar @cvar @gvar].freeze
     EVAL_REFERENCE_TOKEN_TYPES = %i[@ident @const].freeze
     EVAL_STRING_METHODS = %w[freeze dup to_s].freeze
-    EVAL_PLACEHOLDER = "trustmark_eval_source".freeze
+    # Interpolated spans are replaced with a non-identifier expression so they
+    # cannot form a singleton method name or receiver in the reconstructed source.
+    EVAL_PLACEHOLDER = "(nil)".freeze
 
     def eval_source_value(node, context, position, parents = [])
       return nil unless node.is_a?(Array)
@@ -236,6 +238,12 @@ module Trustmark
           eval_source_value(part, context, eval_first_position(part) || position, parents)
         end
         parts.empty? || parts.any?(&:nil?) ? nil : parts.join
+      when :binary
+        return nil unless node.length == 4 && node[2] == :+
+
+        left = eval_source_value(node[1], context, eval_first_position(node[1]) || position, parents)
+        right = eval_source_value(node[3], context, eval_first_position(node[3]) || position, parents)
+        left && right ? left + right : nil
       when :paren
         eval_source_value(node[1], context, position, parents)
       when :var_ref, :vcall
@@ -620,7 +628,7 @@ module Trustmark
       return false unless sexp
 
       candidates = []
-      collect_ripper_callables(sexp, name.to_s, nil, { singleton: false, owner: nil }, candidates)
+      collect_ripper_callables(sexp, name.to_s, nil, { singleton: false, owner: nil }, candidates, true)
       candidates.any? { |candidate| candidate[:singleton] }
     rescue SyntaxError, ArgumentError, EncodingError
       false
@@ -738,30 +746,40 @@ module Trustmark
       matches.first[:params] if matches.length == 1
     end
 
-    def collect_ripper_callables(node, name, line, scope, candidates)
+    def collect_ripper_callables(node, name, line, scope, candidates, self_receiver_only = false)
       return unless node.is_a?(Array)
 
       if node[0] == :sclass
-        collect_ripper_callables(node[1], name, line, scope, candidates)
-        collect_ripper_callables(node[2], name, line, scope.merge(singleton: true), candidates)
+        collect_ripper_callables(node[1], name, line, scope, candidates, self_receiver_only)
+        if !self_receiver_only || ripper_self_ref?(node[1])
+          collect_ripper_callables(node[2], name, line, scope.merge(singleton: true), candidates, self_receiver_only)
+        end
         return
       end
 
       if node[0] == :class || node[0] == :module
         nested = scope.merge(owner: nested_owner_name(scope[:owner], ripper_const_name(node[1])), singleton: false)
-        node.drop(1).each { |child| collect_ripper_callables(child, name, line, nested, candidates) }
+        node.drop(1).each do |child|
+          collect_ripper_callables(child, name, line, nested, candidates, self_receiver_only)
+        end
         return
       end
 
       if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && (line.nil? || node[1][2]&.first == line)
         params = ripper_params(node[2])
         candidates << { singleton: scope[:singleton], owner: scope[:owner], params: params } if params
-      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && (line.nil? || node[3][2]&.first == line)
+      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && (line.nil? || node[3][2]&.first == line) &&
+          (!self_receiver_only || ripper_self_ref?(node[1]))
         params = ripper_params(node[4])
         candidates << { singleton: true, owner: scope[:owner], params: params } if params
       end
 
-      node.each { |child| collect_ripper_callables(child, name, line, scope, candidates) }
+      node.each { |child| collect_ripper_callables(child, name, line, scope, candidates, self_receiver_only) }
+    end
+
+    def ripper_self_ref?(node)
+      node.is_a?(Array) && node[0] == :var_ref && node[1].is_a?(Array) &&
+        node[1][0] == :@kw && node[1][1] == "self"
     end
 
     def nested_owner_name(parent, local)

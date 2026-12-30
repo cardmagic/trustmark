@@ -183,10 +183,11 @@ or inside `class << self`, and to `module_function` methods, including signed
 `module_function` methods with literal defaults. A pending contract on a class
 method declared in a `class_eval` or `module_eval` string that names a file
 still loads when Trustmark can resolve the source at the call site: a literal
-string, including escapes and heredocs, or a single earlier local-variable or
-constant assignment. Interpolation is allowed when the `def self.x` or
-`class << self` declaration itself is written in the literal; a declaration
-whose name or form comes from interpolation cannot be verified and raises
+string, including escapes, heredocs and concatenation of literals, or a single
+earlier local-variable or constant assignment. Interpolation is allowed when
+the `def self.x` or `class << self` declaration itself is written in the
+literal; a declaration whose name or form comes from interpolation cannot be
+verified and raises
 `Trustmark::DeclarationError`. A pending contract followed by
 `define_singleton_method`, by any other singleton method that was not declared
 with `def self.x` or inside `class << self`, or by a singleton declaration in a

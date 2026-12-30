@@ -4,9 +4,10 @@
 
 - A pending contract on a singleton method declared in a `class_eval` or
   `module_eval` string that names a file still loads when Trustmark can resolve
-  the source from a literal string (with escapes and heredocs, and
-  interpolation when the declaration itself is written in the literal) or
-  from a single earlier local-variable or constant assignment. A pending
+  the source from a literal string (with escapes, heredocs, concatenated
+  literals, and interpolation when the declaration itself is written in the
+  literal) or from a single earlier local-variable or constant assignment. A
+  pending
   contract followed by `define_singleton_method`, another generated singleton
   method, a singleton method not declared with `def self.x` or inside
   `class << self`, or a singleton declaration in a `class_eval` or `module_eval`

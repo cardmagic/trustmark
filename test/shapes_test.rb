@@ -326,6 +326,24 @@ class ShapesTest < Minitest::Test
     assert_raises(Trustmark::PreconditionError) { frozen.call(-1) }
   end
 
+  def test_named_eval_string_with_concatenated_literal_parts_keeps_singleton_contracts
+    adjacent = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self." "call(x) = x", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 5, adjacent.call(5)
+    assert_raises(Trustmark::PreconditionError) { adjacent.call(-1) }
+
+    added = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self." + "call(x) = x", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 6, added.call(6)
+    assert_raises(Trustmark::PreconditionError) { added.call(-1) }
+  end
+
   def test_named_eval_string_from_local_variable_keeps_singleton_contracts
     klass = Class.new do
       extend Trustmark
@@ -375,6 +393,43 @@ class ShapesTest < Minitest::Test
         contract { requires { |x| x > 0 } }
         class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
           def self.#{name}(x) = x
+        RUBY
+      end
+    end
+  end
+
+  def test_named_eval_string_with_interpolated_declaration_form_raises_declaration_error
+    assert_raises(Trustmark::DeclarationError) do
+      part = "trustmark_eval_source"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          def self.#{part}(x) = x
+        RUBY
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      receiver = "self"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          def #{receiver}.call(x) = x
+        RUBY
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      target = "self"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          class << #{target}
+            def call(x) = x
+          end
         RUBY
       end
     end
@@ -1189,6 +1244,24 @@ class ShapesTest < Minitest::Test
       end
       assert_enforced("escaped", escaped_case, 2)
 
+      def adjacent_literal_case
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval("def self." "call(x) = x", __FILE__, __LINE__ + 1)
+        end
+      end
+      assert_enforced("adjacent literal", adjacent_literal_case, 8)
+
+      def concatenated_literal_case
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval("def self." + "call(x) = x", __FILE__, __LINE__ + 1)
+        end
+      end
+      assert_enforced("concatenated literal", concatenated_literal_case, 9)
+
       def interpolated_case
         limit = 0
         Class.new do
@@ -1284,6 +1357,41 @@ class ShapesTest < Minitest::Test
           extend Trustmark
           contract { requires { |x| x > 0 } }
           class_eval(ambiguous, __FILE__, __LINE__ + 1)
+        end
+      end
+
+      reject("placeholder name") do
+        part = "trustmark_eval_source"
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+            def self.\#{part}(x) = x
+          RUBY
+        end
+      end
+
+      reject("interpolated receiver") do
+        receiver = "self"
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+            def \#{receiver}.call(x) = x
+          RUBY
+        end
+      end
+
+      reject("interpolated singleton class target") do
+        target = "self"
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+            class << \#{target}
+              def call(x) = x
+            end
+          RUBY
         end
       end
 
