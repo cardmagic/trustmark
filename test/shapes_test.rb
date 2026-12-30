@@ -556,13 +556,15 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
-  def test_verifier_reports_new_shapes_unsupported
+  def test_verifier_reports_unsupported_shapes
     require "trustmark/verifier"
     checker = Trustmark::Verifier::Check.new
     {
-      "optional" => "def add(x, y = 1)\n  x + y\nend",
-      "keyword" => "def add(x:)\n  x\nend",
-      "class_method" => "def self.add(x)\n  x + 1\nend"
+      "mismatched_optional" => "def add(x, y = 1)\n  x + y\nend",
+      "non_literal_default" => "def add(x = compute())\n  x + 1\nend",
+      "rest" => "def add(*x)\n  1\nend",
+      "keyrest" => "def add(**x)\n  1\nend",
+      "external_receiver" => "def other.add(x)\n  x + 1\nend"
     }.each do |label, method|
       source = <<~RUBY
         class ShapeProof

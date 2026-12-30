@@ -4,6 +4,8 @@
 
 ### Both gems
 
+- Added `Trustmark::Boolean` (`true` or `false` via `===`) for typing Boolean
+  inputs and returns at runtime and in static verification.
 - Named runtime scopes (`Trustmark.scope(:name)`) isolate a library's runtime
   checks from global `Trustmark.enable!` / `require "trustmark"`. Scopes are
   inert by default and toggled independently via `Trustmark.enable!(:name)`,
@@ -22,6 +24,22 @@
 
 ### trustmark
 
+- Expanded the static verifier with `Trustmark::Boolean`, class methods,
+  literal defaults/keywords, and compositional same-file helper proofs:
+  - `Trustmark::Boolean` inputs and returns mapped to SMT-LIB `Bool` (and
+    checked for sort alignment with Sorbet `T::Boolean` when a `sig` is
+    present). `TrueClass`, `FalseClass`, and `Boolean` redefinitions are
+    rejected alongside `Integer`, `Numeric`, `Comparable`, and `Trustmark`.
+  - Class and module methods declared via `def self.name` or inside
+    `class << self`, named `Owner.method` for `--expect`. Tracks singleton
+    definitions and redefinitions separately from instance methods.
+  - Optional positional and required/optional keyword parameters with literal
+    `Integer` or `Boolean` defaults, plus positional, all-keyword, and mixed
+    positional/keyword predicates matching `trustmark-runtime`.
+  - Compositional calls to same-file, same-container, same-kind proved helpers
+    (verified in topological order via SMT-LIB `define-fun` with mandatory
+    proved callee precondition obligations; recursion, cycles, unproved
+    helpers, and cross-kind/cross-block calls fail closed).
 - Expanded the static verifier's `QF_NIA` Integer expression subset while
   preserving fail-closed soundness:
   - Integer division (`/`) and modulo (`%`) with mandatory proved side

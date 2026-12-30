@@ -20,6 +20,12 @@ module Trustmark
   class PostconditionError < Violation; end
   class InvariantError < Violation; end
 
+  module Boolean
+    def self.===(value)
+      true.equal?(value) || false.equal?(value)
+    end
+  end
+
   class Invariant
     attr_reader :guard_predicate, :checks
 

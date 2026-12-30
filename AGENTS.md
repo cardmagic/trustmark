@@ -68,7 +68,7 @@ The required-positional wrapper, `install_required_positional_wrapper` in `lib/t
 ## Documentation and verification limits
 
 - Never claim that Trustmark proves general Ruby, floating-point behavior, or whole programs. Keep the limits stated in [README.md](README.md) intact in all documentation.
-- The verifier reads source without executing it and proves only small, pure Integer functions under explicit assumptions. Optional parameters, keyword parameters and class methods are runtime-only. Runtime checks are not proofs.
+- The verifier reads source without executing it and proves only small, pure Integer/Boolean functions under explicit assumptions. Rest, keyword-rest, post-required, block, and non-literal default parameters are runtime-only. Runtime checks are not proofs.
 - The verifier is fail-closed. Unsupported syntax, unsatisfiable preconditions, counterexamples, timeouts, a missing solver and unexpected solver output must never be reported as `PROVED` or produce a successful verification. Treat unknown cases as failures rather than making them permissive.
 - Trustmark is not a security sandbox. Keep the advice to retain ordinary validation and database constraints; see [SECURITY.md](SECURITY.md).
 

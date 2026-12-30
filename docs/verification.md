@@ -181,3 +181,38 @@ within `QF_NIA`, all checked fail-closed:
   `Enumerable#inject` or cross-file constant mutation). `Numeric` and
   `Comparable` redefinitions are also rejected alongside `Integer` and
   `Trustmark`.
+
+## Boolean sort, class methods, defaults, keywords, and helper composition
+
+The static verifier further extends the `QF_NIA` model (superseding the 0.3
+single-shape restrictions noted in the historical section above) with:
+
+- **`Trustmark::Boolean` sort**: `inputs` and `returns` accept
+  `Trustmark::Boolean` (runtime `true.equal?(value) || false.equal?(value)`),
+  mapped to SMT-LIB `Bool`. When a Sorbet `sig` is present, its `Integer` /
+  `T::Boolean` types must align with the contract's declared sorts.
+  Redefinitions of `TrueClass`, `FalseClass`, and `Boolean` are rejected as
+  model violations.
+- **Class and module methods (`Owner.method`)**: Pure contracts on
+  `def self.name` or inside `class << self` (with an enclosing or inner
+  `extend Trustmark` / `extend Trustmark.scope(:sym)`) are verified and
+  reported as `Owner.method` for `--expect`. Singleton method redefinitions,
+  `def Owner.name`, external `class << Owner`, `define_singleton_method`, and
+  `module_function` collisions fail closed.
+- **Literal defaults and keyword parameters**: Optional positional parameters
+  and required or optional keyword parameters are supported when every default
+  is a literal `Integer` (with optional unary `+`/`-`, matching
+  `trustmark-runtime`) or `true`/`false` of the declared sort. Predicates may
+  bind arguments positionally, all by keyword, or positionally plus by keyword.
+  Rest (`*args`), keyword-rest (`**kwargs`), post-required, block, and
+  destructured parameters remain unsupported.
+- **Compositional same-file proved helpers**: A pure method may call another
+  `pure` proved helper declared in the exact same class/module body and kind
+  (instance-to-instance or class-to-class) via bare or `self.` calls, including
+  filling literal defaults and matching keyword arguments. Helpers are verified
+  in topological order and emitted as SMT-LIB `define-fun` definitions, with a
+  mandatory side obligation proving the callee's `requires` under the caller's
+  path condition. Direct or mutual recursion, unproved helpers, uncontracted
+  methods, cross-kind calls, and reopened-class calls fail closed. As with
+  built-in Integer operators, helper composition assumes standard dispatch
+  without subclass overrides or monkey-patching of the callee.
