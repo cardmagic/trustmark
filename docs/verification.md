@@ -123,3 +123,18 @@ contracts rather than static proofs. Duplicate parameter names are rejected so
 a name cannot silently alias two formal inputs. This is not a bootstrapped proof
 of the correctness of the entire verifier, and does not replace independent
 semantic testing.
+
+## Scoped runtime and stateful runtime clauses
+
+Named scopes (`extend Trustmark.scope(:symbol)`) isolate runtime enforcement
+from global `Trustmark.enable!` / `require "trustmark"`. The static verifier
+recognizes literal `extend Trustmark.scope(:symbol)` extensions alongside
+`extend Trustmark` and rejects dynamic scope arguments as unsupported.
+
+`runtime_only`, `guard`, `snapshot`, and class-level `invariant` blocks are
+runtime-only features, never statically proved. Declaring `runtime_only` on a
+contract (mutually exclusive with `pure`) allows runtime contracts and
+`invariant` blocks to sit in the same file as Z3-proved `pure` helpers while
+`trustmark verify` checks the exact `--expect` proof inventory. A file whose
+only contracts are `runtime_only` still fails `trustmark verify` with no
+verifiable contracts.

@@ -6,8 +6,12 @@ module Trustmark
     PRIVATE_DEFINED = Module.instance_method(:private_method_defined?)
     PROTECTED_DEFINED = Module.instance_method(:protected_method_defined?)
     PUBLIC_DEFINED = Module.instance_method(:public_method_defined?)
+    MODULE_LT = Module.instance_method(:<)
+    MODULE_ANCESTORS = Module.instance_method(:ancestors)
+    EMPTY_ANCESTORS = [].freeze
     SOURCE = Trustmark.const_get(:SOURCE)
     PARAMETER_NAME = Trustmark.const_get(:SAFE_PARAMETER_NAME)
+    @invariant_generation = 0
 
     def attach(owner)
       owner.instance_variable_set(:@trustmark_contracts, owner.instance_variable_get(:@trustmark_contracts) || {})
@@ -18,7 +22,7 @@ module Trustmark
       wrapper = state && state[:wrapper]
       return false unless wrapper
 
-      owner.instance_method(name) == wrapper
+      owned_method(owner, name) == wrapper
     rescue NameError
       false
     end
@@ -194,7 +198,8 @@ module Trustmark
         attached.singleton_class.prepend(hook)
       else
         singleton = base.singleton_class
-        singleton.extend(Trustmark) unless singleton.instance_variable_defined?(:@trustmark_mode_selected)
+        extension = base.instance_variable_get(:@trustmark_extension) || Trustmark
+        Trustmark.apply_mode(singleton, true, extension: extension)
       end
     end
 
@@ -308,8 +313,11 @@ module Trustmark
       result_name = unused_local("__trustmark_result", used)
       forwarded = forwarded_arguments(parameters, locals)
       fill = default_fill(parameters, locals, missing_name, defaults_name, frozen_name)
+      stateful = stateful_wrapper_needed?(owner, definition)
       call = if signed
         "#{fill}Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, #{captured_name}, #{definition_name})"
+      elsif stateful
+        "#{fill}Trustmark::Internal.run_stateful_contract(self, #{owner_name}, #{name.inspect}, #{args}, #{definition_name}, #{parameters_name}) { #{captured_name}.bind_call(self, #{forwarded}, &#{block_name}) }"
       else
         "#{fill}#{definition_name}.check_before_shaped(self, #{name.inspect}, #{args}, #{parameters_name}); #{result_name} = #{captured_name}.bind_call(self, #{forwarded}, &#{block_name}); #{definition_name}.check_after_shaped(self, #{name.inspect}, #{args}, #{result_name}, #{parameters_name}); #{result_name}"
       end
@@ -318,8 +326,15 @@ module Trustmark
         parameters_name => parameters, missing_name => MethodShape::MISSING,
         defaults_name => defaults, frozen_name => frozen_strings
       }
+      reserved_kind = if signed
+        :signed
+      elsif stateful
+        :stateful
+      else
+        :shaped
+      end
       wrapper = if reserved_shape?(parameters)
-        build_reserved_wrapper(name, parameters, signed ? :signed : :shaped, {
+        build_reserved_wrapper(name, parameters, reserved_kind, {
           owner: owner, definition: definition, captured: implementation, parameters: parameters,
           defaults: defaults, frozen: frozen_strings
         }, frozen_strings)
@@ -331,8 +346,8 @@ module Trustmark
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
       contracts[name] = definition
-      state[name][:wrapper] = owner.instance_method(name)
-      state[name][:wrapper_path] = :shaped
+      state[name][:wrapper] = owned_method(owner, name) || owner.instance_method(name)
+      state[name][:wrapper_path] = stateful ? :stateful : :shaped
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
       flush_rewrap(owner)
@@ -349,7 +364,8 @@ module Trustmark
       state = owner.instance_variable_get(:@trustmark_wrapper_state) || {}
       previous_original = previous&.[](:original_method)
       original = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name] || previous_original
-      state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: previous&.[](:signature), implementation: implementation, visibility: visibility, wrapper_path: :required_positional }
+      stateful = stateful_wrapper_needed?(owner, definition)
+      state[name] = { definition: definition, signed: signed, validator: nil, parameters: parameters, mutex: Mutex.new, original_method: original, signature: previous&.[](:signature), implementation: implementation, visibility: visibility, wrapper_path: stateful ? :stateful : :required_positional }
       owner.instance_variable_set(:@trustmark_wrapper_state, state)
       used = locals + [block_name, owner_name]
       definition_name = unused_local("__trustmark_definition", used)
@@ -359,6 +375,8 @@ module Trustmark
       result_name = unused_local("__trustmark_result", used)
       call = if signed
         "Trustmark::Internal.invoke(self, #{owner_name}, #{name.inspect}, #{args}, #{block_name}, #{captured_name}, #{definition_name})"
+      elsif stateful
+        "Trustmark::Internal.run_stateful_contract(self, #{owner_name}, #{name.inspect}, #{args}, #{definition_name}) { #{captured_name}.bind_call(self, *#{args}, &#{block_name}) }"
       else
         "#{definition_name}.check_before(self, #{name.inspect}, #{args}); #{result_name} = #{captured_name}.bind_call(self, *#{args}, &#{block_name}); #{definition_name}.check_after(self, #{name.inspect}, #{args}, #{result_name}); #{result_name}"
       end
@@ -368,7 +386,7 @@ module Trustmark
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
       contracts[name] = definition
-      state[name][:wrapper] = owner.instance_method(name)
+      state[name][:wrapper] = owned_method(owner, name) || owner.instance_method(name)
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
       flush_rewrap(owner)
@@ -396,10 +414,7 @@ module Trustmark
     def invoke(receiver, owner, name, args, block, captured, definition = nil)
       state = owner.instance_variable_get(:@trustmark_wrapper_state)[name]
       if definition && state && !state[:implementation].equal?(captured)
-        definition.check_before(receiver, name, args)
-        result = captured.bind_call(receiver, *args, &block)
-        definition.check_after(receiver, name, args, result)
-        return result
+        return invoke_stale(receiver, owner, name, args, block, captured, definition)
       end
       state ||= owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)
 
@@ -426,21 +441,170 @@ module Trustmark
       run_contract(receiver, owner, name, args, block) { bind_captured(captured, receiver, args, block, state[:parameters]) }
     end
 
-    def run_contract(receiver, owner, name, args, block)
-      definition = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)[:definition]
-      parameters = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)[:parameters]
-      if shaped_parameters?(parameters)
+    def run_contract(receiver, owner, name, args, block, &body)
+      entry = owner.instance_variable_get(:@trustmark_wrapper_state).fetch(name)
+      definition = entry[:definition]
+      parameters = entry[:parameters]
+      shaped = shaped_parameters?(parameters)
+      shaped_params = shaped ? parameters : nil
+      if stateful_wrapper_needed?(owner, definition)
+        return run_stateful_contract(receiver, owner, name, args, definition, shaped_params, &body)
+      end
+
+      if shaped
         definition.check_before_shaped(receiver, name, args, parameters)
       else
         definition.check_before(receiver, name, args)
       end
       result = yield
-      if shaped_parameters?(parameters)
+      if shaped
         definition.check_after_shaped(receiver, name, args, result, parameters)
       else
         definition.check_after(receiver, name, args, result)
       end
       result
+    end
+
+    def invoke_stale(receiver, owner, name, args, block, captured, definition)
+      if stateful_wrapper_needed?(owner, definition)
+        return run_stateful_contract(receiver, owner, name, args, definition) { captured.bind_call(receiver, *args, &block) }
+      end
+
+      definition.check_before(receiver, name, args)
+      result = captured.bind_call(receiver, *args, &block)
+      definition.check_after(receiver, name, args, result)
+      result
+    end
+
+    def bump_invariant_generation!
+      @invariant_generation += 1
+    end
+
+    def own_invariants?(owner)
+      invariants = owner.instance_variable_get(:@trustmark_invariants)
+      !invariants.nil? && !invariants.empty?
+    end
+
+    def ancestor_invariant_owners(owner)
+      gen = @invariant_generation
+      return EMPTY_ANCESTORS if gen.zero?
+      return owner.instance_variable_get(:@trustmark_ancestor_invariants) if owner.instance_variable_get(:@trustmark_invariant_gen) == gen
+
+      found = MODULE_ANCESTORS.bind_call(owner).select { |ancestor| own_invariants?(ancestor) }.freeze
+      cache_ancestor_invariants(owner, found, gen)
+      found
+    end
+
+    def cache_ancestor_invariants(owner, found, gen)
+      return if owner.frozen?
+
+      owner.instance_variable_set(:@trustmark_ancestor_invariants, found)
+      owner.instance_variable_set(:@trustmark_invariant_gen, gen)
+    end
+
+    def owner_has_invariants?(owner)
+      !ancestor_invariant_owners(owner).empty?
+    end
+
+    def stateful_wrapper_needed?(owner, definition)
+      definition.stateful? || owner_has_invariants?(owner)
+    end
+
+    def check_invariants(receiver, owner, name)
+      invariants = owner.instance_variable_get(:@trustmark_invariants)
+      return if invariants.nil? || invariants.empty?
+
+      invariants.each { |invariant| invariant.check!(receiver, name) }
+    end
+
+    def on_ancestors_changed(owner, modules)
+      return if @invariant_generation.zero?
+      return unless modules.any? { |mod| mod.is_a?(Module) && owner_has_invariants?(mod) }
+
+      rewrap_for_invariants(owner)
+    end
+
+    def rewrap_for_invariants(owner)
+      bump_invariant_generation!
+      rewrap_owner_contracts(owner)
+      ObjectSpace.each_object(Module) do |descendant|
+        next if descendant.equal?(owner)
+        next unless descendant.instance_variable_defined?(:@trustmark_contracts)
+        next unless MODULE_LT.bind_call(descendant, owner)
+
+        rewrap_owner_contracts(descendant)
+      end
+    end
+
+    def rewrap_owner_contracts(owner)
+      return if owner.frozen?
+
+      contracts = owner.instance_variable_get(:@trustmark_contracts)
+      return if contracts.nil? || contracts.empty?
+
+      state = owner.instance_variable_get(:@trustmark_wrapper_state) || {}
+      contracts.each do |name, definition|
+        entry = state[name]
+        next unless entry
+        next if entry[:wrapper_path] == :stateful || entry[:signed]
+        next unless wrapper_current?(owner, name)
+
+        install_wrapper(owner, name, definition, entry[:parameters], entry[:signed], entry[:defaults], entry[:frozen_strings])
+      end
+    end
+
+    def run_stateful_contract(receiver, owner, name, args, definition, parameters = nil)
+      active = (Thread.current[:__trustmark_active] ||= {}.compare_by_identity)
+      entry = active[receiver]
+      outermost = entry.nil?
+      entry = (active[receiver] = [0, []]) if outermost
+      entry[0] += 1
+      ready = false
+      before = nil
+      begin
+        if definition.guard_passes?(receiver, args, parameters)
+          run_before_hooks(receiver, name, args, definition, parameters)
+          before = definition.capture_snapshot(receiver, args, parameters)
+          ready = true
+        end
+      ensure
+        decrement_active(active, receiver, entry) unless ready
+      end
+      return yield unless ready
+
+      begin
+        result = yield
+        definition.check_after_stateful(receiver, name, args, result, before, parameters)
+        record_invariant_owner(entry[1], owner, name)
+        check_recorded_invariants(receiver, entry[1]) if outermost
+        result
+      ensure
+        decrement_active(active, receiver, entry)
+      end
+    end
+
+    def run_before_hooks(receiver, name, args, definition, parameters)
+      return definition.check_before_shaped(receiver, name, args, parameters) if parameters
+
+      definition.check_before(receiver, name, args)
+    end
+
+    def record_invariant_owner(recorded, owner, name)
+      ancestor_invariant_owners(owner).each do |ancestor|
+        existing = recorded.find { |entry_owner, _| entry_owner.equal?(ancestor) }
+        next existing[1] = name if existing
+
+        recorded << [ancestor, name]
+      end
+    end
+
+    def check_recorded_invariants(receiver, recorded)
+      recorded.dup.each { |entry_owner, method_name| check_invariants(receiver, entry_owner, method_name) }
+    end
+
+    def decrement_active(active, receiver, entry)
+      entry[0] -= 1
+      active.delete(receiver) if entry[0].zero?
     end
 
     def build_validator(owner, name, state)
@@ -663,6 +827,8 @@ module Trustmark
         "Trustmark::Internal.invoke(self, TRUSTMARK_OWNER, #{name.inspect}, #{args}, trustmark_block, TRUSTMARK_CAPTURED, TRUSTMARK_DEFINITION)"
       when :validator
         "current = Trustmark::Internal.callable_implementation(TRUSTMARK_OWNER, #{name.inspect}); Trustmark::Internal.run_contract(self, TRUSTMARK_OWNER, #{name.inspect}, #{args}, trustmark_block) { current.bind_call(self, #{forwarded}, &trustmark_block) }"
+      when :stateful
+        "Trustmark::Internal.run_stateful_contract(self, TRUSTMARK_OWNER, #{name.inspect}, #{args}, TRUSTMARK_DEFINITION, TRUSTMARK_PARAMETERS) { TRUSTMARK_CAPTURED.bind_call(self, #{forwarded}, &trustmark_block) }"
       else
         "TRUSTMARK_DEFINITION.check_before_shaped(self, #{name.inspect}, #{args}, TRUSTMARK_PARAMETERS); result = TRUSTMARK_CAPTURED.bind_call(self, #{forwarded}, &trustmark_block); TRUSTMARK_DEFINITION.check_after_shaped(self, #{name.inspect}, #{args}, result, TRUSTMARK_PARAMETERS); result"
       end
@@ -958,7 +1124,11 @@ module Trustmark
       :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?,
       :module_function_entry?, :remember_module_function, :module_function_signature,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
-      :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper
+      :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper,
+      :bump_invariant_generation!, :own_invariants?, :ancestor_invariant_owners, :cache_ancestor_invariants,
+      :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants, :on_ancestors_changed,
+      :rewrap_for_invariants, :rewrap_owner_contracts, :run_stateful_contract, :invoke_stale,
+      :run_before_hooks, :record_invariant_owner, :check_recorded_invariants, :decrement_active
     )
   end
 end

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Both gems
+
+- Named runtime scopes (`Trustmark.scope(:name)`) isolate a library's runtime
+  checks from global `Trustmark.enable!` / `require "trustmark"`. Scopes are
+  inert by default and toggled independently via `Trustmark.enable!(:name)`,
+  `Trustmark.disable!(:name)`, and `Trustmark.enabled?(:name)`.
+- Stateful runtime contract clauses inside `contract do ... end`:
+  - `guard { ... }` skips contract and invariant checks for a call when falsy
+    (useful for legacy state or subclass-override guards).
+  - `snapshot { ... }` captures before-state prior to invoking the method body
+    and passes it as the trailing argument (`before` / `before:`) to `ensures`.
+  - `runtime_only` explicitly marks a contract as runtime-checked only (mutually
+    exclusive with `pure`).
+- Class-level `invariant do ... end` declarations with `check { ... }` blocks
+  and an optional `guard { ... }` block, raising `Trustmark::InvariantError` on
+  violation after any contracted method on the owner returns normally. In
+  disabled mode, `invariant` is a no-op and evaluates nothing.
+
+### trustmark
+
+- The static verifier accepts `extend Trustmark.scope(:literal_symbol)`
+  alongside `extend Trustmark`, ignores `invariant` blocks and `runtime_only`
+  contracts in mixed source files so proved `pure` methods and stateful runtime
+  contracts can live in the same file, and fails closed when a contract
+  declares both `pure` and `runtime_only`.
+
 ## 0.3.0 (2026-12-29)
 
 Applies to both `trustmark-runtime` and `trustmark`, which are released
