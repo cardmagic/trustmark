@@ -11,14 +11,23 @@ module Trustmark
   module Verifier
     class Unsupported < StandardError; end
     Term = Data.define(:sort, :text)
+    Param = Data.define(:kind, :name, :sort, :default_term)
     Obligation = Data.define(:kind, :formula)
-    CompileContext = Data.define(:constants, :obligations, :counter)
+    CompiledHelper = Data.define(:name, :fn_name, :pre_fn_name, :params, :return_sort, :define_funs)
+    CompileContext = Data.define(:constants, :obligations, :counter, :helpers, :used_helpers)
+    MethodSpec = Data.define(
+      :slot, :name, :line, :declaration, :method, :nodes, :contract_index,
+      :scope, :container_id, :ambiguous_nesting, :singleton
+    )
     Result = Data.define(:name, :line, :status, :detail)
 
     OBLIGATION_MESSAGES = {
       divisor: "division/modulo requires proved positive divisor",
-      clamp: "clamp requires proved min <= max"
+      clamp: "clamp requires proved min <= max",
+      callee_pre: "called helper precondition not proved"
     }.freeze
+
+    SMT_SORTS = { int: "Int", bool: "Bool" }.freeze
 
     DANGEROUS_CONSTANT_METHODS = %w[
       const_set remove_const autoload send __send__ public_send
@@ -33,7 +42,7 @@ module Trustmark
       include InternalArithmetic
 
       def compile(node, env, context = nil)
-        ctx = context || CompileContext.new(constants: {}, obligations: [], counter: [0])
+        ctx = context || CompileContext.new(constants: {}, obligations: [], counter: [0], helpers: {}, used_helpers: {})
         compile_node(node, env, [], ctx)
       end
 
@@ -103,7 +112,13 @@ module Trustmark
         rhs = compile_node(first.value, env, path, context)
         var = next_let_var(context)
         inner_obligations = []
-        inner_context = CompileContext.new(constants: context.constants, obligations: inner_obligations, counter: context.counter)
+        inner_context = CompileContext.new(
+          constants: context.constants,
+          obligations: inner_obligations,
+          counter: context.counter,
+          helpers: context.helpers,
+          used_helpers: context.used_helpers
+        )
         body = compile_statements(nodes.drop(1), env.merge(name => Term.new(rhs.sort, var)), path, inner_context)
         inner_obligations.each do |obligation|
           context.obligations << Obligation.new(obligation.kind, "(let ((#{var} #{rhs.text})) #{obligation.formula})")
@@ -136,7 +151,8 @@ module Trustmark
       end
 
       def compile_call(node, env, path, context)
-        reject!("unsupported receiver/block") unless node.receiver && !node.block && !node.safe_navigation?
+        reject!("unsupported receiver/block") if node.block || node.safe_navigation?
+        return compile_helper_call(node, env, path, context) if helper_call_receiver?(node)
 
         receiver = compile_node(node.receiver, env, path, context)
         args = node.arguments&.arguments || []
@@ -145,6 +161,86 @@ module Trustmark
         return compile_ternary_call(node.name, receiver, args, env, path, context) if args.length == 2
 
         reject!("unsupported call #{node.name}")
+      end
+
+      def helper_call_receiver?(node)
+        node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)
+      end
+
+      def compile_helper_call(node, env, path, context)
+        helper = context.helpers[node.name]
+        reject!("unsupported call #{node.name}") unless helper
+
+        bound_args = bind_helper_call_arguments(node.arguments, helper, env, path, context)
+        context.used_helpers[helper.name] = helper
+        arg_list = bound_args.map(&:text).join(" ")
+        pre_call = bound_args.empty? ? helper.pre_fn_name : "(#{helper.pre_fn_name} #{arg_list})"
+        record_obligation(context, :callee_pre, path, pre_call)
+        call_text = bound_args.empty? ? helper.fn_name : "(#{helper.fn_name} #{arg_list})"
+        Term.new(helper.return_sort, call_text)
+      end
+
+      def bind_helper_call_arguments(arguments_node, helper, env, path, context)
+        raw_args = arguments_node&.arguments || []
+        positional_nodes, keyword_nodes = split_call_arguments(raw_args)
+        positional_params = helper.params.select { |p| [:req, :opt].include?(p.kind) }
+        keyword_params = helper.params.select { |p| [:keyreq, :key].include?(p.kind) }
+        reject!("wrong number of arguments for helper #{helper.name}") if positional_nodes.length > positional_params.length
+
+        bound = {}
+        bind_positional_call_args(positional_params, positional_nodes, bound, helper.name, env, path, context)
+        bind_keyword_call_args(keyword_params, keyword_nodes, bound, helper.name, env, path, context)
+        helper.params.map { |param| bound.fetch(param.name) }
+      end
+
+      def split_call_arguments(raw_args)
+        return [[], {}] if raw_args.empty?
+
+        if raw_args.last.is_a?(Prism::KeywordHashNode)
+          positional = raw_args[0...-1]
+          keywords = extract_call_keywords(raw_args.last)
+          return [positional, keywords]
+        end
+
+        [raw_args, {}]
+      end
+
+      def extract_call_keywords(hash_node)
+        keywords = {}
+        hash_node.elements.each do |element|
+          reject!("unsupported keyword argument") unless element.is_a?(Prism::AssocNode) && element.key.is_a?(Prism::SymbolNode)
+
+          key = element.key.unescaped.to_sym
+          reject!("duplicate keyword argument #{key}") if keywords.key?(key)
+          keywords[key] = element.value
+        end
+        keywords
+      end
+
+      def bind_positional_call_args(params, nodes, bound, helper_name, env, path, context)
+        params.each_with_index do |param, index|
+          if index < nodes.length
+            bound[param.name] = typed(compile_node(nodes[index], env, path, context), param.sort)
+          elsif param.kind == :opt
+            bound[param.name] = param.default_term
+          else
+            reject!("wrong number of arguments for helper #{helper_name}")
+          end
+        end
+      end
+
+      def bind_keyword_call_args(params, keyword_nodes, bound, helper_name, env, path, context)
+        remaining = keyword_nodes.dup
+        params.each do |param|
+          if remaining.key?(param.name)
+            bound[param.name] = typed(compile_node(remaining.delete(param.name), env, path, context), param.sort)
+          elsif param.kind == :key
+            bound[param.name] = param.default_term
+          else
+            reject!("missing keyword #{param.name} for helper #{helper_name}")
+          end
+        end
+        reject!("unknown keyword for helper #{helper_name}") unless remaining.empty?
       end
 
       def compile_unary_call(name, receiver, context)
@@ -268,7 +364,14 @@ module Trustmark
           return [Result.new("<source>", hazard.location.start_line, :unsupported, "explicit refinement or redefinition of modeled semantics")]
         end
         results = []
-        definitions = Hash.new(0)
+        specs = []
+        inventory_state = {
+          definitions: Hash.new(0),
+          singleton_definitions: Hash.new(0),
+          singleton_invalid_names: {},
+          singleton_invalid_scopes: {},
+          singleton_invalid_all: false
+        }
         constants_state = {
           values: {},
           name_bindings: Hash.new(0),
@@ -276,8 +379,9 @@ module Trustmark
           invalid_names: {},
           invalid_all: false
         }
-        inventory_body(parsed.value.statements, [], nil, definitions, constants_state, true)
-        walk(parsed.value.statements, [], nil, false, results, definitions, constants_state)
+        inventory_body(parsed.value.statements, [], nil, inventory_state, constants_state, true, false)
+        walk(parsed.value.statements, [], nil, false, results, specs, inventory_state, constants_state)
+        verify_specs(specs, results, constants_state)
         results.empty? ? [Result.new("<source>", 1, :unsupported, "no contracts found")] : results
       rescue Unsupported => error
         [Result.new("<source>", 1, :unsupported, error.message)]
@@ -289,7 +393,7 @@ module Trustmark
       # does not promise detection of indirect or cross-file metaprogramming.
       def obvious_model_violation(node)
         return unless node
-        names = [:Integer, :Numeric, :Comparable, :Trustmark]
+        names = [:Integer, :Numeric, :Comparable, :TrueClass, :FalseClass, :Boolean, :Trustmark]
         case node
         when Prism::ClassNode, Prism::ModuleNode
           return node if names.include?(node.constant_path.name)
@@ -319,58 +423,117 @@ module Trustmark
 
       # Catch ordinary redefinitions even in reopened class/module bodies.
       # This is a lexical inventory, not Ruby's dynamic constant resolution.
-      def inventory_body(statements, scope, container_id, definitions, constants_state, direct_body)
+      def inventory_body(statements, scope, container_id, inventory_state, constants_state, direct_body, singleton_context)
         return unless statements
-        return inventory(statements, scope, container_id, definitions, constants_state, false) unless statements.is_a?(Prism::StatementsNode)
+        return inventory(statements, scope, container_id, inventory_state, constants_state, false, singleton_context) unless statements.is_a?(Prism::StatementsNode)
 
-        statements.body.each { |child| inventory(child, scope, container_id, definitions, constants_state, direct_body) }
+        statements.body.each { |child| inventory(child, scope, container_id, inventory_state, constants_state, direct_body, singleton_context) }
       end
 
-      def inventory(node, scope, container_id, definitions, constants_state, direct_body)
+      def inventory(node, scope, container_id, inventory_state, constants_state, direct_body, singleton_context)
         return unless node
 
         case node
         when Prism::ClassNode, Prism::ModuleNode
-          inventory_container(node, scope, definitions, constants_state, direct_body)
+          inventory_container(node, scope, inventory_state, constants_state, direct_body)
+        when Prism::SingletonClassNode
+          inventory_singleton_class(node, scope, container_id, inventory_state, constants_state)
         when Prism::DefNode
-          inventory_def(node, scope, definitions, constants_state)
+          inventory_def(node, scope, inventory_state, constants_state, singleton_context)
           node.compact_child_nodes.each { |child| scan_constant_hazards(child, constants_state) }
         when Prism::AliasMethodNode
-          definitions[[scope, literal_method_name(node.new_name)]] += 1
+          record_alias_definition(node, scope, inventory_state, singleton_context)
           record_alias_hazard(node.old_name, constants_state)
         when Prism::UndefNode
-          node.names.each { |name| definitions[[scope, literal_method_name(name)]] += 1 }
+          record_undef_definitions(node, scope, inventory_state, singleton_context)
         when Prism::SymbolNode, Prism::StringNode
           record_dangerous_name(node, constants_state)
         when Prism::InterpolatedSymbolNode
           constants_state[:invalid_all] = true
-          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, inventory_state, constants_state, false, singleton_context) }
         when Prism::ConstantWriteNode
           record_constant_write(node, scope, container_id, constants_state, direct_body)
-          inventory(node.value, scope, container_id, definitions, constants_state, false)
+          inventory(node.value, scope, container_id, inventory_state, constants_state, false, singleton_context)
         when Prism::ConstantOrWriteNode, Prism::ConstantAndWriteNode,
              Prism::ConstantOperatorWriteNode, Prism::ConstantTargetNode
           invalidate_constant_name(constants_state, node.name)
-          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, inventory_state, constants_state, false, singleton_context) }
         when Prism::ConstantPathWriteNode, Prism::ConstantPathOrWriteNode,
              Prism::ConstantPathAndWriteNode, Prism::ConstantPathOperatorWriteNode
           invalidate_constant_path(constants_state, node.target)
-          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, inventory_state, constants_state, false, singleton_context) }
         when Prism::ConstantPathTargetNode
           invalidate_constant_path(constants_state, node)
-          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, inventory_state, constants_state, false, singleton_context) }
         else
-          record_call_inventory(node, scope, definitions, constants_state)
-          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
+          record_call_inventory(node, scope, inventory_state, constants_state, singleton_context)
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, inventory_state, constants_state, false, singleton_context) }
         end
       end
 
-      def inventory_container(node, scope, definitions, constants_state, direct_body)
+      def inventory_container(node, scope, inventory_state, constants_state, direct_body)
         record_container_constant(node, constants_state)
         scan_constant_hazards(node.superclass, constants_state) if node.is_a?(Prism::ClassNode) && node.superclass
         child_scope = owner_scope(scope, node.constant_path)
         compact_path = node.constant_path.is_a?(Prism::ConstantPathNode)
-        inventory_body(node.body, child_scope, node.object_id, definitions, constants_state, direct_body && !compact_path)
+        inventory_body(node.body, child_scope, node.object_id, inventory_state, constants_state, direct_body && !compact_path, false)
+      end
+
+      def inventory_singleton_class(node, scope, container_id, inventory_state, constants_state)
+        if node.expression.is_a?(Prism::SelfNode) && !scope.empty?
+          inventory_body(node.body, scope, container_id, inventory_state, constants_state, false, true)
+          return
+        end
+
+        scan_constant_hazards(node.expression, constants_state)
+        scan_external_singleton_hazards(node.body, inventory_state, constants_state)
+      end
+
+      def scan_external_singleton_hazards(node, inventory_state, constants_state)
+        return unless node
+
+        scan_constant_hazards(node, constants_state)
+        record_external_singleton_node(node, inventory_state)
+        node.compact_child_nodes.each { |child| scan_external_singleton_hazards(child, inventory_state, constants_state) }
+      end
+
+      def record_external_singleton_node(node, inventory_state)
+        case node
+        when Prism::DefNode
+          inventory_state[:singleton_invalid_names][node.name] = true
+        when Prism::AliasMethodNode
+          mark_invalid_singleton_arg(node.new_name, inventory_state)
+        when Prism::UndefNode
+          node.names.each { |name| mark_invalid_singleton_arg(name, inventory_state) }
+        when Prism::CallNode
+          record_external_singleton_call(node, inventory_state)
+        end
+      end
+
+      def record_external_singleton_call(node, inventory_state)
+        return unless [:alias_method, :define_method, :remove_method, :undef_method, :attr_reader, :attr_writer, :attr_accessor, :attr].include?(node.name)
+
+        args = node.arguments&.arguments || []
+        return mark_invalid_singleton_arg(args.first, inventory_state) if [:alias_method, :define_method].include?(node.name)
+
+        args.each { |arg| mark_invalid_singleton_arg(arg, inventory_state) }
+      end
+
+      def mark_invalid_singleton_arg(arg, inventory_state)
+        name = literal_name_string(arg)
+        return inventory_state[:singleton_invalid_names][name.to_sym] = true if name && name.valid_encoding?
+
+        inventory_state[:singleton_invalid_all] = true
+      end
+
+      def record_alias_definition(node, scope, inventory_state, singleton_context)
+        table = singleton_context ? inventory_state[:singleton_definitions] : inventory_state[:definitions]
+        table[[scope, literal_method_name(node.new_name)]] += 1
+      end
+
+      def record_undef_definitions(node, scope, inventory_state, singleton_context)
+        table = singleton_context ? inventory_state[:singleton_definitions] : inventory_state[:definitions]
+        node.names.each { |name| table[[scope, literal_method_name(name)]] += 1 }
       end
 
       def scan_constant_hazards(node, constants_state)
@@ -416,11 +579,19 @@ module Trustmark
         scope.empty? || scope == ["Object"] || scope == ["Kernel"] || scope == ["BasicObject"]
       end
 
-      def inventory_def(node, scope, definitions, constants_state)
+      def inventory_def(node, scope, inventory_state, constants_state, singleton_context)
         constants_state[:invalid_all] = true if node.name == :const_missing
+        return record_singleton_context_def(node, scope, inventory_state) if singleton_context
+        return inventory_state[:definitions][[scope, node.name]] += 1 unless node.receiver
+        return inventory_state[:singleton_definitions][[scope, node.name]] += 1 if node.receiver.is_a?(Prism::SelfNode)
+
+        inventory_state[:singleton_invalid_names][node.name] = true
+      end
+
+      def record_singleton_context_def(node, scope, inventory_state)
         return if node.receiver
 
-        definitions[[scope, node.name]] += 1
+        inventory_state[:singleton_definitions][[scope, node.name]] += 1
       end
 
       def record_constant_write(node, scope, container_id, constants_state, direct_body)
@@ -471,13 +642,21 @@ module Trustmark
         node.name == :-@ ? -inner : inner
       end
 
-      def record_call_inventory(node, scope, definitions, constants_state)
+      def record_call_inventory(node, scope, inventory_state, constants_state, singleton_context)
         return unless node.is_a?(Prism::CallNode)
 
         record_constant_hazards_call(node, constants_state)
+        record_external_define_singleton_call(node, inventory_state)
         return unless !node.receiver || node.receiver.is_a?(Prism::SelfNode)
 
-        record_method_changes(node, scope, definitions)
+        record_method_changes(node, scope, inventory_state, singleton_context)
+      end
+
+      def record_external_define_singleton_call(node, inventory_state)
+        return unless node.name == :define_singleton_method
+        return if !node.receiver || node.receiver.is_a?(Prism::SelfNode)
+
+        mark_invalid_singleton_arg(node.arguments&.arguments&.first, inventory_state)
       end
 
       def record_constant_hazards_call(node, constants_state)
@@ -585,17 +764,39 @@ module Trustmark
         node.unescaped.to_sym
       end
 
-      def record_method_changes(node, scope, definitions)
+      def record_method_changes(node, scope, inventory_state, singleton_context)
+        table = singleton_context ? inventory_state[:singleton_definitions] : inventory_state[:definitions]
         args = node.arguments&.arguments || []
         case node.name
         when :alias_method, :define_method
-          definitions[[scope, literal_method_name(args.first)]] += 1
+          table[[scope, literal_method_name(args.first)]] += 1
+        when :define_singleton_method
+          record_define_singleton_method(args, scope, inventory_state, singleton_context)
+        when :module_function
+          record_module_function_change(args, scope, inventory_state, singleton_context)
         when :remove_method, :undef_method, :attr_reader, :attr_writer, :attr_accessor, :attr
-          args.each do |argument|
-            name = literal_method_name(argument)
-            definitions[[scope, name]] += 1 unless node.name == :attr_writer
-            definitions[[scope, :"#{name}="]] += 1 if [:attr_writer, :attr_accessor].include?(node.name)
-          end
+          record_accessor_or_removal(node.name, args, scope, table)
+        end
+      end
+
+      def record_define_singleton_method(args, scope, inventory_state, singleton_context)
+        return if singleton_context
+
+        inventory_state[:singleton_definitions][[scope, literal_method_name(args.first)]] += 1
+      end
+
+      def record_module_function_change(args, scope, inventory_state, singleton_context)
+        return if singleton_context
+        return inventory_state[:singleton_invalid_scopes][scope] = true if args.empty?
+
+        args.each { |arg| inventory_state[:singleton_definitions][[scope, literal_method_name(arg)]] += 1 }
+      end
+
+      def record_accessor_or_removal(call_name, args, scope, table)
+        args.each do |argument|
+          name = literal_method_name(argument)
+          table[[scope, name]] += 1 unless call_name == :attr_writer
+          table[[scope, :"#{name}="]] += 1 if [:attr_writer, :attr_accessor].include?(call_name)
         end
       end
 
@@ -609,7 +810,7 @@ module Trustmark
         end
       end
 
-      def walk(statements, scope, container_id, ambiguous_nesting, results, definitions, constants_state)
+      def walk(statements, scope, container_id, ambiguous_nesting, results, specs, inventory_state, constants_state)
         unless statements.nil? || statements.is_a?(Prism::StatementsNode)
           report_nested(statements, scope, results)
           return
@@ -624,15 +825,15 @@ module Trustmark
           if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
             child_scope = owner_scope(scope, node.constant_path)
             compact_path = node.constant_path.is_a?(Prism::ConstantPathNode)
-            walk(node.body, child_scope, node.object_id, ambiguous_nesting || compact_path, results, definitions, constants_state)
+            walk(node.body, child_scope, node.object_id, ambiguous_nesting || compact_path, results, specs, inventory_state, constants_state)
           elsif self_singleton_class?(node)
-            walk_singleton_class(node.body, scope, results)
+            walk_singleton_class(node.body, scope, container_id, ambiguous_nesting, enabled, results, specs, inventory_state, constants_state)
           elsif invariant_declaration?(node)
             report_nested(node.block, scope, results)
           elsif runtime_only_contract_node?(node)
             verify_runtime_only_contract_node(nodes, index, node, scope, results)
           elsif contract_declaration?(node)
-            verify_contract_node(nodes, index, node, scope, container_id, ambiguous_nesting, enabled, results, definitions, constants_state)
+            collect_contract_spec(nodes, index, node, scope, container_id, ambiguous_nesting, enabled, false, results, specs, inventory_state)
           else
             report_nested(node, scope, results)
           end
@@ -643,15 +844,22 @@ module Trustmark
         node.is_a?(Prism::SingletonClassNode) && node.expression.is_a?(Prism::SelfNode)
       end
 
-      def walk_singleton_class(statements, scope, results)
+      def walk_singleton_class(statements, scope, container_id, ambiguous_nesting, parent_enabled, results, specs, inventory_state, constants_state)
         return report_nested(statements, scope, results) unless statements.nil? || statements.is_a?(Prism::StatementsNode)
 
         nodes = statements&.body || []
+        enabled = parent_enabled
         nodes.each_with_index do |node, index|
+          if trustmark_extension?(node)
+            enabled = true
+            next
+          end
           if invariant_declaration?(node)
             report_nested(node.block, scope, results)
           elsif runtime_only_contract_node?(node)
             verify_runtime_only_contract_node(nodes, index, node, scope, results)
+          elsif contract_declaration?(node)
+            collect_contract_spec(nodes, index, node, scope, container_id, ambiguous_nesting, enabled, true, results, specs, inventory_state)
           else
             report_nested(node, scope, results)
           end
@@ -670,22 +878,129 @@ module Trustmark
         contract_declaration?(node) && runtime_only_contract?(node)
       end
 
-      def verify_contract_node(nodes, index, node, scope, container_id, ambiguous_nesting, enabled, results, definitions, constants_state)
+      def collect_contract_spec(nodes, index, node, scope, container_id, ambiguous_nesting, enabled, in_singleton_class, results, specs, inventory_state)
         method = nodes[contracted_method_index(nodes, index)]
         unless method.is_a?(Prism::DefNode)
           results << Result.new(scope.join("::"), node.location.start_line, :unsupported, "contract must immediately precede a method")
           return
         end
 
-        name = [scope.join("::"), method.name].join("#")
+        singleton = in_singleton_class || !method.receiver.nil?
+        separator = singleton ? "." : "#"
+        name = "#{scope.join('::')}#{separator}#{method.name}"
+        return results << Result.new(name, method.location.start_line, :unsupported, "nested singleton methods inside class << self are unsupported") if in_singleton_class && method.receiver
+        return results << Result.new(name, method.location.start_line, :unsupported, "class methods must use def self.name or class << self") if !in_singleton_class && method.receiver && !method.receiver.is_a?(Prism::SelfNode)
         return results << Result.new(name, method.location.start_line, :unsupported, "requires preceding extend Trustmark in the same lexical scope") unless enabled
-        return results << Result.new(name, method.location.start_line, :unsupported, "duplicate method declaration") if definitions[[scope, method.name]] != 1
+        return results << Result.new(name, method.location.start_line, :unsupported, "duplicate method declaration") if duplicate_method_declaration?(scope, method.name, singleton, inventory_state)
 
         method_index = nodes.index(method)
         return results << Result.new(name, method.location.start_line, :unsupported, "sig layout is not a recognized contract declaration") unless canonical_declaration_window?(nodes, index, method_index)
 
-        lexical_constants = resolve_lexical_constants(scope, container_id, ambiguous_nesting, constants_state)
-        results << verify(name, node, method, nodes, index, lexical_constants)
+        slot = results.length
+        results << nil
+        specs << MethodSpec.new(
+          slot: slot, name: name, line: method.location.start_line,
+          declaration: node, method: method, nodes: nodes, contract_index: index,
+          scope: scope, container_id: container_id, ambiguous_nesting: ambiguous_nesting,
+          singleton: singleton
+        )
+      end
+
+      def duplicate_method_declaration?(scope, method_name, singleton, inventory_state)
+        return inventory_state[:definitions][[scope, method_name]] != 1 unless singleton
+
+        inventory_state[:singleton_invalid_all] ||
+          inventory_state[:singleton_invalid_names][method_name] ||
+          inventory_state[:singleton_invalid_scopes][scope] ||
+          inventory_state[:singleton_definitions][[scope, method_name]] != 1
+      end
+
+      def verify_specs(specs, results, constants_state)
+        fn_counter = [0]
+        specs.group_by { |spec| [spec.container_id, spec.singleton] }.each_value do |group|
+          verify_spec_group(group, results, constants_state, fn_counter)
+        end
+      end
+
+      def verify_spec_group(group, results, constants_state, fn_counter)
+        by_name = group.each_with_object({}) { |spec, map| map[spec.method.name] = spec }
+        deps = group.each_with_object({}) { |spec, map| map[spec.method.name] = helper_dependencies(spec, by_name) }
+        order, cyclic = topological_order(group, deps)
+        cyclic.each do |spec|
+          results[spec.slot] = Result.new(spec.name, spec.line, :unsupported, "recursive or cyclic helper call is unsupported")
+        end
+        proved_helpers = {}
+        order.each do |spec|
+          verify_grouped_spec(spec, deps[spec.method.name], proved_helpers, results, constants_state, fn_counter)
+        end
+      end
+
+      def verify_grouped_spec(spec, spec_deps, proved_helpers, results, constants_state, fn_counter)
+        missing = spec_deps.find { |dep_name| !proved_helpers.key?(dep_name) }
+        return results[spec.slot] = Result.new(spec.name, spec.line, :unsupported, "called helper #{missing} is not proved") if missing
+
+        lexical_constants = resolve_lexical_constants(spec.scope, spec.container_id, spec.ambiguous_nesting, constants_state)
+        result, compiled = verify(spec, lexical_constants, proved_helpers, fn_counter)
+        results[spec.slot] = result
+        return unless compiled && !spec.container_id.nil? && !spec.ambiguous_nesting && !scope_rebound?(spec.scope, constants_state)
+
+        proved_helpers[spec.method.name] = compiled
+      end
+
+      def helper_dependencies(spec, by_name)
+        called = []
+        collect_bare_call_names(spec.method.body, called)
+        collect_contract_predicate_calls(spec.declaration.block, called)
+        called.uniq.select { |name| by_name.key?(name) }
+      end
+
+      def collect_contract_predicate_calls(block, called)
+        return unless block.is_a?(Prism::BlockNode)
+
+        (block.body&.body || []).each do |field|
+          next unless field.is_a?(Prism::CallNode) && !field.receiver && [:requires, :ensures].include?(field.name)
+          next unless field.block.is_a?(Prism::BlockNode)
+
+          collect_bare_call_names(field.block.body, called)
+        end
+      end
+
+      def collect_bare_call_names(node, called)
+        return unless node
+
+        if node.is_a?(Prism::CallNode) && (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)) && !node.block && !node.safe_navigation?
+          called << node.name
+        end
+        node.compact_child_nodes.each { |child| collect_bare_call_names(child, called) }
+      end
+
+      def topological_order(group, deps)
+        state = {}
+        order = []
+        cyclic = []
+        group.each do |spec|
+          visit_spec_dfs(spec, group, deps, state, order, cyclic)
+        end
+        [order, cyclic]
+      end
+
+      def visit_spec_dfs(spec, group, deps, state, order, cyclic)
+        name = spec.method.name
+        return state[name] == :cyclic if state.key?(name)
+
+        state[name] = :visiting
+        has_cycle = false
+        deps[name].each do |dep_name|
+          dep_spec = group.find { |candidate| candidate.method.name == dep_name }
+          next unless dep_spec
+
+          dep_cycle = state[dep_name] == :visiting || visit_spec_dfs(dep_spec, group, deps, state, order, cyclic)
+          has_cycle ||= dep_cycle
+        end
+        state[name] = has_cycle ? :cyclic : :visited
+        cyclic << spec if has_cycle
+        order << spec unless has_cycle
+        has_cycle
       end
 
       def trustmark_extension?(node)
@@ -816,7 +1131,7 @@ module Trustmark
       def integer_sig_types?(node)
         types = []
         collect_sig_types(node, types)
-        types.any? && types.all? { |type| type == "Integer" }
+        types.any? && types.all? { |type| type == "Integer" || type == "T::Boolean" }
       end
 
       def collect_sig_types(node, types)
@@ -864,12 +1179,131 @@ module Trustmark
         node.compact_child_nodes.each { |child| report_nested(child, scope, results) }
       end
 
-      def verify(name, declaration, method, nodes = [], contract_index = nil, lexical_constants = {})
-        line = method.location.start_line
-        reject!("class methods are runtime-checked and unsupported for proof") if method.receiver
-        reject_runtime_divergent_sig!(nodes, contract_index, method)
+      def verify(spec, lexical_constants = {}, proved_helpers = {}, fn_counter = [0])
+        name = spec.name
+        line = spec.line
+        declaration = spec.declaration
+        method = spec.method
+        reject_runtime_divergent_sig!(spec.nodes, spec.contract_index, method)
         reject!("contract must contain a regular block") unless declaration.block.is_a?(Prism::BlockNode) && !declaration.arguments && !declaration.block.parameters
-        parameters = parameter_names(method.parameters)
+        clauses = parse_contract_clauses(declaration)
+        input_types = parse_inputs_clause(clauses)
+        return_sort = parse_returns_clause(clauses)
+        verify_sig_sort_alignment!(spec.nodes, spec.contract_index, method, input_types, return_sort)
+        method_params = extract_method_parameters(method.parameters, input_types)
+        parameters = method_params.map(&:name)
+        variables = method_params.each_with_index.map { |param, i| Term.new(param.sort, "a#{i}") }
+        environment = parameters.zip(variables).to_h
+        counter = [0]
+        used_helpers = {}
+
+        preconditions = []
+        pre_obligation_groups = []
+        clauses[:requires].each do |clause|
+          obs = []
+          ctx = CompileContext.new(constants: lexical_constants, obligations: obs, counter: counter, helpers: proved_helpers, used_helpers: used_helpers)
+          pre_term = predicate(clause, method_params, variables, false, nil, ctx)
+          pre_obligation_groups << [preconditions.dup, obs]
+          preconditions << pre_term
+        end
+
+        body_obligations = []
+        body_ctx = CompileContext.new(constants: lexical_constants, obligations: body_obligations, counter: counter, helpers: proved_helpers, used_helpers: used_helpers)
+        body = @expressions.typed(@expressions.compile(method.body, environment, body_ctx), return_sort)
+
+        result_var = Term.new(return_sort, "__result")
+        post_obligations = []
+        post_ctx = CompileContext.new(constants: lexical_constants, obligations: post_obligations, counter: counter, helpers: proved_helpers, used_helpers: used_helpers)
+        postconditions = clauses[:ensures].map { |clause| predicate(clause, method_params, variables, true, result_var, post_ctx) }
+
+        pre = conjunction(preconditions)
+        post = conjunction(postconditions)
+        base_prefix = build_smt_prefix(variables, used_helpers)
+        prefix = base_prefix + ["(assert #{pre})"]
+
+        feasibility, detail = solve(prefix)
+        return [Result.new(name, line, :vacuous, "preconditions are unsatisfiable"), nil] if feasibility == "unsat"
+        return [Result.new(name, line, :unknown, "precondition feasibility: #{detail}"), nil] unless feasibility == "sat"
+
+        pre_obligation_groups.each do |preceding, obs|
+          next if obs.empty?
+
+          failure = verify_obligations(name, line, base_prefix + ["(assert #{conjunction(preceding)})"], obs, parameters, variables)
+          return [failure, nil] if failure
+        end
+
+        body_failure = verify_obligations(name, line, prefix, body_obligations, parameters, variables)
+        return [body_failure, nil] if body_failure
+
+        with_result = prefix + ["(declare-const __result #{SMT_SORTS.fetch(return_sort)})", "(assert (= __result #{body.text}))"]
+        post_failure = verify_obligations(name, line, with_result, post_obligations, parameters, variables)
+        return [post_failure, nil] if post_failure
+
+        status, detail = solve(with_result + ["(assert (not #{post}))"])
+        finish_verification(name, line, status, detail, with_result, post, parameters, variables, method_params, return_sort, pre, body, used_helpers, fn_counter)
+      rescue Unsupported => error
+        [Result.new(name, line, :unsupported, error.message), nil]
+      rescue SystemCallError, IOError => error
+        [Result.new(name, line, :unknown, "Z3 unavailable or failed: #{error.class}"), nil]
+      end
+
+      def finish_verification(name, line, status, detail, with_result, post, parameters, variables, method_params, return_sort, pre, body, used_helpers, fn_counter)
+        case status
+        when "unsat"
+          compiled = build_compiled_helper(name, method_params, variables, return_sort, pre, body, used_helpers, fn_counter)
+          [Result.new(name, line, :proved, proved_detail(method_params, return_sort)), compiled]
+        when "sat"
+          _, model = solve(with_result + ["(assert (not #{post}))"], variables: variables)
+          [Result.new(name, line, :counterexample, format_counterexample(parameters, variables, model)), nil]
+        else
+          [Result.new(name, line, :unknown, detail), nil]
+        end
+      end
+
+      def proved_detail(method_params, return_sort)
+        all_int = return_sort == :int && method_params.all? { |param| param.sort == :int }
+        return "no counterexample in the supported Integer model" if all_int
+
+        "no counterexample in the supported Integer/Boolean model"
+      end
+
+      def build_smt_prefix(variables, used_helpers)
+        prefix = ["(set-option :timeout #{@timeout_ms})", "(set-option :produce-models true)", "(set-logic QF_NIA)"]
+        prefix += collect_helper_define_funs(used_helpers)
+        prefix + variables.map { |variable| "(declare-const #{variable.text} #{SMT_SORTS.fetch(variable.sort)})" }
+      end
+
+      def collect_helper_define_funs(used_helpers)
+        seen = {}
+        ordered = []
+        used_helpers.each_value do |helper|
+          helper.define_funs.each do |defn|
+            next if seen[defn]
+
+            seen[defn] = true
+            ordered << defn
+          end
+        end
+        ordered
+      end
+
+      def build_compiled_helper(full_name, method_params, variables, return_sort, pre, body, used_helpers, fn_counter)
+        index = fn_counter[0]
+        fn_counter[0] = index + 1
+        fn_name = "__fn_#{index}"
+        pre_fn_name = "__fn_#{index}_pre"
+        sig_params = variables.map { |v| "(#{v.text} #{SMT_SORTS.fetch(v.sort)})" }.join(" ")
+        pre_def = "(define-fun #{pre_fn_name} (#{sig_params}) Bool #{pre})"
+        body_def = "(define-fun #{fn_name} (#{sig_params}) #{SMT_SORTS.fetch(return_sort)} #{body.text})"
+        define_funs = collect_helper_define_funs(used_helpers) + [pre_def, body_def]
+        short_name = full_name.split(/[#.]/).last.to_sym
+        CompiledHelper.new(
+          name: short_name, fn_name: fn_name, pre_fn_name: pre_fn_name,
+          params: method_params, return_sort: return_sort, define_funs: define_funs
+        )
+      end
+
+      def parse_contract_clauses(declaration)
         fields = declaration.block.body&.body || []
         reject!("empty declaration") if fields.empty?
         clauses = Hash.new { |h, k| h[k] = [] }
@@ -878,81 +1312,160 @@ module Trustmark
           reject!("unsupported contract declaration") unless field.is_a?(Prism::CallNode) && !field.receiver && [:inputs, :returns, :requires, :ensures, :pure].include?(field.name)
           clauses[field.name] << field
         end
-
-        inputs = single(clauses, :inputs)
-        hash = inputs.arguments&.arguments
-        reject!("inputs must declare Integer arguments") unless !inputs.block && hash&.length == 1 && hash.first.is_a?(Prism::KeywordHashNode)
-        names = hash.first.elements.map do |entry|
-          reject!("only named Integer inputs supported") unless entry.is_a?(Prism::AssocNode) && entry.key.is_a?(Prism::SymbolNode) && integer_type?(entry.value)
-          entry.key.unescaped.to_sym
-        end
-        reject!("inputs must match method parameter names/order") unless names == parameters
-        returns = single(clauses, :returns)
-        reject!("returns Integer required") unless !returns.block && returns.arguments&.arguments&.length == 1 && integer_type?(returns.arguments.arguments.first)
         pure = single(clauses, :pure)
         reject!("pure must be a bare declaration") if pure.arguments || pure.block
         reject!("at least one ensures clause is required") if clauses[:ensures].empty?
+        clauses
+      end
 
-        variables = parameters.each_index.map { |i| Term.new(:int, "a#{i}") }
-        environment = parameters.zip(variables).to_h
-        counter = [0]
+      def parse_inputs_clause(clauses)
+        inputs = single(clauses, :inputs)
+        hash = inputs.arguments&.arguments
+        reject!("inputs must declare Integer or Trustmark::Boolean arguments") unless !inputs.block && hash&.length == 1 && hash.first.is_a?(Prism::KeywordHashNode)
 
-        preconditions = []
-        pre_obligation_groups = []
-        clauses[:requires].each do |clause|
-          obs = []
-          ctx = CompileContext.new(constants: lexical_constants, obligations: obs, counter: counter)
-          pre_term = predicate(clause, variables, ctx)
-          pre_obligation_groups << [preconditions.dup, obs]
-          preconditions << pre_term
+        hash.first.elements.map do |entry|
+          sort = entry.is_a?(Prism::AssocNode) && entry.key.is_a?(Prism::SymbolNode) ? modeled_type(entry.value) : nil
+          reject!("only named Integer or Trustmark::Boolean inputs supported") unless sort
+          [entry.key.unescaped.to_sym, sort]
         end
+      end
 
-        body_obligations = []
-        body_ctx = CompileContext.new(constants: lexical_constants, obligations: body_obligations, counter: counter)
-        body = @expressions.typed(@expressions.compile(method.body, environment, body_ctx), :int)
+      def parse_returns_clause(clauses)
+        returns = single(clauses, :returns)
+        args = returns.arguments&.arguments
+        sort = !returns.block && args&.length == 1 ? modeled_type(args.first) : nil
+        reject!("returns Integer or Trustmark::Boolean required") unless sort
+        sort
+      end
 
-        result_var = Term.new(:int, "__result")
-        post_obligations = []
-        post_ctx = CompileContext.new(constants: lexical_constants, obligations: post_obligations, counter: counter)
-        postconditions = clauses[:ensures].map { |clause| predicate(clause, variables + [result_var], post_ctx) }
+      def modeled_type(node)
+        return :int if node.is_a?(Prism::ConstantReadNode) && node.name == :Integer
+        return :bool if boolean_type?(node)
 
-        pre = conjunction(preconditions)
-        post = conjunction(postconditions)
-        base_prefix = ["(set-option :timeout #{@timeout_ms})", "(set-option :produce-models true)", "(set-logic QF_NIA)"]
-        base_prefix += variables.map { |variable| "(declare-const #{variable.text} Int)" }
-        prefix = base_prefix + ["(assert #{pre})"]
+        nil
+      end
 
-        feasibility, detail = solve(prefix)
-        return Result.new(name, line, :vacuous, "preconditions are unsatisfiable") if feasibility == "unsat"
-        return Result.new(name, line, :unknown, "precondition feasibility: #{detail}") unless feasibility == "sat"
+      def boolean_type?(node)
+        node.is_a?(Prism::ConstantPathNode) && node.name == :Boolean && trustmark_const_node?(node.parent)
+      end
 
-        pre_obligation_groups.each do |preceding, obs|
-          next if obs.empty?
+      def trustmark_const_node?(node)
+        return true if node.is_a?(Prism::ConstantReadNode) && node.name == :Trustmark
 
-          failure = verify_obligations(name, line, base_prefix + ["(assert #{conjunction(preceding)})"], obs, parameters, variables)
-          return failure if failure
+        node.is_a?(Prism::ConstantPathNode) && node.parent.nil? && node.name == :Trustmark
+      end
+
+      def verify_sig_sort_alignment!(nodes, contract_index, method, input_types, return_sort)
+        sig_node = find_window_sig(nodes, contract_index, method)
+        return unless sig_node
+
+        sig_params, sig_return = extract_sig_sorts(sig_node.block)
+        reject!("sig return type does not match contract returns") unless sig_return == return_sort
+        reject!("sig parameter types do not match contract inputs") unless sig_params == input_types.to_h
+      end
+
+      def find_window_sig(nodes, contract_index, method)
+        return nil unless contract_index
+
+        method_index = nodes.index(method)
+        return nil unless method_index
+
+        between = nodes[(contract_index + 1)...method_index].select { |n| sorbet_sig?(n) }
+        return between.first unless between.empty?
+
+        cursor = contract_index - 1
+        while cursor >= 0 && !method_definition?(nodes[cursor])
+          return nodes[cursor] if sorbet_sig?(nodes[cursor])
+          cursor -= 1
         end
+        nil
+      end
 
-        body_failure = verify_obligations(name, line, prefix, body_obligations, parameters, variables)
-        return body_failure if body_failure
+      def extract_sig_sorts(node)
+        params = {}
+        ret = nil
+        collect_sig_sorts(node, params) { |sort| ret = sort }
+        [params, ret]
+      end
 
-        with_result = prefix + ["(declare-const __result Int)", "(assert (= __result #{body.text}))"]
-        post_failure = verify_obligations(name, line, with_result, post_obligations, parameters, variables)
-        return post_failure if post_failure
+      def collect_sig_sorts(node, params, &on_return)
+        return unless node
 
-        status, detail = solve(with_result + ["(assert (not #{post}))"])
-        case status
-        when "unsat" then Result.new(name, line, :proved, "no counterexample in the supported Integer model")
-        when "sat"
-          _, model = solve(with_result + ["(assert (not #{post}))"], variables: variables)
-          Result.new(name, line, :counterexample, format_counterexample(parameters, variables, model))
+        record_sig_call_sorts(node, params, &on_return) if node.is_a?(Prism::CallNode)
+        node.compact_child_nodes.each { |child| collect_sig_sorts(child, params, &on_return) }
+      end
+
+      def record_sig_call_sorts(node, params)
+        args = node.arguments&.arguments || []
+        return yield(sig_sort_name(args.first)) if node.name == :returns && args.length == 1
+        return unless node.name == :params && args.length == 1 && args.first.is_a?(Prism::KeywordHashNode)
+
+        args.first.elements.each do |element|
+          next unless element.is_a?(Prism::AssocNode) && element.key.is_a?(Prism::SymbolNode)
+
+          params[element.key.unescaped.to_sym] = sig_sort_name(element.value)
+        end
+      end
+
+      def sig_sort_name(node)
+        return :int if node.slice == "Integer"
+        return :bool if node.slice == "T::Boolean"
+
+        nil
+      end
+
+      def extract_method_parameters(parameters, input_types)
+        reject!("method parameters do not match inputs") unless parameters
+        reject!("rest, post-required, keyword-rest, and block parameters are unsupported for proof") if parameters.rest || !parameters.posts.empty? || parameters.keyword_rest || parameters.block
+        reject!("destructuring not supported") unless parameters.requireds.all? { |p| p.is_a?(Prism::RequiredParameterNode) }
+
+        raw_params = parameters.requireds + parameters.optionals + parameters.keywords
+        names = raw_params.map(&:name)
+        reject!("duplicate parameter names are not supported") unless names.uniq == names
+        reject!("inputs must match method parameter names/order") unless names == input_types.map(&:first)
+
+        sort_map = input_types.to_h
+        raw_params.map { |param| build_method_param(param, sort_map.fetch(param.name)) }
+      end
+
+      def build_method_param(param, sort)
+        case param
+        when Prism::RequiredParameterNode
+          Param.new(kind: :req, name: param.name, sort: sort, default_term: nil)
+        when Prism::OptionalParameterNode
+          Param.new(kind: :opt, name: param.name, sort: sort, default_term: literal_default_term(param.value, sort))
+        when Prism::RequiredKeywordParameterNode
+          Param.new(kind: :keyreq, name: param.name, sort: sort, default_term: nil)
+        when Prism::OptionalKeywordParameterNode
+          Param.new(kind: :key, name: param.name, sort: sort, default_term: literal_default_term(param.value, sort))
         else
-          Result.new(name, line, :unknown, detail)
+          reject!("unsupported parameter shape")
         end
-      rescue Unsupported => error
-        Result.new(name, line, :unsupported, error.message)
-      rescue SystemCallError, IOError => error
-        Result.new(name, line, :unknown, "Z3 unavailable or failed: #{error.class}")
+      end
+
+      def literal_default_term(node, sort)
+        return literal_bool_default_term(node) if sort == :bool
+
+        value = literal_int_default_value(node)
+        reject!("default value must be a literal Integer") if value.nil?
+
+        magnitude = integer_magnitude(value)
+        Term.new(:int, value.negative? ? "(- #{magnitude})" : magnitude.to_s)
+      end
+
+      def literal_int_default_value(node)
+        return node.value if node.is_a?(Prism::IntegerNode)
+        return nil unless node.is_a?(Prism::CallNode) && [:-@, :+@].include?(node.name)
+        return nil unless node.receiver.is_a?(Prism::IntegerNode) && !node.arguments && !node.block && !node.safe_navigation?
+
+        node.name == :-@ ? -node.receiver.value : node.receiver.value
+      end
+
+      def literal_bool_default_term(node)
+        return Term.new(:bool, "true") if node.is_a?(Prism::TrueNode)
+        return Term.new(:bool, "false") if node.is_a?(Prism::FalseNode)
+
+        reject!("default value must be a literal Boolean")
       end
 
       def verify_obligations(name, line, prefix, obligations, parameters, variables)
@@ -978,14 +1491,65 @@ module Trustmark
         "#{parameters.zip(variables.map(&:text)).map { |n, v| "#{n}=#{v}" }.join(', ')}; #{model}"
       end
 
-      def predicate(clause, values, context)
+      def predicate(clause, method_params, variables, is_postcondition, result_var, context)
         block = clause.block
         reject!("predicate must be a block") unless !clause.arguments && block.is_a?(Prism::BlockNode)
         params = block.parameters
-        reject!("predicate must use explicit positional arguments") unless params.is_a?(Prism::BlockParametersNode) && params.locals.empty?
-        names = parameter_names(params.parameters)
+        reject!("predicate must use explicit parameters") unless params.is_a?(Prism::BlockParametersNode) && params.locals.empty?
+
+        env = bind_predicate_parameters(params.parameters, method_params, variables, is_postcondition, result_var)
+        @expressions.typed(@expressions.compile(block.body, env, context), :bool).text
+      end
+
+      def bind_predicate_parameters(pred_params, method_params, variables, is_postcondition, result_var)
+        reject!("predicate must use explicit parameters") unless pred_params
+        return bind_positional_predicate(pred_params, variables, is_postcondition, result_var) if pred_params.keywords.empty?
+
+        bind_keyword_predicate(pred_params, method_params, variables, is_postcondition, result_var)
+      end
+
+      def bind_positional_predicate(pred_params, variables, is_postcondition, result_var)
+        names = parameter_names(pred_params)
+        values = is_postcondition ? variables + [result_var] : variables
         reject!("predicate argument count mismatch") unless names.length == values.length
-        @expressions.typed(@expressions.compile(block.body, names.zip(values).to_h, context), :bool).text
+        names.zip(values).to_h
+      end
+
+      def bind_keyword_predicate(pred_params, method_params, variables, is_postcondition, result_var)
+        has_method_keywords = method_params.any? { |p| [:keyreq, :key].include?(p.kind) }
+        reject!("keyword predicate requires method keyword parameters") unless has_method_keywords
+        reject!("predicate defaults, rest, and blocks are unsupported") unless pred_params.optionals.empty? && !pred_params.rest && pred_params.posts.empty? && !pred_params.keyword_rest && !pred_params.block
+        reject!("predicate keyword defaults are unsupported") unless pred_params.keywords.all? { |k| k.is_a?(Prism::RequiredKeywordParameterNode) }
+        reject!("destructuring not supported") unless pred_params.requireds.all? { |p| p.is_a?(Prism::RequiredParameterNode) }
+
+        pos_names = pred_params.requireds.map(&:name)
+        key_names = pred_params.keywords.map(&:name)
+        all_names = pos_names + key_names
+        reject!("duplicate predicate parameter names") unless all_names.uniq == all_names
+        return bind_all_keyword_predicate(key_names, method_params, variables, is_postcondition, result_var) if pos_names.empty?
+
+        bind_mixed_keyword_predicate(pos_names, key_names, method_params, variables, is_postcondition, result_var)
+      end
+
+      def bind_all_keyword_predicate(key_names, method_params, variables, is_postcondition, result_var)
+        reject!("keyword postcondition cannot be used when a parameter is named :result") if is_postcondition && method_params.any? { |p| p.name == :result }
+        env = method_params.map(&:name).zip(variables).to_h
+        env[:result] = result_var if is_postcondition
+        reject!("predicate keyword mismatch") unless key_names.sort == env.keys.sort
+        env
+      end
+
+      def bind_mixed_keyword_predicate(pos_names, key_names, method_params, variables, is_postcondition, result_var)
+        reject!("keyword postcondition cannot be used when a parameter is named :result") if is_postcondition && method_params.any? { |p| p.name == :result }
+        positional_pairs = method_params.zip(variables).select { |p, _| [:req, :opt].include?(p.kind) }
+        keyword_pairs = method_params.zip(variables).select { |p, _| [:keyreq, :key].include?(p.kind) }
+        reject!("predicate positional count mismatch") unless pos_names.length == positional_pairs.length
+
+        env = pos_names.zip(positional_pairs.map(&:last)).to_h
+        kw_env = keyword_pairs.to_h { |p, v| [p.name, v] }
+        kw_env[:result] = result_var if is_postcondition
+        reject!("predicate keyword mismatch") unless key_names.sort == kw_env.keys.sort
+        env.merge(kw_env)
       end
 
       contract do
