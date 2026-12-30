@@ -9,7 +9,7 @@ description: >
 
 # Trustmark verification
 
-Trustmark adds executable Ruby contracts with optional formal verification. The `trustmark-runtime` gem is dependency-free and evaluates contracts at runtime; the full `trustmark` gem adds Prism parsing and an external Z3 solver for a small, pure Integer model. Verification proves only supported integer expressions. It does not prove general Ruby, floating-point behavior, or a whole program.
+Trustmark adds executable Ruby contracts with optional formal verification. The `trustmark-runtime` gem is dependency-free and evaluates contracts at runtime; the full `trustmark` gem adds Prism parsing and an external Z3 solver for a small, pure Integer/Boolean model. Verification proves only supported Integer/Boolean expressions. It does not prove general Ruby, floating-point behavior, or a whole program.
 
 Run commands from the repository root.
 
@@ -111,7 +111,7 @@ The CLI exits 0 only when every obligation is `PROVED` and the `--expect` invent
 
 ## Verification limits
 
-Trustmark proves only small, pure Integer functions under explicit assumptions. It does not prove general Ruby, floating-point behavior, or a whole program. Arrays, hashes, loops, IO, native extensions, exceptions and arbitrary method calls are not modeled. Runtime contracts enforce their declarations at execution time but do not prove universal correctness. For security, billing or data-integrity requirements, keep ordinary Ruby guards and database constraints as the only always-on defense.
+Trustmark proves only small, pure Integer/Boolean functions under explicit assumptions. It does not prove general Ruby, floating-point behavior, or a whole program. Arrays, hashes, loops, IO, native extensions, exceptions and arbitrary method calls are not modeled. Runtime contracts enforce their declarations at execution time but do not prove universal correctness. For security, billing or data-integrity requirements, keep ordinary Ruby guards and database constraints as the only always-on defense.
 
 ## Common pitfalls
 

@@ -96,3 +96,27 @@ $ bundle exec exe/trustmark verify examples/counts.rb
 examples/counts.rb:15: UNKNOWN TrainingCounts#train: Z3 unavailable or failed: Errno::ENOENT
 examples/counts.rb:26: UNKNOWN TrainingCounts#untrain: Z3 unavailable or failed: Errno::ENOENT
 ```
+
+## Mutation checking (`--mutate`)
+
+Pass `--mutate` to `trustmark verify` to apply deterministic AST mutations to
+each `PROVED` method body and check that at least one mutant produces a
+postcondition counterexample:
+
+- `MUTATED`: at least one mutant was killed by an `ensures` clause (exit 0
+  provided all obligations are `PROVED`, `--expect` matches, and all mutation
+  checks pass). Equivalent mutants may survive and are reported in the summary.
+- `WEAK`: zero mutants were killed by `ensures` (exit 1). Side-obligation-only
+  counterexamples (positive divisor, clamp bounds, helper preconditions) do not
+  count as postcondition kills.
+- `UNKNOWN`: no mutants could be conclusively evaluated (exit 1).
+
+## Oracle guard (`trustmark guard`)
+
+`trustmark guard [--base REF] [--head REF] [--repo DIR] [--override-label LABEL]`
+compares `merge-base(base, head)..head` in git and exits 1 if contracts,
+`invariant` blocks, `--expect` proof inventories, `--mutate` flags, property
+tests, or guarded verification documents were removed or weakened, or if live
+`Trustmark.disable!` calls or file-level early exits were added. Exit status is
+0 when clean (or when the PR event carries the override label), 1 when findings
+are reported, and 2 on invalid arguments or an unresolvable git revision.
