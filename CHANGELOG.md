@@ -77,6 +77,15 @@ together. `trustmark` 0.3.0 requires `trustmark-runtime` 0.3.0.
 - Added `docs.json` navigation for the README and verification documentation
   ([#9](https://github.com/cardmagic/trustmark/pull/9)).
 
+### Documentation and examples
+
+- Added a guide to [CLI verification results](https://github.com/cardmagic/trustmark/blob/main/docs/cli-results.md),
+  explaining `PROVED`, `COUNTEREXAMPLE`, `UNSUPPORTED`, `VACUOUS`, and
+  `UNKNOWN` and their exit statuses, plus a
+  [counterexample example](https://github.com/cardmagic/trustmark/blob/main/examples/counterexample.rb)
+  ([#13](https://github.com/cardmagic/trustmark/pull/13)). The CLI results guide and counterexample
+  example ship in the `trustmark` gem.
+
 ## 0.2.0 (2026-12-29)
 
 Published from tag `v0.2.0`.

@@ -17,8 +17,8 @@ Gem::Specification.new do |spec|
   spec.files = %w[
     lib/trustmark.rb lib/trustmark/sorbet_source.rb lib/trustmark/verifier.rb
     lib/trustmark/verifier/internal_arithmetic.rb
-    exe/trustmark examples/counts.rb examples/best_label.rb
-    docs/prior-art.md docs/verification.md README.md LICENSE CHANGELOG.md SECURITY.md
+    exe/trustmark examples/counts.rb examples/best_label.rb examples/counterexample.rb
+    docs/prior-art.md docs/verification.md docs/cli-results.md README.md LICENSE CHANGELOG.md SECURITY.md
   ]
   spec.bindir = "exe"
   spec.executables = ["trustmark"]
