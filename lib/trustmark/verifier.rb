@@ -20,6 +20,11 @@ module Trustmark
       clamp: "clamp requires proved min <= max"
     }.freeze
 
+    DANGEROUS_CONSTANT_METHODS = [
+      :const_set, :remove_const, :autoload, :send, :__send__, :public_send,
+      :eval, :class_eval, :module_eval, :instance_eval
+    ].freeze
+
     require_relative "verifier/internal_arithmetic"
 
     class Expressions
@@ -266,6 +271,7 @@ module Trustmark
         constants_state = {
           values: {},
           name_bindings: Hash.new(0),
+          written_constants: {},
           invalid_names: {},
           invalid_all: false
         }
@@ -330,8 +336,11 @@ module Trustmark
           node.compact_child_nodes.each { |child| inventory(child, scope, definitions, constants_state, false) }
         when Prism::AliasMethodNode
           definitions[[scope, literal_method_name(node.new_name)]] += 1
+          record_dangerous_symbol(node.old_name, constants_state)
         when Prism::UndefNode
           node.names.each { |name| definitions[[scope, literal_method_name(name)]] += 1 }
+        when Prism::SymbolNode
+          record_dangerous_symbol(node, constants_state)
         when Prism::ConstantWriteNode
           record_constant_write(node, scope, constants_state, direct_body)
           inventory(node.value, scope, definitions, constants_state, false)
@@ -387,6 +396,7 @@ module Trustmark
       def record_constant_write(node, scope, constants_state, direct_body)
         name = node.name
         constants_state[:name_bindings][name] += 1
+        constants_state[:written_constants][name] = true
         key = [scope, name]
         valid_scope = direct_body && !root_container_scope?(scope)
         literal = valid_scope ? integer_constant_literal(node.value) : nil
@@ -397,6 +407,7 @@ module Trustmark
 
       def invalidate_constant_name(constants_state, name)
         constants_state[:name_bindings][name] += 2
+        constants_state[:written_constants][name] = true
         constants_state[:invalid_names][name] = true
       end
 
@@ -456,17 +467,20 @@ module Trustmark
 
       def record_eval_call(node, constants_state)
         return unless [:class_eval, :module_eval, :instance_eval, :eval].include?(node.name)
-        return unless node.arguments
 
         constants_state[:invalid_all] = true
       end
 
       def record_method_lookup_call(node, constants_state)
-        return unless [:method, :public_method, :instance_method].include?(node.name)
+        return unless [:method, :public_method, :instance_method, :public_instance_method].include?(node.name)
 
         target = literal_symbol_or_string(node.arguments&.arguments&.first)
-        dangerous = [:const_set, :remove_const, :autoload, :send, :__send__, :public_send, :eval, :class_eval, :module_eval, :instance_eval]
-        constants_state[:invalid_all] = true if target.nil? || dangerous.include?(target)
+        constants_state[:invalid_all] = true if target.nil? || DANGEROUS_CONSTANT_METHODS.include?(target)
+      end
+
+      def record_dangerous_symbol(node, constants_state)
+        sym = literal_symbol_or_string(node)
+        constants_state[:invalid_all] = true if sym && DANGEROUS_CONSTANT_METHODS.include?(sym)
       end
 
       def invalidate_named_arg(arg, constants_state)
@@ -482,18 +496,26 @@ module Trustmark
         nil
       end
 
-      def resolve_lexical_constants(_scope, nesting, ambiguous_nesting, constants_state)
-        return {} if ambiguous_nesting || constants_state[:invalid_all]
+      def resolve_lexical_constants(scope, _nesting, ambiguous_nesting, constants_state)
+        return {} if ambiguous_nesting || constants_state[:invalid_all] || root_container_scope?(scope)
+        return {} if scope_rebound?(scope, constants_state)
 
         resolved = {}
         constants_state[:values].each do |(entry_scope, name), value|
+          next unless entry_scope == scope
           next unless constants_state[:name_bindings][name] == 1
           next if constants_state[:invalid_names][name]
-          next unless nesting.include?(entry_scope)
 
           resolved[name] = value
         end
         resolved
+      end
+
+      def scope_rebound?(scope, constants_state)
+        scope.any? do |segment|
+          sym = segment.to_sym
+          constants_state[:written_constants][sym] || constants_state[:invalid_names][sym]
+        end
       end
 
       def literal_method_name(node)

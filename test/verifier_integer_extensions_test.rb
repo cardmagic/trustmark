@@ -464,11 +464,10 @@ class VerifierIntegerExtensionsTest < Minitest::Test
   def test_lexical_integer_constants_and_fail_closed_invalidation
     valid_source = <<~RUBY
       module Outer
-        MAX_WORKERS = 8
-        NEG_FLOOR = -5
-
         class Worker < Object
           extend Trustmark
+          MAX_WORKERS = 8
+          NEG_FLOOR = -5
           MIN_WORKERS = (1)
 
           contract do
@@ -1045,7 +1044,7 @@ class VerifierIntegerExtensionsTest < Minitest::Test
           def f(a) = a + DIG
         end
       RUBY
-      method_lookup_const_set: <<~RUBY
+      method_lookup_const_set: <<~RUBY,
         class Foo
           X = 1
           extend Trustmark
@@ -1058,6 +1057,128 @@ class VerifierIntegerExtensionsTest < Minitest::Test
           def f(a) = a + X
         end
         Foo.method(:const_set).call(:X, 2)
+      RUBY
+      outer_constant_shadowed_by_nested_builtin: <<~RUBY,
+        class File
+          RDONLY = 8
+          module Constants
+            extend Trustmark
+            contract do
+              inputs x: Integer
+              returns Integer
+              ensures { |_x, r| r == 8 }
+              pure
+            end
+            def f(x) = RDONLY
+          end
+        end
+      RUBY
+      rebound_class_name: <<~RUBY,
+        class Foo
+          RDONLY = 8
+        end
+        Foo = IO
+        class Foo
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = RDONLY
+        end
+      RUBY
+      rebound_class_via_const_set: <<~RUBY,
+        class Foo
+          RDONLY = 8
+        end
+        Object.const_set(:Foo, IO)
+        class Foo
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = RDONLY
+        end
+      RUBY
+      rebound_enclosing_module_name: <<~RUBY,
+        M = File::Constants
+        module M
+          class Foo
+            RDONLY = 8
+            extend Trustmark
+            contract do
+              inputs x: Integer
+              returns Integer
+              ensures { |_x, r| r == 8 }
+              pure
+            end
+            def f(x) = RDONLY
+          end
+        end
+      RUBY
+      public_instance_method_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        Module.public_instance_method(:const_set).bind_call(Foo, :X, 9)
+      RUBY
+      symbol_to_proc_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        :const_set.to_proc.call(Foo, :X, 9)
+      RUBY
+      alias_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        class Module
+          alias put const_set
+        end
+        Foo.put(:X, 9)
+      RUBY
+      iseq_zero_arg_eval: <<~RUBY
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        RubyVM::InstructionSequence.compile("Foo::X = 9").eval
       RUBY
     }
 

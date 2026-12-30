@@ -34,11 +34,12 @@
   - Pure Integer helper methods: `.zero?`, `.positive?`, `.negative?`, `.abs`,
     `.between?(lo, hi)`, and `.clamp(lo, hi)` (with a mandatory proved
     `lo <= hi` side obligation matching Ruby's `ArgumentError`).
-  - Same-file lexical Integer literal constants (`NAME = 8`) defined inside
-    non-root enclosing classes or modules (`Module.nesting`), failing closed on
-    redefinition, conditional writes, non-literal values, top-level constants,
-    dynamic dispatch (`send`/`eval`/`const_set`/`remove_const`/`autoload`), or
-    ambiguous compact paths.
+  - Same-file lexical Integer literal constants (`NAME = 8`) defined directly
+    inside the same non-root class or module, failing closed on redefinition,
+    rebound scope paths, outer/top-level constants, conditional writes,
+    non-literal values, dynamic dispatch (`send`/`eval`/`const_set`/
+    `remove_const`/`autoload` and symbols/aliases naming them), or ambiguous
+    compact paths.
 - The static verifier accepts `extend Trustmark.scope(:literal_symbol)`
   alongside `extend Trustmark`, ignores `invariant` blocks and `runtime_only`
   contracts in mixed source files so proved `pure` methods and stateful runtime
