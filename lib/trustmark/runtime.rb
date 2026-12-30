@@ -538,6 +538,28 @@ module Trustmark
       result
     end
 
+    def include(*modules)
+      result = super
+      Internal.on_ancestors_changed(self, modules) if is_a?(Module) && trustmark_enabled?
+      result
+    end
+
+    def prepend(*modules)
+      result = super
+      Internal.on_ancestors_changed(self, modules) if is_a?(Module) && trustmark_enabled?
+      result
+    end
+
+    def included(base)
+      super
+      Internal.on_ancestors_changed(base, [self]) if trustmark_enabled?
+    end
+
+    def prepended(base)
+      super
+      Internal.on_ancestors_changed(base, [self]) if trustmark_enabled?
+    end
+
     def contract(&definition)
       raise DeclarationError, "contract needs a block" unless definition
       raise DeclarationError, "previous contract has no method" if @trustmark_pending

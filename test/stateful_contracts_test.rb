@@ -751,6 +751,65 @@ class StatefulContractsTest < Minitest::Test
     late_parent.invariant { check { @v >= 0 } }
     assert_raises(Trustmark::InvariantError) { late_child.new.set(-1) }
     assert_equal 2, late_child.new.set(2)
+
+    # Late include of an invariant-bearing module rewraps existing plain contracts,
+    # and frozen or custom-`<` descendants do not break invariant declarations.
+    inv_mod = Module.new do
+      extend Trustmark
+      invariant { check { @v >= 0 } }
+    end
+
+    late_includer = Class.new do
+      extend Trustmark
+
+      def initialize
+        @v = 0
+      end
+
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def set(x)
+        @v = x
+      end
+    end
+
+    late_includer.include(inv_mod)
+    assert_raises(Trustmark::InvariantError) { late_includer.new.set(-1) }
+    assert_equal 3, late_includer.new.set(3)
+
+    frozen_parent = Class.new do
+      extend Trustmark
+    end
+
+    frozen_child = Class.new(frozen_parent) do
+      extend Trustmark
+
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def set(x) = x
+    end
+    frozen_child.freeze
+
+    custom_lt_class = Class.new do
+      extend Trustmark
+
+      def self.<(_other)
+        raise "custom < must not be invoked by Trustmark"
+      end
+
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def ok(x) = x
+    end
+
+    frozen_parent.invariant { check { true } }
+    assert_equal 1, custom_lt_class.new.ok(1)
   end
 
   def test_cross_fiber_nested_call_checks_invariant_independently
