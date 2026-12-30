@@ -31,7 +31,7 @@ module Trustmark
 
     DANGEROUS_CONSTANT_METHODS = %w[
       const_set remove_const autoload send __send__ public_send
-      eval class_eval module_eval instance_eval
+      eval class_eval class_exec module_eval module_exec instance_eval instance_exec
       to_sym intern to_proc method public_method instance_method public_instance_method
     ].freeze
 
@@ -664,9 +664,9 @@ module Trustmark
 
       def singleton_eval_block?(node)
         return false unless node.block
-        return true if node.name == :instance_eval
+        return true if [:instance_eval, :instance_exec].include?(node.name)
 
-        [:class_eval, :module_eval].include?(node.name) && node.receiver && !node.receiver.is_a?(Prism::SelfNode)
+        [:class_eval, :class_exec, :module_eval, :module_exec].include?(node.name) && node.receiver && !node.receiver.is_a?(Prism::SelfNode)
       end
 
       def record_constant_hazards_call(node, constants_state)
@@ -691,7 +691,7 @@ module Trustmark
       end
 
       def record_eval_call(node, constants_state)
-        return unless [:class_eval, :module_eval, :instance_eval, :eval].include?(node.name)
+        return unless [:class_eval, :class_exec, :module_eval, :module_exec, :instance_eval, :instance_exec, :eval].include?(node.name)
 
         constants_state[:invalid_all] = true
       end

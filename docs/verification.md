@@ -184,13 +184,15 @@ within `QF_NIA`, all checked fail-closed:
 
 ## Boolean sort, class methods, defaults, keywords, and helper composition
 
-The static verifier further extends the `QF_NIA` model with:
+The static verifier further extends the `QF_NIA` model (superseding the 0.3
+single-shape restrictions noted in the historical section above) with:
 
 - **`Trustmark::Boolean` sort**: `inputs` and `returns` accept
-  `Trustmark::Boolean` (runtime `value == true || value == false`), mapped to
-  SMT-LIB `Bool`. When a Sorbet `sig` is present, its `Integer` / `T::Boolean`
-  types must align with the contract's declared sorts. Redefinitions of
-  `TrueClass`, `FalseClass`, and `Boolean` are rejected as model violations.
+  `Trustmark::Boolean` (runtime `true.equal?(value) || false.equal?(value)`),
+  mapped to SMT-LIB `Bool`. When a Sorbet `sig` is present, its `Integer` /
+  `T::Boolean` types must align with the contract's declared sorts.
+  Redefinitions of `TrueClass`, `FalseClass`, and `Boolean` are rejected as
+  model violations.
 - **Class and module methods (`Owner.method`)**: Pure contracts on
   `def self.name` or inside `class << self` (with an enclosing or inner
   `extend Trustmark` / `extend Trustmark.scope(:sym)`) are verified and

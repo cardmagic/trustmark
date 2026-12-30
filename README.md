@@ -188,8 +188,10 @@ or inside `class << self`, and to `module_function` methods, including signed
 `module_function` methods with literal defaults. A pending contract on a class
 method declared in a `class_eval` string still loads. A pending contract
 followed by `define_singleton_method` raises `Trustmark::DeclarationError`.
-String defaults keep the source file's encoding. The verifier does not prove
-optional arguments, keyword arguments, or class methods.
+String defaults keep the source file's encoding. For `pure` methods, the
+verifier also proves literal `Integer`/`Boolean` defaults, keyword parameters,
+and class methods (`Owner.method`); rest, keyword-rest, post-required, block,
+and non-literal defaults remain runtime-only.
 
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 

@@ -420,7 +420,7 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
           instance_eval { def f(x) = x - 1 }
         end
       RUBY
-      external_instance_eval_def: <<~RUBY
+      external_instance_eval_def: <<~RUBY,
         class A
           extend Trustmark
           contract do
@@ -432,6 +432,97 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
           def self.f(x) = x + 1
         end
         A.instance_eval { def f(x) = x - 1 }
+      RUBY
+      singleton_class_class_exec_def: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          singleton_class.class_exec { def f(x) = x - 1 }
+        end
+      RUBY
+      singleton_class_module_exec_def: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          singleton_class.module_exec { def f(x) = x - 1 }
+        end
+      RUBY
+      instance_exec_def_in_class: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          instance_exec { def f(x) = x - 1 }
+        end
+      RUBY
+      self_instance_exec_def_in_class: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          self.instance_exec { def f(x) = x - 1 }
+        end
+      RUBY
+      external_instance_exec_def: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.instance_exec { def f(x) = x - 1 }
+      RUBY
+      external_class_exec_def_self: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.class_exec { def self.f(x) = x - 1 }
+      RUBY
+      external_singleton_class_class_exec_def: <<~RUBY
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.singleton_class.class_exec { def f(x) = x - 1 }
       RUBY
     }
 
