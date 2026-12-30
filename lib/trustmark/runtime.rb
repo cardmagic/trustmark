@@ -527,6 +527,8 @@ module Trustmark
     def extend(*modules)
       result = super
       return result unless is_a?(Module) && trustmark_enabled?
+
+      Internal.on_ancestors_changed(singleton_class, modules)
       return result unless modules.any? { |mod| mod.name == "T::Sig" } && !@trustmark_reordering
 
       @trustmark_reordering = true
@@ -550,14 +552,22 @@ module Trustmark
       result
     end
 
-    def included(base)
-      super
-      Internal.on_ancestors_changed(base, [self]) if trustmark_enabled?
+    def included(*args, &block)
+      result = super
+      Internal.on_module_hook(args, self) if trustmark_enabled?
+      result
     end
 
-    def prepended(base)
-      super
-      Internal.on_ancestors_changed(base, [self]) if trustmark_enabled?
+    def prepended(*args, &block)
+      result = super
+      Internal.on_module_hook(args, self) if trustmark_enabled?
+      result
+    end
+
+    def extended(*args, &block)
+      result = super
+      Internal.on_extended_hook(args, self) if trustmark_enabled?
+      result
     end
 
     def contract(&definition)
@@ -574,7 +584,7 @@ module Trustmark
 
       invariants = (@trustmark_invariants ||= [])
       invariants << Invariant.new(&definition)
-      Internal.rewrap_for_invariants(self)
+      Internal.register_invariant_owner(self)
       nil
     end
 

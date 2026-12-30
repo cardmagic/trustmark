@@ -7,11 +7,10 @@ module Trustmark
     PROTECTED_DEFINED = Module.instance_method(:protected_method_defined?)
     PUBLIC_DEFINED = Module.instance_method(:public_method_defined?)
     MODULE_LT = Module.instance_method(:<)
-    MODULE_ANCESTORS = Module.instance_method(:ancestors)
-    EMPTY_ANCESTORS = [].freeze
+    MODULE_LE = Module.instance_method(:<=)
     SOURCE = Trustmark.const_get(:SOURCE)
     PARAMETER_NAME = Trustmark.const_get(:SAFE_PARAMETER_NAME)
-    @invariant_generation = 0
+    @invariant_owners = ObjectSpace::WeakMap.new
 
     def attach(owner)
       owner.instance_variable_set(:@trustmark_contracts, owner.instance_variable_get(:@trustmark_contracts) || {})
@@ -476,34 +475,18 @@ module Trustmark
       result
     end
 
-    def bump_invariant_generation!
-      @invariant_generation += 1
-    end
-
-    def own_invariants?(owner)
-      invariants = owner.instance_variable_get(:@trustmark_invariants)
-      !invariants.nil? && !invariants.empty?
-    end
-
-    def ancestor_invariant_owners(owner)
-      gen = @invariant_generation
-      return EMPTY_ANCESTORS if gen.zero?
-      return owner.instance_variable_get(:@trustmark_ancestor_invariants) if owner.instance_variable_get(:@trustmark_invariant_gen) == gen
-
-      found = MODULE_ANCESTORS.bind_call(owner).select { |ancestor| own_invariants?(ancestor) }.freeze
-      cache_ancestor_invariants(owner, found, gen)
-      found
-    end
-
-    def cache_ancestor_invariants(owner, found, gen)
-      return if owner.frozen?
-
-      owner.instance_variable_set(:@trustmark_ancestor_invariants, found)
-      owner.instance_variable_set(:@trustmark_invariant_gen, gen)
+    def register_invariant_owner(owner)
+      @invariant_owners[owner] = true
+      rewrap_for_invariants(owner)
     end
 
     def owner_has_invariants?(owner)
-      !ancestor_invariant_owners(owner).empty?
+      return false if @invariant_owners.size.zero?
+
+      @invariant_owners.each_key do |ancestor|
+        return true if MODULE_LE.bind_call(owner, ancestor)
+      end
+      false
     end
 
     def stateful_wrapper_needed?(owner, definition)
@@ -517,15 +500,26 @@ module Trustmark
       invariants.each { |invariant| invariant.check!(receiver, name) }
     end
 
+    def on_module_hook(args, mod)
+      return unless args.length == 1 && args.first.is_a?(Module)
+
+      on_ancestors_changed(args.first, [mod])
+    end
+
+    def on_extended_hook(args, mod)
+      return unless args.length == 1 && args.first.is_a?(Module)
+
+      on_ancestors_changed(args.first.singleton_class, [mod])
+    end
+
     def on_ancestors_changed(owner, modules)
-      return if @invariant_generation.zero?
+      return if @invariant_owners.size.zero?
       return unless modules.any? { |mod| mod.is_a?(Module) && owner_has_invariants?(mod) }
 
       rewrap_for_invariants(owner)
     end
 
     def rewrap_for_invariants(owner)
-      bump_invariant_generation!
       rewrap_owner_contracts(owner)
       ObjectSpace.each_object(Module) do |descendant|
         next if descendant.equal?(owner)
@@ -590,7 +584,11 @@ module Trustmark
     end
 
     def record_invariant_owner(recorded, owner, name)
-      ancestor_invariant_owners(owner).each do |ancestor|
+      return if @invariant_owners.size.zero?
+
+      @invariant_owners.each_key do |ancestor|
+        next unless MODULE_LE.bind_call(owner, ancestor)
+
         existing = recorded.find { |entry_owner, _| entry_owner.equal?(ancestor) }
         next existing[1] = name if existing
 
@@ -1125,8 +1123,8 @@ module Trustmark
       :module_function_entry?, :remember_module_function, :module_function_signature,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
       :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper,
-      :bump_invariant_generation!, :own_invariants?, :ancestor_invariant_owners, :cache_ancestor_invariants,
-      :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants, :on_ancestors_changed,
+      :register_invariant_owner, :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants,
+      :on_module_hook, :on_extended_hook, :on_ancestors_changed,
       :rewrap_for_invariants, :rewrap_owner_contracts, :run_stateful_contract, :invoke_stale,
       :run_before_hooks, :record_invariant_owner, :check_recorded_invariants, :decrement_active
     )
