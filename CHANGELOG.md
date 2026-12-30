@@ -72,8 +72,8 @@ together. `trustmark` 0.3.0 requires `trustmark-runtime` 0.3.0.
   explaining `PROVED`, `COUNTEREXAMPLE`, `UNSUPPORTED`, `VACUOUS`, and
   `UNKNOWN` and their exit statuses, plus a
   [counterexample example](https://github.com/cardmagic/trustmark/blob/main/examples/counterexample.rb)
-  ([#13](https://github.com/cardmagic/trustmark/pull/13)). Both files are available
-  in the source repository.
+  ([#13](https://github.com/cardmagic/trustmark/pull/13)). The CLI results guide and counterexample
+  example ship in the `trustmark` gem.
 
 ## 0.2.0 (2026-12-29)
 
