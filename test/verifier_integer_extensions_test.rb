@@ -1166,7 +1166,7 @@ class VerifierIntegerExtensionsTest < Minitest::Test
         end
         Foo.put(:X, 9)
       RUBY
-      iseq_zero_arg_eval: <<~RUBY
+      iseq_zero_arg_eval: <<~RUBY,
         class Foo
           X = 8
           extend Trustmark
@@ -1180,11 +1180,120 @@ class VerifierIntegerExtensionsTest < Minitest::Test
         end
         RubyVM::InstructionSequence.compile("Foo::X = 9").eval
       RUBY
+      string_alias_method_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        class Module
+          alias_method :zap, "const_set"
+        end
+        Foo.zap(:X, 9)
+      RUBY
+      receiver_alias_method_string_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        Module.alias_method :zap, "const_set"
+        Foo.zap(:X, 9)
+      RUBY
+      interpolated_alias_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        class Module
+          alias zap :"const_\#{'set'}"
+        end
+        Foo.zap(:X, 9)
+      RUBY
+      string_to_sym_to_proc_const_set: <<~RUBY,
+        class Foo
+          X = 8
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |_x, r| r == 8 }
+            pure
+          end
+          def f(x) = X
+        end
+        "const_set".to_sym.to_proc.call(Foo, :X, 9)
+      RUBY
+      inherited_compact_path_prefix: <<~RUBY
+        class Base
+          class Foo; end
+        end
+        class A0 < Base; end
+        class A0::Foo::Bar
+          RDWR = 8
+        end
+        class A0
+          class Foo
+            class Bar < File
+              extend Trustmark
+              contract do
+                inputs x: Integer
+                returns Integer
+                ensures { |_x, r| r == 8 }
+                pure
+              end
+              def f(x) = RDWR
+            end
+          end
+        end
+      RUBY
     }
 
     invalid_cases.each do |label, src|
       res = checker.source(src).first
       assert_equal :unsupported, res.status, "#{label} must fail closed as :unsupported, got #{res.inspect}"
     end
+
+    # Dynamic method declaration inside an unrelated def body must NOT reject
+    # contracts in the file that do not rely on constants.
+    unrelated_dynamic_def = <<~RUBY
+      class HelperBuilder
+        extend Trustmark
+
+        def self.build(name)
+          define_method(name) { 1 }
+        end
+
+        contract do
+          inputs x: Integer
+          returns Integer
+          requires { |x| x >= 0 }
+          ensures { |x, r| r == x + 1 }
+          pure
+        end
+        def inc(x) = x + 1
+      end
+    RUBY
+
+    assert_equal [:proved], checker.source(unrelated_dynamic_def).map(&:status)
   end
 end

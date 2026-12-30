@@ -275,8 +275,8 @@ module Trustmark
           invalid_names: {},
           invalid_all: false
         }
-        inventory_body(parsed.value.statements, [], definitions, constants_state, true)
-        walk(parsed.value.statements, [], [], false, results, definitions, constants_state)
+        inventory_body(parsed.value.statements, [], nil, definitions, constants_state, true)
+        walk(parsed.value.statements, [], nil, false, results, definitions, constants_state)
         results.empty? ? [Result.new("<source>", 1, :unsupported, "no contracts found")] : results
       rescue Unsupported => error
         [Result.new("<source>", 1, :unsupported, error.message)]
@@ -318,14 +318,14 @@ module Trustmark
 
       # Catch ordinary redefinitions even in reopened class/module bodies.
       # This is a lexical inventory, not Ruby's dynamic constant resolution.
-      def inventory_body(statements, scope, definitions, constants_state, direct_body)
+      def inventory_body(statements, scope, container_id, definitions, constants_state, direct_body)
         return unless statements
-        return inventory(statements, scope, definitions, constants_state, false) unless statements.is_a?(Prism::StatementsNode)
+        return inventory(statements, scope, container_id, definitions, constants_state, false) unless statements.is_a?(Prism::StatementsNode)
 
-        statements.body.each { |child| inventory(child, scope, definitions, constants_state, direct_body) }
+        statements.body.each { |child| inventory(child, scope, container_id, definitions, constants_state, direct_body) }
       end
 
-      def inventory(node, scope, definitions, constants_state, direct_body)
+      def inventory(node, scope, container_id, definitions, constants_state, direct_body)
         return unless node
 
         case node
@@ -333,46 +333,70 @@ module Trustmark
           inventory_container(node, scope, definitions, constants_state, direct_body)
         when Prism::DefNode
           inventory_def(node, scope, definitions, constants_state)
-          node.compact_child_nodes.each { |child| inventory(child, scope, definitions, constants_state, false) }
+          scan_constant_hazards(node.body, constants_state)
         when Prism::AliasMethodNode
           definitions[[scope, literal_method_name(node.new_name)]] += 1
-          record_dangerous_symbol(node.old_name, constants_state)
+          record_alias_hazard(node.old_name, constants_state)
         when Prism::UndefNode
           node.names.each { |name| definitions[[scope, literal_method_name(name)]] += 1 }
-        when Prism::SymbolNode
+        when Prism::SymbolNode, Prism::StringNode
           record_dangerous_symbol(node, constants_state)
         when Prism::ConstantWriteNode
-          record_constant_write(node, scope, constants_state, direct_body)
-          inventory(node.value, scope, definitions, constants_state, false)
+          record_constant_write(node, scope, container_id, constants_state, direct_body)
+          inventory(node.value, scope, container_id, definitions, constants_state, false)
         when Prism::ConstantOrWriteNode, Prism::ConstantAndWriteNode,
              Prism::ConstantOperatorWriteNode, Prism::ConstantTargetNode
           invalidate_constant_name(constants_state, node.name)
-          node.compact_child_nodes.each { |child| inventory(child, scope, definitions, constants_state, false) }
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
         when Prism::ConstantPathWriteNode, Prism::ConstantPathOrWriteNode,
              Prism::ConstantPathAndWriteNode, Prism::ConstantPathOperatorWriteNode
           invalidate_constant_path(constants_state, node.target)
-          node.compact_child_nodes.each { |child| inventory(child, scope, definitions, constants_state, false) }
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
         when Prism::ConstantPathTargetNode
           invalidate_constant_path(constants_state, node)
-          node.compact_child_nodes.each { |child| inventory(child, scope, definitions, constants_state, false) }
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
         else
-          record_call_inventory(node, scope, definitions, constants_state, direct_body)
-          node.compact_child_nodes.each { |child| inventory(child, scope, definitions, constants_state, false) }
+          record_call_inventory(node, scope, definitions, constants_state)
+          node.compact_child_nodes.each { |child| inventory(child, scope, container_id, definitions, constants_state, false) }
         end
       end
 
       def inventory_container(node, scope, definitions, constants_state, direct_body)
         record_container_constant(node, constants_state)
-        inventory_superclass(node, scope, definitions, constants_state)
+        scan_constant_hazards(node.superclass, constants_state) if node.is_a?(Prism::ClassNode) && node.superclass
         child_scope = owner_scope(scope, node.constant_path)
-        compact_nested = !scope.empty? && node.constant_path.is_a?(Prism::ConstantPathNode)
-        inventory_body(node.body, child_scope, definitions, constants_state, direct_body && !compact_nested)
+        compact_path = node.constant_path.is_a?(Prism::ConstantPathNode)
+        inventory_body(node.body, child_scope, node.object_id, definitions, constants_state, direct_body && !compact_path)
       end
 
-      def inventory_superclass(node, scope, definitions, constants_state)
-        return unless node.is_a?(Prism::ClassNode) && node.superclass
+      def scan_constant_hazards(node, constants_state)
+        return unless node
 
-        inventory(node.superclass, scope, definitions, constants_state, false)
+        case node
+        when Prism::ClassNode, Prism::ModuleNode
+          record_container_constant(node, constants_state)
+        when Prism::DefNode
+          record_def_hazard(node, constants_state)
+        when Prism::AliasMethodNode
+          record_alias_hazard(node.old_name, constants_state)
+        when Prism::SymbolNode, Prism::StringNode
+          record_dangerous_symbol(node, constants_state)
+        when Prism::ConstantWriteNode, Prism::ConstantOrWriteNode, Prism::ConstantAndWriteNode,
+             Prism::ConstantOperatorWriteNode, Prism::ConstantTargetNode
+          invalidate_constant_name(constants_state, node.name)
+        when Prism::ConstantPathWriteNode, Prism::ConstantPathOrWriteNode,
+             Prism::ConstantPathAndWriteNode, Prism::ConstantPathOperatorWriteNode
+          invalidate_constant_path(constants_state, node.target)
+        when Prism::ConstantPathTargetNode
+          invalidate_constant_path(constants_state, node)
+        when Prism::CallNode
+          record_constant_hazards_call(node, constants_state)
+        end
+        node.compact_child_nodes.each { |child| scan_constant_hazards(child, constants_state) }
+      end
+
+      def record_def_hazard(node, constants_state)
+        constants_state[:invalid_all] = true if node.name == :const_missing
       end
 
       def record_container_constant(node, constants_state)
@@ -393,12 +417,12 @@ module Trustmark
         definitions[[scope, node.name]] += 1
       end
 
-      def record_constant_write(node, scope, constants_state, direct_body)
+      def record_constant_write(node, scope, container_id, constants_state, direct_body)
         name = node.name
         constants_state[:name_bindings][name] += 1
         constants_state[:written_constants][name] = true
-        key = [scope, name]
-        valid_scope = direct_body && !root_container_scope?(scope)
+        key = [container_id, name]
+        valid_scope = direct_body && !container_id.nil? && !root_container_scope?(scope)
         literal = valid_scope ? integer_constant_literal(node.value) : nil
         return constants_state[:values][key] = literal if literal && constants_state[:name_bindings][name] == 1
 
@@ -441,16 +465,21 @@ module Trustmark
         node.name == :-@ ? -inner : inner
       end
 
-      def record_call_inventory(node, scope, definitions, constants_state, _direct_body)
+      def record_call_inventory(node, scope, definitions, constants_state)
         return unless node.is_a?(Prism::CallNode)
 
+        record_constant_hazards_call(node, constants_state)
+        return unless !node.receiver || node.receiver.is_a?(Prism::SelfNode)
+
+        record_method_changes(node, scope, definitions)
+      end
+
+      def record_constant_hazards_call(node, constants_state)
         record_constant_call(node, constants_state)
         record_send_call(node, constants_state)
         record_eval_call(node, constants_state)
         record_method_lookup_call(node, constants_state)
-        return unless !node.receiver || node.receiver.is_a?(Prism::SelfNode)
-
-        record_method_changes(node, scope, definitions)
+        record_alias_method_call(node, constants_state)
       end
 
       def record_constant_call(node, constants_state)
@@ -478,6 +507,18 @@ module Trustmark
         constants_state[:invalid_all] = true if target.nil? || DANGEROUS_CONSTANT_METHODS.include?(target)
       end
 
+      def record_alias_method_call(node, constants_state)
+        return unless node.name == :alias_method
+
+        old_arg = node.arguments&.arguments&.[](1)
+        record_alias_hazard(old_arg, constants_state)
+      end
+
+      def record_alias_hazard(node, constants_state)
+        sym = literal_symbol_or_string(node)
+        constants_state[:invalid_all] = true if sym.nil? || DANGEROUS_CONSTANT_METHODS.include?(sym)
+      end
+
       def record_dangerous_symbol(node, constants_state)
         sym = literal_symbol_or_string(node)
         constants_state[:invalid_all] = true if sym && DANGEROUS_CONSTANT_METHODS.include?(sym)
@@ -496,13 +537,13 @@ module Trustmark
         nil
       end
 
-      def resolve_lexical_constants(scope, _nesting, ambiguous_nesting, constants_state)
-        return {} if ambiguous_nesting || constants_state[:invalid_all] || root_container_scope?(scope)
+      def resolve_lexical_constants(scope, container_id, ambiguous_nesting, constants_state)
+        return {} if ambiguous_nesting || container_id.nil? || constants_state[:invalid_all] || root_container_scope?(scope)
         return {} if scope_rebound?(scope, constants_state)
 
         resolved = {}
-        constants_state[:values].each do |(entry_scope, name), value|
-          next unless entry_scope == scope
+        constants_state[:values].each do |(entry_container_id, name), value|
+          next unless entry_container_id == container_id
           next unless constants_state[:name_bindings][name] == 1
           next if constants_state[:invalid_names][name]
 
@@ -549,7 +590,7 @@ module Trustmark
         end
       end
 
-      def walk(statements, scope, nesting, ambiguous_nesting, results, definitions, constants_state)
+      def walk(statements, scope, container_id, ambiguous_nesting, results, definitions, constants_state)
         unless statements.nil? || statements.is_a?(Prism::StatementsNode)
           report_nested(statements, scope, results)
           return
@@ -563,8 +604,8 @@ module Trustmark
           end
           if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
             child_scope = owner_scope(scope, node.constant_path)
-            compact_nested = !scope.empty? && node.constant_path.is_a?(Prism::ConstantPathNode)
-            walk(node.body, child_scope, nesting + [child_scope], ambiguous_nesting || compact_nested, results, definitions, constants_state)
+            compact_path = node.constant_path.is_a?(Prism::ConstantPathNode)
+            walk(node.body, child_scope, node.object_id, ambiguous_nesting || compact_path, results, definitions, constants_state)
           elsif self_singleton_class?(node)
             walk_singleton_class(node.body, scope, results)
           elsif invariant_declaration?(node)
@@ -572,7 +613,7 @@ module Trustmark
           elsif runtime_only_contract_node?(node)
             verify_runtime_only_contract_node(nodes, index, node, scope, results)
           elsif contract_declaration?(node)
-            verify_contract_node(nodes, index, node, scope, nesting, ambiguous_nesting, enabled, results, definitions, constants_state)
+            verify_contract_node(nodes, index, node, scope, container_id, ambiguous_nesting, enabled, results, definitions, constants_state)
           else
             report_nested(node, scope, results)
           end
@@ -610,7 +651,7 @@ module Trustmark
         contract_declaration?(node) && runtime_only_contract?(node)
       end
 
-      def verify_contract_node(nodes, index, node, scope, nesting, ambiguous_nesting, enabled, results, definitions, constants_state)
+      def verify_contract_node(nodes, index, node, scope, container_id, ambiguous_nesting, enabled, results, definitions, constants_state)
         method = nodes[contracted_method_index(nodes, index)]
         unless method.is_a?(Prism::DefNode)
           results << Result.new(scope.join("::"), node.location.start_line, :unsupported, "contract must immediately precede a method")
@@ -624,7 +665,7 @@ module Trustmark
         method_index = nodes.index(method)
         return results << Result.new(name, method.location.start_line, :unsupported, "sig layout is not a recognized contract declaration") unless canonical_declaration_window?(nodes, index, method_index)
 
-        lexical_constants = resolve_lexical_constants(scope, nesting, ambiguous_nesting, constants_state)
+        lexical_constants = resolve_lexical_constants(scope, container_id, ambiguous_nesting, constants_state)
         results << verify(name, node, method, nodes, index, lexical_constants)
       end
 

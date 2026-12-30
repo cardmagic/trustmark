@@ -164,15 +164,15 @@ within `QF_NIA`, all checked fail-closed:
   `ArgumentError` when `min > max`); Range arguments are unsupported.
 - **Lexical Integer literal constants**: Bare constant reads resolving to a
   unique binding of that constant name in the file (a single direct-body
-  Integer literal assignment inside the same non-root class or module, with no
-  other constant, class, or module declaration of the same name and no rebinding
-  of any segment in its scope path). Top-level (`Object`) and outer-scope
-  constants are not resolved so built-in nested classes and external ancestors
-  can never shadow them. Fails closed on redefinition, conditional writes,
-  non-literal expressions, path writes (`A::X = ...`), `const_set` /
-  `remove_const` / `autoload`, any `send` / `__send__` / `public_send` /
-  `eval` / `class_eval` / `module_eval` / `instance_eval`, symbols or method
-  lookups naming those operations (including `public_instance_method`,
-  `to_proc`, and `alias`/`alias_method`), `const_missing`, and ambiguous
-  compact paths (`module Q; class O::Foo`). `Numeric` and `Comparable`
+  Integer literal assignment inside the exact same non-root class or module
+  body, with no compact `class A::B` path, no other constant, class, or module
+  declaration of the same name, and no rebinding of any segment in its scope
+  path). Top-level (`Object`) and outer-scope constants are not resolved so
+  built-in nested classes and external ancestors can never shadow them. Fails
+  closed on redefinition, conditional writes, non-literal expressions, path
+  writes (`A::X = ...`), `const_set` / `remove_const` / `autoload`, any `send`
+  / `__send__` / `public_send` / `eval` / `class_eval` / `module_eval` /
+  `instance_eval`, symbols, strings, aliases, or method lookups naming those
+  operations (including `public_instance_method`, `to_proc`, and dynamic
+  `alias`/`alias_method`), and `const_missing`. `Numeric` and `Comparable`
   redefinitions are also rejected alongside `Integer` and `Trustmark`.
