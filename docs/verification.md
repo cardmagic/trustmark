@@ -138,3 +138,33 @@ contract (mutually exclusive with `pure`) allows runtime contracts and
 `trustmark verify` checks the exact `--expect` proof inventory. A file whose
 only contracts are `runtime_only` still fails `trustmark verify` with no
 verifiable contracts.
+
+## Expanded Integer expression subset
+
+The static verifier additionally supports the following pure Integer constructs
+within `QF_NIA`, all checked fail-closed:
+
+- **Integer division (`/`) and modulo (`%`)**: Translated to SMT-LIB `div` and
+  `mod` with a mandatory side obligation proving `divisor > 0` under the
+  current branch (`if`/`elsif`/`else`) and short-circuit (`&&`/`||`) path
+  conditions. Restricting divisors to strictly positive integers prevents
+  `ZeroDivisionError` and guarantees exact equivalence between Ruby floor
+  division/modulo and SMT-LIB Euclidean `div`/`mod` for negative, zero, and
+  positive dividends. Side obligations are enforced for `requires`, method
+  bodies, and `ensures`.
+- **`elsif` chains**: Arbitrary `if ... elsif ... else ... end` expressions
+  terminating in an explicit `else` with matching branch sorts.
+- **Immutable local bindings (`let`)**: Zero or more single-assignment
+  `name = expr` statements preceding the final expression in a statement block,
+  translated to SMT-LIB `let`. Reassigning parameters or outer/earlier locals,
+  compound assignments (`+=`), and expression-level assignments are rejected.
+- **Pure Integer methods**: `.zero?`, `.positive?`, `.negative?`, `.abs`,
+  `.between?(lo, hi)`, and `.clamp(lo, hi)`. Two-argument `.clamp(lo, hi)`
+  adds a mandatory side obligation proving `lo <= hi` (matching Ruby's
+  `ArgumentError` when `min > max`); Range arguments are unsupported.
+- **Lexical Integer literal constants**: Bare constant reads resolving to a
+  unique direct-body Integer literal assignment in an enclosing lexical scope
+  (`Module.nesting`), failing closed on redefinition, conditional writes,
+  non-literal expressions, path writes (`A::X = ...`), `const_set` /
+  `remove_const`, or top-level constants when the class/module has an explicit
+  superclass or `include`/`prepend`.

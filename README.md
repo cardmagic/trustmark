@@ -266,6 +266,11 @@ ruby -Ilib exe/trustmark verify examples/counts.rb
 
 A successful result means no counterexample exists to the postcondition in the
 supported integer model, assuming standard built-in Ruby Integer behavior. The
+modeled subset includes arbitrary-precision Integer literals, `+`, `-`, `*`,
+`/` and `%` (with proved positive divisors), comparisons, boolean logic,
+`if`/`elsif`/`else`, immutable single-assignment local bindings, same-file
+lexical Integer constants, and `.zero?`, `.positive?`, `.negative?`, `.abs`,
+`.between?`, and `.clamp` (with proved `min <= max`). The
 checker first tests that the preconditions are satisfiable; a vacuous contract,
 counterexample, unsupported syntax, unavailable solver, or unknown result all
 exit nonzero. Repeat `--expect OWNER#METHOD` to check the exact list of proof obligations in CI, so removing a declaration cannot silently produce a green build. This does not certify general Ruby execution or a whole classifier.
