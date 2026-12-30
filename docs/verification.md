@@ -241,4 +241,9 @@ blocks, removed `--expect` entries (`Owner#method` / `Owner.method`), removed
 `abort`, `__END__`), weakened property tests, and deleted lines in guarded
 verification documents. It is a static diff check on git revisions and does not
 replace human review of contract intent or dynamic metaprogramming outside its
-scanned roots.
+scanned roots. Adding a new `requires` clause (such as `requires { false }`) is
+permitted under the additive-clause rule; use `trustmark verify` to catch
+vacuous preconditions on proved methods and human review for runtime-only
+contracts. Property-test tracking recognizes Minitest `def` methods (in
+`*property*` files or named `*property*`/`*exhaustive*`) and RSpec
+`it`/`specify`/`example` blocks with matching file or example names.

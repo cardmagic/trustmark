@@ -259,9 +259,10 @@ module Trustmark
 
       def splice_bytes(text, start_offset, end_offset, replacement)
         encoding = text.encoding
-        prefix = text.byteslice(0, start_offset)
-        suffix = text.byteslice(end_offset, text.bytesize - end_offset)
-        "#{prefix}#{replacement.encode(encoding)}#{suffix}".force_encoding(encoding)
+        bytes = text.b
+        prefix = bytes.byteslice(0, start_offset)
+        suffix = bytes.byteslice(end_offset, bytes.bytesize - end_offset)
+        "#{prefix}#{replacement.b}#{suffix}".force_encoding(encoding)
       end
     end
   end

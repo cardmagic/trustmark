@@ -247,4 +247,37 @@ class MutatorTest < Minitest::Test
       assert_match(/WEAK WeakContract#noop: 0\/\d+ mutants killed by ensures/, weak_output)
     end
   end
+
+  def test_cli_verify_mutate_handles_non_ascii_comments_under_c_locale
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "non_ascii_branch.rb")
+      File.write(path, <<~RUBY)
+        class BranchMath
+          extend Trustmark
+
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, result| result >= 0 && (result == x || result == -x) }
+            pure
+          end
+          def mag(x)
+            if x < 0 # café negative branch
+              -x
+            else
+              x
+            end
+          end
+        end
+      RUBY
+      output, status = Open3.capture2e(
+        { "LC_ALL" => "C", "LANG" => "C" },
+        RbConfig.ruby, "-Ilib", EXE, "verify", "--mutate", path,
+        chdir: File.expand_path("..", __dir__)
+      )
+      assert status.success?, output
+      assert_match(/PROVED BranchMath#mag/, output)
+      assert_match(/MUTATED BranchMath#mag:/, output)
+    end
+  end
 end

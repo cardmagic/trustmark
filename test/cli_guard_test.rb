@@ -292,6 +292,248 @@ class CliGuardTest < Minitest::Test
     out, status = Open3.capture2e(RbConfig.ruby, "-Ilib", EXE, "guard", "extra-arg", chdir: ROOT)
     assert_equal 2, status.exitstatus, out
     assert_match(/unexpected arguments/, out)
+
+    out, status = Open3.capture2e(RbConfig.ruby, "-Ilib", EXE, "guard", "--repo", "/nonexistent/trustmark-guard-dir", chdir: ROOT)
+    assert_equal 2, status.exitstatus, out
+    assert_match(/repository directory not found/, out)
+  end
+
+  def test_running_from_subdirectory_still_catches_weakened_contract
+    with_repo do |dir|
+      weakened = BASE_FILES.fetch("lib/counter.rb").sub("result == count + amount", "true")
+      write(dir, "lib/counter.rb", weakened)
+      commit(dir, "weaken ensures")
+      result = run_cli_guard(File.join(dir, "lib"))
+      assert_equal 1, result[:code], result[:output]
+      assert_match(/removed or weakened ensures/, result[:output])
+    end
+  end
+
+  def test_duplicate_contract_key_across_files_does_not_mask_weakening
+    with_repo do |dir|
+      # Attack 1: PR weakens lib/counter.rb AND adds a decoy lib/z_duplicate.rb with original contract
+      write(dir, "lib/z_duplicate.rb", <<~RUBY)
+        class Counter
+          contract do
+            inputs count: Integer, amount: Integer
+            returns Integer
+            requires { |count, amount| count >= 0 && amount >= 0 }
+            ensures { |count, amount, result| result == count + amount }
+            pure
+          end
+          def self.valid_sum?(count, amount) = count + amount
+        end
+      RUBY
+      weakened = BASE_FILES.fetch("lib/counter.rb").sub("result == count + amount", "true")
+      write(dir, "lib/counter.rb", weakened)
+      commit(dir, "weaken original and add decoy copy")
+      decoy_result = run_cli_guard(dir)
+      assert_equal 1, decoy_result[:code], decoy_result[:output]
+      assert_match(/Counter\.valid_sum\?/, decoy_result[:output])
+
+      # Attack 2: Base already has 2 copies (reopened class); weakening one fails
+      git(dir, "reset", "--hard", "main")
+      write(dir, "lib/counter.rb", BASE_FILES.fetch("lib/counter.rb") + "\nclass Counter\n  contract do\n    ensures { |count, amount, result| result == count + amount }\n  end\n  def self.valid_sum?(count, amount) = count + amount\nend\n")
+      commit(dir, "add second copy in same file")
+      git(dir, "branch", "-f", "main", "HEAD")
+      write(dir, "lib/counter.rb", File.read(File.join(dir, "lib/counter.rb")).sub("result == count + amount", "true"))
+      commit(dir, "weaken first copy in same file")
+      same_file_result = run_cli_guard(dir)
+      assert_equal 1, same_file_result[:code], same_file_result[:output]
+      assert_match(/Counter\.valid_sum\?/, same_file_result[:output])
+    end
+  end
+
+  def test_private_class_method_memoize_final_sig_and_const_before_def_are_tracked
+    with_repo do |dir|
+      source = <<~RUBY
+        class Decorated
+          extend Trustmark
+
+          contract do
+            ensures { |x, r| r == x + 1 }
+          end
+          private_class_method def self.a(x) = x + 1
+
+          contract do
+            ensures { |x, r| r == x + 2 }
+          end
+          memoize def self.b(x) = x + 2
+
+          contract do
+            ensures { |x, r| r == x + 3 }
+          end
+          sig(:final) { params(x: Integer).returns(Integer) }
+          def c(x) = x + 3
+
+          contract do
+            ensures { |x, r| r == x + 4 }
+          end
+          OFFSET = 4
+          def d(x) = x + OFFSET
+        end
+      RUBY
+      write(dir, "lib/decorated.rb", source)
+      commit(dir, "add decorated contracts")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      [
+        ["r == x + 1", "Decorated\\.a"],
+        ["r == x + 2", "Decorated\\.b"],
+        ["r == x + 3", "Decorated#c"],
+        ["r == x + 4", "Decorated#d"]
+      ].each do |expr, pattern|
+        write(dir, "lib/decorated.rb", source.sub(expr, "true"))
+        commit(dir, "weaken #{expr}")
+        result = run_cli_guard(dir)
+        assert_equal 1, result[:code], result[:output]
+        assert_match(/#{pattern}/, result[:output])
+        git(dir, "reset", "--hard", "main")
+      end
+    end
+  end
+
+  def test_binary_files_iso_8859_1_c_locale_and_non_ascii_paths
+    with_repo do |dir|
+      FileUtils.mkdir_p(File.join(dir, "spec/fixtures"))
+      File.binwrite(File.join(dir, "spec/fixtures/a.png"), "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe".b)
+      File.binwrite(File.join(dir, "lib/latin1.rb"), "# encoding: ISO-8859-1\n# caf\xe9\nclass Latin; end\n".b)
+      write(dir, "lib/café.rb", <<~RUBY)
+        class Cafe
+          extend Trustmark
+          contract do
+            ensures { |x, r| r == x }
+          end
+          def echo(x) = x
+        end
+      RUBY
+      write(dir, "docs/formal-verification.md", "# Formal verification — café\n\nA proof covers only the modeled integer subset.\n")
+      commit(dir, "add binary, latin1, utf8 doc, and non-ascii path")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      clean = run_cli_guard(dir, extra_env: { "LC_ALL" => "C", "LANG" => "C" })
+      assert_equal 0, clean[:code], clean[:output]
+
+      write(dir, "lib/café.rb", File.read(File.join(dir, "lib/café.rb")).sub("r == x", "true"))
+      commit(dir, "weaken non-ascii path contract")
+      weakened = run_cli_guard(dir, extra_env: { "LC_ALL" => "C", "LANG" => "C" })
+      assert_equal 1, weakened[:code], weakened[:output]
+      assert_match(/Cafe#echo/, weakened[:output])
+    end
+  end
+
+  def test_configured_base_env_vars_fail_closed_when_missing
+    with_repo do |dir|
+      bad_oracle_base = run_cli_guard(dir, extra_env: { "ORACLE_GUARD_BASE" => "typo-branch" })
+      assert_equal 2, bad_oracle_base[:code], bad_oracle_base[:output]
+      assert_match(/cannot resolve a base revision from typo-branch/, bad_oracle_base[:output])
+
+      bad_github_base = run_cli_guard(dir, extra_env: { "GITHUB_BASE_REF" => "release-99" })
+      assert_equal 2, bad_github_base[:code], bad_github_base[:output]
+      assert_match(/cannot resolve a base revision from origin\/release-99, release-99/, bad_github_base[:output])
+    end
+  end
+
+  def test_regexp_flags_multiline_expect_operators_rake_guard_and_rspec_properties
+    with_repo do |dir|
+      write(dir, "lib/matcher.rb", <<~RUBY)
+        class Matcher
+          extend Trustmark
+          contract do
+            ensures { |s, r| s.match?(/abc/) && r }
+          end
+          def +(other) = other
+        end
+      RUBY
+      write(dir, "Rakefile", <<~RUBY)
+        task :verify do
+          ruby "-Ilib", "exe/trustmark", "verify",
+            "--expect",
+            "Matcher#+",
+            "lib/matcher.rb"
+        end
+        task :guard do
+          ruby "-Ilib", "exe/trustmark", "guard"
+        end
+      RUBY
+      write(dir, "spec/property_matcher_spec.rb", <<~RUBY)
+        RSpec.describe Matcher do
+          it "preserves property invariants" do
+            500.times { |n| n }
+          end
+        end
+      RUBY
+      commit(dir, "add regexp, multiline expect, operator, rake guard, rspec property")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      # Regexp flag change /abc/ -> /abc/i
+      write(dir, "lib/matcher.rb", File.read(File.join(dir, "lib/matcher.rb")).sub("/abc/", "/abc/i"))
+      commit(dir, "add case-insensitive regexp flag")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Multiline --expect with operator method removed
+      write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub("\"Matcher#+\",\n", ""))
+      commit(dir, "drop operator expect")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/Matcher#\+/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      # Rakefile "exe/trustmark", "guard" removed
+      write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('"exe/trustmark", "guard"', '"echo", "ok"'))
+      commit(dir, "drop rake guard")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/removed trustmark guard invocation/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      # RSpec property test weakened / skipped
+      write(dir, "spec/property_matcher_spec.rb", File.read(File.join(dir, "spec/property_matcher_spec.rb")).sub("it ", "xit "))
+      commit(dir, "skip rspec property")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/skipped property test/, res[:output])
+    end
+  end
+
+  def test_submodule_in_scanned_dir_is_skipped_and_safe_changes_pass
+    with_repo do |dir|
+      # Add a gitlink (submodule entry) under test/vendor/sub
+      sub_sha = git(dir, "rev-parse", "HEAD").strip
+      git(dir, "update-index", "--add", "--cacheinfo", "160000,#{sub_sha},test/vendor/sub")
+      # Add a trailing exit, a pre-existing disable!, a syntax error, and an anonymous contract
+      write(dir, "test/trailing_test.rb", "class TrailingTest\n  def test_a = 1\nend\nexit 0\n")
+      write(dir, "test/old_disable_test.rb", "Trustmark.disable!\n")
+      write(dir, "lib/broken.rb", "def broken(\n")
+      write(dir, "test/anon_test.rb", <<~RUBY)
+        class AnonTest
+          def test_x
+            Class.new do
+              extend Trustmark
+              contract do
+                requires { |x| x > 0 }
+              end
+              def f(x) = x
+            end
+          end
+        end
+      RUBY
+      commit(dir, "add submodule and baseline edge files")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      # Safe changes: add method before trailing exit, rename disable file, fix syntax error, add clause to anonymous contract
+      write(dir, "test/trailing_test.rb", "class TrailingTest\n  def test_a = 1\n  def test_b = 2\nend\nexit 0\n")
+      FileUtils.mv(File.join(dir, "test/old_disable_test.rb"), File.join(dir, "test/renamed_disable_test.rb"))
+      write(dir, "lib/broken.rb", "def broken = 1\n")
+      write(dir, "test/anon_test.rb", File.read(File.join(dir, "test/anon_test.rb")).sub(
+        "requires { |x| x > 0 }",
+        "requires { |x| x > 0 }\n        ensures { |x, r| r == x }"
+      ))
+      commit(dir, "apply safe changes with submodule present")
+      result = run_cli_guard(dir)
+      assert_equal 0, result[:code], result[:output]
+    end
   end
 
   private
@@ -317,7 +559,7 @@ class CliGuardTest < Minitest::Test
     end
   end
 
-  def run_cli_guard(dir, extra_args: [])
+  def run_cli_guard(dir, extra_args: [], extra_env: {})
     event = File.join(dir, "event.json")
     sha = git(dir, "rev-parse", "HEAD").strip
     File.write(event, JSON.generate("pull_request" => {
@@ -329,7 +571,7 @@ class CliGuardTest < Minitest::Test
       "ORACLE_GUARD_BASE" => nil,
       "ORACLE_GUARD_HEAD" => nil,
       "GITHUB_BASE_REF" => nil
-    }
+    }.merge(extra_env)
     output, status = Open3.capture2e(env, RbConfig.ruby, "-I#{File.join(ROOT, 'lib')}", EXE, "guard", "--repo", dir, *extra_args)
     { code: status.exitstatus, output: output }
   end

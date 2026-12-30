@@ -34,10 +34,13 @@ module Trustmark
     ].freeze
     CONTRACT_CLAUSES = %i[inputs returns requires ensures pure guard snapshot runtime_only].freeze
     INVARIANT_CLAUSES = %i[check guard].freeze
-    VISIBILITY_MODIFIERS = %i[private protected public module_function].freeze
     EVAL_BLOCK_NAMES = %i[class_eval module_eval instance_eval].freeze
     CONSTRUCTOR_NAMES = %w[Class Module].freeze
+    RSPEC_EXAMPLE_NAMES = %i[it specify example].freeze
+    RSPEC_SKIPPED_NAMES = %i[xit xspecify xexample].freeze
     IGNORED_AST_KEYS = %i[node_id location opening closing if_keyword then_keyword end_keyword].freeze
+    EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|<=|>=|<<|>>|\*\*|\[\]=?|[+\-*\/%<>&|^~]))["']?/
+    GUARD_INVOCATION_PATTERN = /\btrustmark(?:["']\s*,\s*["']|\s+)guard\b/
 
     Finding = Data.define(:kind, :detail)
 
@@ -56,22 +59,10 @@ module Trustmark
     end
 
     def run
-      Dir.chdir(@repo) do
-        head_rev = @head || ENV["ORACLE_GUARD_HEAD"] || "HEAD"
-        return report_missing_rev("head", [head_rev]) unless git_ok?("rev-parse", "--verify", head_rev)
+      return report_missing_repo unless Dir.exist?(@repo)
 
-        base_rev = resolve_base(@base)
-        return 2 unless base_rev
-
-        merge_base = git!("merge-base", base_rev, head_rev).strip
-        merge_sha = git!("rev-parse", head_rev).strip
-        @out.puts "oracle-guard merge commit: #{merge_sha}"
-        pr_head = event_head_sha
-        @out.puts "oracle-guard pull request head: #{pr_head}" if pr_head
-        findings = compare(merge_base, head_rev)
-        labels = @labels.nil? ? event_labels : @labels
-        report(findings, labels)
-      end
+      toplevel = resolve_toplevel(@repo)
+      Dir.chdir(toplevel) { run_in_repo }
     rescue GitError => error
       @err.puts "oracle-guard: #{error.message}"
       2
@@ -94,6 +85,32 @@ module Trustmark
 
     private
 
+    def run_in_repo
+      head_rev = @head || ENV["ORACLE_GUARD_HEAD"] || "HEAD"
+      return report_missing_rev("head", [head_rev]) unless git_ok?("rev-parse", "--verify", head_rev)
+
+      base_rev = resolve_base(@base)
+      return 2 unless base_rev
+
+      merge_base = git!("merge-base", base_rev, head_rev).strip
+      merge_sha = git!("rev-parse", head_rev).strip
+      @out.puts "oracle-guard merge commit: #{merge_sha}"
+      pr_head = event_head_sha
+      @out.puts "oracle-guard pull request head: #{pr_head}" if pr_head
+      findings = compare(merge_base, head_rev)
+      labels = @labels.nil? ? event_labels : @labels
+      report(findings, labels)
+    end
+
+    def resolve_toplevel(dir)
+      Dir.chdir(dir) { git!("rev-parse", "--show-toplevel").strip }
+    end
+
+    def report_missing_repo
+      @err.puts "oracle-guard: repository directory not found: #{@repo}"
+      2
+    end
+
     def resolve_base(explicit)
       candidates = base_candidates(explicit)
       resolved = candidates.find { |ref| git_ok?("rev-parse", "--verify", ref) }
@@ -104,17 +121,15 @@ module Trustmark
     end
 
     def base_candidates(explicit)
-      return [explicit] if explicit && !explicit.empty?
+      return [explicit] if present?(explicit)
+      return [ENV["ORACLE_GUARD_BASE"]] if present?(ENV["ORACLE_GUARD_BASE"])
+      return ["origin/#{ENV["GITHUB_BASE_REF"]}", ENV["GITHUB_BASE_REF"]].uniq if present?(ENV["GITHUB_BASE_REF"])
 
-      [
-        ENV["ORACLE_GUARD_BASE"],
-        (ENV["GITHUB_BASE_REF"] && "origin/#{ENV["GITHUB_BASE_REF"]}"),
-        ENV["GITHUB_BASE_REF"],
-        "origin/main",
-        "main",
-        "origin/master",
-        "master"
-      ].compact.reject(&:empty?).uniq
+      %w[origin/main main origin/master master]
+    end
+
+    def present?(value)
+      !value.nil? && !value.empty?
     end
 
     def report_missing_rev(kind, candidates)
@@ -125,7 +140,7 @@ module Trustmark
     def guard_file_findings(base_rev, head_rev)
       GUARD_FILES.filter_map do |path|
         next unless file_exists?(base_rev, path)
-        next if file_exists?(head_rev, path) && file_at(base_rev, path) == file_at(head_rev, path)
+        next if file_exists?(head_rev, path) && file_bytes_at(base_rev, path) == file_bytes_at(head_rev, path)
 
         Finding.new(kind: "guard", detail: "changed guard file #{path}")
       end
@@ -135,23 +150,92 @@ module Trustmark
       before = declarations_at(base_rev)
       after = declarations_at(head_rev)
       findings = []
+      findings.concat(parse_error_findings(before[:parse_errors], after[:parse_errors]))
       findings.concat(named_contract_findings(before[:named], after[:named]))
       findings.concat(named_invariant_findings(before[:invariants], after[:invariants]))
       findings.concat(anonymous_record_findings(before[:anonymous], after[:anonymous]))
       findings
     end
 
+    def parse_error_findings(before_errors, after_errors)
+      after_errors.filter_map do |path|
+        next if before_errors.include?(path)
+
+        Finding.new(kind: "parse", detail: "introduced Ruby syntax error in #{path}")
+      end
+    end
+
     def named_contract_findings(before_named, after_named)
       findings = []
-      before_named.each do |key, clauses|
-        current = after_named[key]
-        findings << Finding.new(kind: "contract", detail: "removed or moved contract #{format_key(key)}") unless current
-        next unless current
-
-        append_clause_findings(findings, key, clauses, current)
-        append_added_guard_finding(findings, key, clauses, current)
+      before_named.each do |key, before_list|
+        after_list = Array(after_named[key]).dup
+        append_named_contract_key_findings(findings, key, before_list, after_list)
       end
       findings
+    end
+
+    def append_named_contract_key_findings(findings, key, before_list, after_list)
+      same_path_unmatched = match_same_path_contracts(findings, key, before_list, after_list)
+      match_moved_contracts(findings, key, same_path_unmatched, after_list)
+    end
+
+    def match_same_path_contracts(findings, key, before_list, after_list)
+      moved_candidates = []
+      before_list.group_by { |rec| rec[:path] }.each do |path, path_before|
+        path_after = after_list.select { |rec| rec[:path] == path }
+        next moved_candidates.concat(path_before) if path_after.empty?
+
+        verify_path_contracts(findings, key, path, path_before, path_after, after_list)
+      end
+      moved_candidates
+    end
+
+    def verify_path_contracts(findings, key, path, path_before, path_after, after_list)
+      failed = false
+      path_before.each do |before_rec|
+        matched = consume_matching_contract(after_list, before_rec[:clauses], path)
+        next if matched
+
+        failed = true
+        candidate = consume_any_at_path(after_list, path)
+        append_unmatched_contract_finding(findings, key, before_rec[:clauses], candidate)
+      end
+      return if failed || clauses_preserved?(path_before.last[:clauses], path_after.last[:clauses])
+
+      append_unmatched_contract_finding(findings, key, path_before.last[:clauses], path_after.last)
+    end
+
+    def match_moved_contracts(findings, key, before_list, after_list)
+      before_list.each do |before_rec|
+        matched = consume_matching_contract(after_list, before_rec[:clauses], nil)
+        next if matched
+
+        candidate = after_list.shift
+        append_unmatched_contract_finding(findings, key, before_rec[:clauses], candidate)
+      end
+    end
+
+    def consume_matching_contract(after_list, before_clauses, required_path)
+      index = after_list.index do |rec|
+        (required_path.nil? || rec[:path] == required_path) && clauses_preserved?(before_clauses, rec[:clauses])
+      end
+      return nil unless index
+
+      after_list.delete_at(index)
+    end
+
+    def consume_any_at_path(after_list, path)
+      index = after_list.index { |rec| rec[:path] == path }
+      return nil unless index
+
+      after_list.delete_at(index)
+    end
+
+    def append_unmatched_contract_finding(findings, key, before_clauses, candidate)
+      return findings << Finding.new(kind: "contract", detail: "removed or moved contract #{format_key(key)}") unless candidate
+
+      append_clause_findings(findings, key, before_clauses, candidate[:clauses])
+      append_added_guard_finding(findings, key, before_clauses, candidate[:clauses])
     end
 
     def append_clause_findings(findings, key, before_clauses, after_clauses)
@@ -164,9 +248,7 @@ module Trustmark
     end
 
     def append_added_guard_finding(findings, key, before_clauses, after_clauses)
-      before_guards = before_clauses.count { |clause| clause[:name] == :guard }
-      after_guards = after_clauses.count { |clause| clause[:name] == :guard }
-      return unless before_guards.zero? && after_guards.positive?
+      return unless added_guard?(before_clauses, after_clauses)
 
       findings << Finding.new(
         kind: "contract",
@@ -179,7 +261,7 @@ module Trustmark
       before_invariants.each do |key, blocks|
         remaining = Array(after_invariants[key]).dup
         blocks.each do |before_clauses|
-          match_index = remaining.index { |after_clauses| invariant_preserved?(before_clauses, after_clauses) }
+          match_index = remaining.index { |after_clauses| clauses_preserved?(before_clauses, after_clauses) }
           remaining.delete_at(match_index) if match_index
           next if match_index
 
@@ -193,16 +275,23 @@ module Trustmark
       findings
     end
 
-    def invariant_preserved?(before_clauses, after_clauses)
-      return false unless missing_clause_records(before_clauses, after_clauses).empty?
+    def clauses_preserved?(before_clauses, after_clauses)
+      missing_clause_records(before_clauses, after_clauses).empty? && !added_guard?(before_clauses, after_clauses)
+    end
 
+    def added_guard?(before_clauses, after_clauses)
       before_guards = before_clauses.count { |clause| clause[:name] == :guard }
       after_guards = after_clauses.count { |clause| clause[:name] == :guard }
-      !(before_guards.zero? && after_guards.positive?)
+      before_guards.zero? && after_guards.positive?
     end
 
     def declarations_at(rev)
-      records = { named: {}, invariants: Hash.new { |h, k| h[k] = [] }, anonymous: [] }
+      records = {
+        named: Hash.new { |h, k| h[k] = [] },
+        invariants: Hash.new { |h, k| h[k] = [] },
+        anonymous: [],
+        parse_errors: []
+      }
       guarded_files(rev).each do |path|
         next unless contract_path?(path)
 
@@ -212,18 +301,15 @@ module Trustmark
     end
 
     def collect_file_declarations(rev, path, records)
-      source = file_at(rev, path)
-      parsed = Prism.parse(source)
-      return record_parse_error(records, path) unless parsed.success?
+      bytes = file_bytes_at(rev, path)
+      return if binary_blob?(bytes)
+
+      parsed = Prism.parse(bytes)
+      return records[:parse_errors] << path unless parsed.success?
 
       area = path.split("/").first
+      source = decode_text(bytes)
       collect_node_declarations(parsed.value, path, area, [], false, records, source)
-    end
-
-    def record_parse_error(records, path)
-      records[:named][["parse", path, "", false]] = [
-        { name: :parse, ast: "parse error", display: "parse error", location: path }
-      ]
     end
 
     def contract_path?(path)
@@ -279,22 +365,37 @@ module Trustmark
     end
 
     def process_statement(statement, pending, path, area, owner, singleton, records, source)
-      return extract_clauses(statement, CONTRACT_CLAUSES, source, path) if contract_call?(statement)
+      return start_contract(statement, pending, records, area, path, owner, singleton, source) if contract_call?(statement)
       return store_invariant_and_keep(statement, pending, records, area, path, owner, source) if invariant_call?(statement)
-      return pending if pending && declaration_window_node?(statement)
 
       attached = pending ? extract_attached_def(statement) : nil
-      attach_pending_method(attached, pending, records, area, path, owner, singleton) if attached
+      return finish_pending_contract(attached, statement, pending, records, area, path, owner, singleton, source) if attached
+
+      collect_node_declarations(statement, path, area, owner, singleton, records, source)
+      pending
+    end
+
+    def start_contract(statement, previous_pending, records, area, path, owner, singleton, source)
+      store_contract(records, area, path, owner, "", singleton, previous_pending) if previous_pending
+      extract_clauses(statement, CONTRACT_CLAUSES, source, path)
+    end
+
+    def finish_pending_contract(def_node, statement, pending, records, area, path, owner, singleton, source)
+      attach_pending_method(def_node, pending, records, area, path, owner, singleton)
       collect_node_declarations(statement, path, area, owner, singleton, records, source)
       nil
     end
 
     def extract_attached_def(statement)
       return statement if statement.is_a?(Prism::DefNode)
-      return nil unless statement.is_a?(Prism::CallNode) && statement.receiver.nil? && VISIBILITY_MODIFIERS.include?(statement.name)
+      return nil unless statement.is_a?(Prism::CallNode)
 
       args = statement.arguments&.arguments || []
-      args.length == 1 && args.first.is_a?(Prism::DefNode) ? args.first : nil
+      args.each do |arg|
+        found = extract_attached_def(arg)
+        return found if found
+      end
+      nil
     end
 
     def store_invariant_and_keep(statement, pending, records, area, path, owner, source)
@@ -312,7 +413,7 @@ module Trustmark
       owner_name = owner.join("::")
       return store_anonymous(records, path, "contract", method_name, singleton, clauses) if owner.last == "anonymous" || owner_name.empty?
 
-      records[:named][[area, owner_name, method_name, singleton]] = clauses
+      records[:named][[area, owner_name, method_name, singleton]] << { path: path, clauses: clauses }
     end
 
     def store_invariant(records, area, path, owner, clauses)
@@ -328,58 +429,65 @@ module Trustmark
         path: path,
         method: method_name,
         singleton: singleton,
-        clauses: clauses,
-        fingerprint: clauses.map { |clause| clause[:ast] }.sort.join("\n")
+        clauses: clauses
       }
     end
 
     def anonymous_record_findings(before, after)
-      before_groups = anonymous_groups(before)
-      after_groups = anonymous_groups(after)
-      reconcile_renamed_anonymous(before_groups, after_groups)
-      collect_missing_anonymous(before, before_groups, after_groups)
+      before_by_path = before.group_by { |record| record[:path] }
+      after_by_path = after.group_by { |record| record[:path] }
+      reconcile_renamed_anonymous(before_by_path, after_by_path)
+      collect_missing_anonymous(before_by_path, after_by_path)
     end
 
-    def reconcile_renamed_anonymous(before_groups, after_groups)
-      unmatched_before = before_groups.keys - after_groups.keys
-      unmatched_after = after_groups.keys - before_groups.keys
+    def reconcile_renamed_anonymous(before_by_path, after_by_path)
+      unmatched_before = before_by_path.keys - after_by_path.keys
+      unmatched_after = after_by_path.keys - before_by_path.keys
       unmatched_before.each do |path|
         renamed = unmatched_after.find do |candidate|
-          after_groups[candidate] == before_groups[path] && rename_keeps_discovery?(path, candidate)
+          rename_keeps_discovery?(path, candidate) && anonymous_list_preserved?(before_by_path[path], after_by_path[candidate])
         end
         next unless renamed
 
         unmatched_after.delete(renamed)
-        before_groups.delete(path)
-        after_groups.delete(renamed)
+        before_by_path.delete(path)
+        after_by_path.delete(renamed)
       end
     end
 
-    def collect_missing_anonymous(before, before_groups, after_groups)
+    def anonymous_list_preserved?(before_list, after_list)
+      remaining = after_list.dup
+      before_list.all? do |before_rec|
+        idx = remaining.index { |after_rec| anonymous_record_preserved?(before_rec, after_rec) }
+        remaining.delete_at(idx) if idx
+        !idx.nil?
+      end
+    end
+
+    def anonymous_record_preserved?(before_rec, after_rec)
+      before_rec[:kind] == after_rec[:kind] &&
+        before_rec[:method] == after_rec[:method] &&
+        before_rec[:singleton] == after_rec[:singleton] &&
+        clauses_preserved?(before_rec[:clauses], after_rec[:clauses])
+    end
+
+    def collect_missing_anonymous(before_by_path, after_by_path)
       findings = []
-      before_groups.each do |path, counts|
-        current = after_groups[path] || Hash.new(0)
-        missing_counts(counts, current).each do |key, count|
-          sample = before.find { |record| record[:path] == path && anonymous_key(record) == key }
-          location = sample&.dig(:clauses)&.first&.dig(:location) || path
-          kind = sample&.dig(:kind) || "contract"
+      before_by_path.each do |path, before_list|
+        remaining = Array(after_by_path[path]).dup
+        before_list.each do |before_rec|
+          idx = remaining.index { |after_rec| anonymous_record_preserved?(before_rec, after_rec) }
+          remaining.delete_at(idx) if idx
+          next if idx
+
+          location = before_rec[:clauses].first&.dig(:location) || path
           findings << Finding.new(
-            kind: kind,
-            detail: "removed or moved anonymous #{kind} in #{path} at #{location} (#{count})"
+            kind: before_rec[:kind],
+            detail: "removed or weakened anonymous #{before_rec[:kind]} in #{path} at #{location}"
           )
         end
       end
       findings
-    end
-
-    def anonymous_groups(records)
-      records.each_with_object(Hash.new { |hash, path| hash[path] = Hash.new(0) }) do |record, groups|
-        groups[record[:path]][anonymous_key(record)] += 1
-      end
-    end
-
-    def anonymous_key(record)
-      "#{record[:kind]}:#{record[:method]}:#{record[:singleton]}:#{record[:fingerprint]}"
     end
 
     def rename_keeps_discovery?(before_path, after_path)
@@ -407,13 +515,6 @@ module Trustmark
 
     def invariant_call?(node)
       node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :invariant && node.block.is_a?(Prism::BlockNode)
-    end
-
-    def declaration_window_node?(node)
-      return false unless node.is_a?(Prism::CallNode) && node.receiver.nil?
-      return true if VISIBILITY_MODIFIERS.include?(node.name) && node.arguments.nil? && node.block.nil?
-
-      node.name == :sig && node.arguments.nil? && node.block.is_a?(Prism::BlockNode)
     end
 
     def extract_clauses(block_call, allowed_names, source, path)
@@ -477,8 +578,10 @@ module Trustmark
     def disable_findings(base_rev, head_rev)
       before = disable_calls(base_rev)
       after = disable_calls(head_rev)
+      renames = renamed_paths(base_rev, head_rev)
       after.filter_map do |path, count|
-        added = count - before[path].to_i
+        base_path = renames[path] || path
+        added = count - before[base_path].to_i
         next unless added.positive?
 
         Finding.new(kind: "disable", detail: "added #{added} Trustmark.disable! call(s) in #{path}")
@@ -490,7 +593,10 @@ module Trustmark
       guarded_files(rev).each do |path|
         next unless contract_path?(path)
 
-        parsed = Prism.parse(file_at(rev, path))
+        bytes = file_bytes_at(rev, path)
+        next if binary_blob?(bytes)
+
+        parsed = Prism.parse(bytes)
         next unless parsed.success?
 
         counts[path] += count_disable_calls(parsed.value)
@@ -528,19 +634,21 @@ module Trustmark
     end
 
     def append_early_exit_file_findings(findings, base_rev, head_rev, base_path, path)
-      before_source = file_exists?(base_rev, base_path) ? file_at(base_rev, base_path) : nil
-      after_source = file_at(head_rev, path)
-      before_keys = before_source ? early_exit_keys(before_source) : Hash.new(0)
-      after_keys = early_exit_keys(after_source)
+      before_bytes = file_exists?(base_rev, base_path) ? file_bytes_at(base_rev, base_path) : nil
+      after_bytes = file_bytes_at(head_rev, path)
+      return if binary_blob?(after_bytes)
+
+      before_keys = before_bytes && !binary_blob?(before_bytes) ? early_exit_keys(before_bytes) : Hash.new(0)
+      after_keys = early_exit_keys(after_bytes)
       missing_counts(after_keys, before_keys).each do |key, count|
         findings << Finding.new(kind: "exit", detail: "added or moved file-level early exit in #{path}: #{key} (#{count})")
       end
-      append_end_marker_finding(findings, before_source, after_source, path)
+      append_end_marker_finding(findings, before_bytes, after_bytes, path)
     end
 
-    def append_end_marker_finding(findings, before_source, after_source, path)
-      before_line = before_source ? end_marker_line(before_source) : nil
-      after_line = end_marker_line(after_source)
+    def append_end_marker_finding(findings, before_bytes, after_bytes, path)
+      before_line = before_bytes && !binary_blob?(before_bytes) ? end_marker_line(decode_text(before_bytes)) : nil
+      after_line = end_marker_line(decode_text(after_bytes))
       return unless after_line
       return if before_line && after_line >= before_line
 
@@ -553,14 +661,14 @@ module Trustmark
       end
     end
 
-    def early_exit_keys(source)
+    def early_exit_keys(bytes)
       counts = Hash.new(0)
-      early_exits(source).each { |entry| counts[entry] += 1 }
+      early_exits(bytes).each { |entry| counts[entry] += 1 }
       counts
     end
 
-    def early_exits(source)
-      parsed = Prism.parse(source)
+    def early_exits(bytes)
+      parsed = Prism.parse(bytes)
       return [] unless parsed.success?
 
       oracle_offsets = []
@@ -570,8 +678,8 @@ module Trustmark
         collect_prism_exits(statement, false, exits)
         exits.map do |node|
           offset = node.location.start_offset
-          before = oracle_offsets.count { |oracle_offset| oracle_offset < offset }
-          "#{statement.location.slice.strip} before #{before} oracle(s)"
+          skipped = oracle_offsets.count { |oracle_offset| oracle_offset > offset }
+          "#{decode_text(statement.location.slice).strip} before #{skipped} oracle(s)"
         end
       end
     end
@@ -621,16 +729,17 @@ module Trustmark
       guarded_files(rev).each do |path|
         next unless oracle_source?(path)
 
-        scan_expect_lines(strip_comments(path, file_at(rev, path)), counts)
+        text = text_file_at(rev, path)
+        next unless text
+
+        scan_expect_entries(strip_comments(path, text), counts)
       end
       counts
     end
 
-    def scan_expect_lines(source, counts)
-      source.each_line do |line|
-        line.scan(/--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+[#.][A-Za-z0-9_]+[?!]?)["']?/) do |match|
-          counts[match.first] += 1
-        end
+    def scan_expect_entries(source, counts)
+      source.scan(EXPECT_PATTERN) do |match|
+        counts[match.first] += 1
       end
     end
 
@@ -643,8 +752,8 @@ module Trustmark
     end
 
     def guard_invocation_findings(base_rev, head_rev)
-      before = workflow_pattern_count(base_rev, /\btrustmark\s+guard\b/)
-      after = workflow_pattern_count(head_rev, /\btrustmark\s+guard\b/)
+      before = workflow_pattern_count(base_rev, GUARD_INVOCATION_PATTERN)
+      after = workflow_pattern_count(head_rev, GUARD_INVOCATION_PATTERN)
       return [] if after >= before
 
       [Finding.new(kind: "guard", detail: "removed trustmark guard invocation (#{before - after})")]
@@ -654,7 +763,10 @@ module Trustmark
       guarded_files(rev).sum do |path|
         next 0 unless workflow_or_rake_path?(path)
 
-        strip_comments(path, file_at(rev, path)).each_line.count { |line| line.match?(pattern) }
+        text = text_file_at(rev, path)
+        next 0 unless text
+
+        strip_comments(path, text).scan(pattern).length
       end
     end
 
@@ -669,15 +781,15 @@ module Trustmark
     end
 
     def strip_ruby_comments(source)
-      parsed = Prism.parse(source)
+      parsed = Prism.parse(source.b)
       return source.each_line.map { |line| line.sub(/(?:\A|\s)#.*\z/, "\n") }.join unless parsed.success?
 
-      bytes = source.dup.b
+      bytes = source.b
       parsed.comments.each do |comment|
         loc = comment.location
         bytes[loc.start_offset, loc.length] = " " * loc.length
       end
-      bytes.force_encoding(source.encoding)
+      decode_text(bytes)
     end
 
     def workflow_or_rake_path?(path)
@@ -697,7 +809,10 @@ module Trustmark
       guarded_files(rev).each do |path|
         next unless path.end_with?("self_verification_test.rb", "self_verification_spec.rb")
 
-        file_at(rev, path).each_line do |line|
+        text = text_file_at(rev, path)
+        next unless text
+
+        text.each_line do |line|
           next unless line.match?(/:proved\b|\bPROVED\b/)
 
           counts[normalize_text(line)] += 1
@@ -731,7 +846,10 @@ module Trustmark
       guarded_files(rev).each do |path|
         next unless test_path?(path)
 
-        parsed = Prism.parse(file_at(rev, path))
+        bytes = file_bytes_at(rev, path)
+        next if binary_blob?(bytes)
+
+        parsed = Prism.parse(bytes)
         next unless parsed.success?
 
         collect_property_methods(parsed.value, path, [], methods)
@@ -756,9 +874,52 @@ module Trustmark
         collect_property_methods(node.body, path, next_owner, methods)
       when Prism::DefNode
         record_property_method(node, path, owner, methods)
+      when Prism::CallNode
+        collect_rspec_property(node, path, owner, methods)
       else
         node.compact_child_nodes.each { |child| collect_property_methods(child, path, owner, methods) }
       end
+    end
+
+    def collect_rspec_property(node, path, owner, methods)
+      return record_rspec_example(node, path, owner, methods) if path.start_with?("spec/") && rspec_example_call?(node)
+
+      next_owner = rspec_group_owner(node, owner)
+      node.compact_child_nodes.each { |child| collect_property_methods(child, path, next_owner, methods) }
+    end
+
+    def rspec_example_call?(node)
+      node.receiver.nil? &&
+        node.block.is_a?(Prism::BlockNode) &&
+        (RSPEC_EXAMPLE_NAMES.include?(node.name) || RSPEC_SKIPPED_NAMES.include?(node.name))
+    end
+
+    def rspec_group_owner(node, owner)
+      return owner unless node.receiver.nil? && %i[describe context].include?(node.name) && node.block.is_a?(Prism::BlockNode)
+
+      label = rspec_example_label(node)
+      label ? owner + [label] : owner
+    end
+
+    def record_rspec_example(node, path, owner, methods)
+      label = rspec_example_label(node) || "example@#{node.location.start_line}"
+      return unless property_test?(path, label)
+
+      body_node = node.block.body
+      methods[[path, owner.join("::"), label]] = {
+        path: path,
+        line: node.location.start_line,
+        body: normalize_ast(body_node).inspect,
+        samples: collect_sample_counts(body_node),
+        skipped: RSPEC_SKIPPED_NAMES.include?(node.name) || contains_skip_call?(body_node)
+      }
+    end
+
+    def rspec_example_label(node)
+      first = node.arguments&.arguments&.first
+      return decode_text(first.unescaped) if first.is_a?(Prism::StringNode)
+
+      first&.location ? decode_text(first.location.slice) : nil
     end
 
     def record_property_method(def_node, path, owner, methods)
@@ -776,7 +937,7 @@ module Trustmark
     end
 
     def property_test?(path, method_name)
-      path.match?(/property/i) || method_name.match?(/property|exhaustive/)
+      path.match?(/property/i) || method_name.match?(/property|exhaustive/i)
     end
 
     def collect_sample_counts(node, counts = Hash.new(0))
@@ -796,7 +957,7 @@ module Trustmark
 
     def contains_skip_call?(node)
       return false unless node.is_a?(Prism::Node)
-      return true if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :skip
+      return true if node.is_a?(Prism::CallNode) && node.receiver.nil? && %i[skip pending].include?(node.name)
 
       node.compact_child_nodes.any? { |child| contains_skip_call?(child) }
     end
@@ -821,9 +982,12 @@ module Trustmark
 
     def document_lines(rev, path)
       counts = Hash.new(0)
-      file_at(rev, path).each_line do |line|
-        text = normalize_text(line)
-        counts[text] += 1 unless text.empty?
+      text = text_file_at(rev, path)
+      return counts unless text
+
+      text.each_line do |line|
+        text_line = normalize_text(line)
+        counts[text_line] += 1 unless text_line.empty?
       end
       counts
     end
@@ -846,9 +1010,20 @@ module Trustmark
         [:int, node.value]
       when Prism::FloatNode
         [:float, node.value]
+      when Prism::RegularExpressionNode
+        [:regexp, node.unescaped, regexp_flags(node)]
+      when Prism::InterpolatedRegularExpressionNode
+        [:iregexp, normalize_ast(node.parts), regexp_flags(node)]
       else
         normalize_generic_node(node)
       end
+    end
+
+    def regexp_flags(node)
+      [
+        node.ignore_case?, node.extended?, node.multi_line?, node.once?,
+        node.euc_jp?, node.ascii_8bit?, node.windows_31j?, node.utf_8?
+      ]
     end
 
     def normalize_generic_node(node)
@@ -908,7 +1083,7 @@ module Trustmark
       path = ENV["GITHUB_EVENT_PATH"]
       return nil if path.nil? || path.empty? || !File.file?(path)
 
-      JSON.parse(File.read(path))
+      JSON.parse(decode_text(File.binread(path)))
     rescue JSON::ParserError
       nil
     end
@@ -929,33 +1104,83 @@ module Trustmark
     end
 
     def renamed_paths(base_rev, head_rev)
-      git!("diff", "--name-status", "-M", base_rev, head_rev).each_line.with_object({}) do |line, renames|
-        status, old_path, new_path = line.split("\t").map(&:strip)
-        renames[new_path] = old_path if status&.start_with?("R") && new_path
+      raw = git_bytes!("-c", "core.quotepath=false", "diff", "--name-status", "-M", "-z", base_rev, head_rev)
+      tokens = raw.split("\0")
+      parse_renamed_tokens(tokens)
+    end
+
+    def parse_renamed_tokens(tokens)
+      renames = {}
+      index = 0
+      while index < tokens.length
+        status = decode_text(tokens[index])
+        index = advance_rename_token(status, tokens, index, renames)
       end
+      renames
+    end
+
+    def advance_rename_token(status, tokens, index, renames)
+      return index + 2 unless status.start_with?("R", "C")
+
+      old_path = decode_text(tokens[index + 1].to_s)
+      new_path = decode_text(tokens[index + 2].to_s)
+      renames[new_path] = old_path if status.start_with?("R") && !new_path.empty?
+      index + 3
     end
 
     def guarded_files(rev)
-      git!("ls-tree", "-r", "--name-only", rev).split("\n")
+      raw = git_bytes!("ls-tree", "-r", "-z", rev)
+      raw.split("\0").filter_map do |entry|
+        meta, path = entry.split("\t", 2)
+        next unless meta && path
+
+        _mode, type, _oid = meta.split(" ", 3)
+        next unless type == "blob"
+
+        decode_text(path)
+      end
     end
 
-    def file_at(rev, path)
-      git!("show", "#{rev}:#{path}")
+    def text_file_at(rev, path)
+      bytes = file_bytes_at(rev, path)
+      return nil if binary_blob?(bytes)
+
+      decode_text(bytes)
+    end
+
+    def file_bytes_at(rev, path)
+      git_bytes!("show", "#{rev}:#{path}")
+    end
+
+    def binary_blob?(bytes)
+      bytes.include?("\x00".b)
+    end
+
+    def decode_text(bytes)
+      utf8 = bytes.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+
+      bytes.encode(Encoding::UTF_8, Encoding::BINARY, invalid: :replace, undef: :replace)
     end
 
     def file_exists?(rev, path)
-      git_ok?("cat-file", "-e", "#{rev}:#{path}")
+      output, status = Open3.capture2e("git", "cat-file", "-t", "#{rev}:#{path}", binmode: true)
+      status.success? && output.strip == "blob"
     end
 
     def git!(*args)
-      output, status = Open3.capture2e("git", *args)
-      raise GitError, "git #{args.join(' ')} failed: #{output.strip}" unless status.success?
+      decode_text(git_bytes!(*args))
+    end
+
+    def git_bytes!(*args)
+      output, status = Open3.capture2e("git", *args, binmode: true)
+      raise GitError, "git #{args.join(' ')} failed: #{decode_text(output).strip}" unless status.success?
 
       output
     end
 
     def git_ok?(*args)
-      _output, status = Open3.capture2e("git", *args)
+      _output, status = Open3.capture2e("git", *args, binmode: true)
       status.success?
     end
   end
