@@ -19,6 +19,14 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
     refute Trustmark::Boolean === 1
     refute Trustmark::Boolean === "true"
 
+    spoof_true = Object.new
+    spoof_true.define_singleton_method(:==) { |_other| true }
+    refute Trustmark::Boolean === spoof_true
+
+    raising_eq = Object.new
+    raising_eq.define_singleton_method(:==) { |_other| raise "must not invoke user ==" }
+    refute Trustmark::Boolean === raising_eq
+
     klass = Class.new do
       extend Trustmark
 
@@ -331,7 +339,7 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
           module_function :inc
         end
       RUBY
-      nested_def_self_in_sclass: <<~RUBY
+      nested_def_self_in_sclass: <<~RUBY,
         class BadNested
           extend Trustmark
           class << self
@@ -345,6 +353,86 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
           end
         end
       RUBY
+      def_owner_dot_inside_sclass: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          class << self
+            def A.f(x) = x - 1
+          end
+        end
+      RUBY
+      singleton_class_define_method: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          singleton_class.define_method(:f) { |x| x - 1 }
+        end
+      RUBY
+      singleton_class_remove_method: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.singleton_class.remove_method(:f)
+      RUBY
+      singleton_class_class_eval_def: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          singleton_class.class_eval { def f(x) = x - 1 }
+        end
+      RUBY
+      instance_eval_def_in_class: <<~RUBY,
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+          instance_eval { def f(x) = x - 1 }
+        end
+      RUBY
+      external_instance_eval_def: <<~RUBY
+        class A
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 1 }
+            pure
+          end
+          def self.f(x) = x + 1
+        end
+        A.instance_eval { def f(x) = x - 1 }
+      RUBY
     }
 
     invalid_singleton_cases.each do |label, src|
@@ -352,6 +440,24 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
       assert_equal :unsupported, res.status, "#{label} should be :unsupported, got #{res.inspect}"
       refute_equal "invalid Ruby syntax", res.detail, "#{label} fixture has invalid syntax"
     end
+
+    # Common dynamic singleton declarations must NOT break unrelated instance proofs
+    unrelated_dynamic_singleton = <<~RUBY
+      module UnrelatedHelper
+        extend Trustmark
+
+        module_function def z = 1
+
+        contract do
+          inputs x: Integer
+          returns Integer
+          ensures { |x, r| r == x + 1 }
+          pure
+        end
+        def inc(x) = x + 1
+      end
+    RUBY
+    assert_equal [:proved], checker.source(unrelated_dynamic_singleton).map(&:status)
   end
 
   def test_literal_defaults_and_keyword_parameters_in_verifier
@@ -383,18 +489,29 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
         contract do
           inputs x: Integer, lo: Integer, hi: Integer
           returns Integer
-          requires { |_x, lo:, hi:| lo <= hi }
-          ensures { |_x, lo:, hi:, result:| result.between?(lo, hi) }
+          requires { |x, lo:, hi:| lo <= hi }
+          ensures { |x, lo:, hi:, result:| result.between?(lo, hi) }
           pure
         end
         def mixed_shape(x, lo: 0, hi: 10)
           x.clamp(lo, hi)
         end
+
+        contract do
+          inputs b: Integer, a: Integer
+          returns Integer
+          requires { |b:, a:| b >= 0 && a >= 0 }
+          ensures { |b:, a:, result:| result == a + b }
+          pure
+        end
+        def opt_before_req_kw(a: 1, b:)
+          a + b
+        end
       end
     RUBY
 
     results = checker.source(source)
-    assert_equal [:proved, :proved, :proved], results.map(&:status), results.map(&:detail).join("\n")
+    assert_equal [:proved, :proved, :proved, :proved], results.map(&:status), results.map(&:detail).join("\n")
 
     # Reject wrong default types, non-literal defaults, and :result collision in keyword postconditions
     bad_defaults = {
@@ -458,7 +575,7 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
           def f(result:) = result
         end
       RUBY
-      sig_type_mismatch: <<~RUBY
+      sig_type_mismatch: <<~RUBY,
         class Bad
           extend Trustmark
           sig { params(x: T::Boolean).returns(Integer) }
@@ -469,6 +586,66 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
             pure
           end
           def f(x) = x
+        end
+      RUBY
+      wrong_keyword_inputs_order: <<~RUBY,
+        class Bad
+          extend Trustmark
+          contract do
+            inputs a: Integer, b: Integer
+            returns Integer
+            ensures { |a:, b:, result:| result == a + b }
+            pure
+          end
+          def f(a: 1, b:) = a + b
+        end
+      RUBY
+      mixed_predicate_wrong_positional_name: <<~RUBY,
+        class Bad
+          extend Trustmark
+          contract do
+            inputs a: Integer, b: Integer
+            returns Integer
+            ensures { |p, b:, result:| result == p + b }
+            pure
+          end
+          def f(a, b:) = a + b
+        end
+      RUBY
+      keyword_predicate_result_not_last: <<~RUBY,
+        class Bad
+          extend Trustmark
+          contract do
+            inputs a: Integer, b: Integer
+            returns Integer
+            ensures { |a, result:, b:| result == a + b }
+            pure
+          end
+          def f(a, b:) = a + b
+        end
+      RUBY
+      dot_unary_default: <<~RUBY,
+        class Bad
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a }
+            pure
+          end
+          def f(a = 7.-@) = a
+        end
+      RUBY
+      double_unary_default: <<~RUBY
+        class Bad
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a }
+            pure
+          end
+          def f(a = - -7) = a
         end
       RUBY
     }
@@ -728,5 +905,32 @@ class VerifierCompositionAndBooleanTest < Minitest::Test
     dual_results = checker.source(dsl_name_and_dual_methods)
     assert_equal [:proved, :proved], dual_results.map(&:status), dual_results.map(&:detail).join("\n")
     assert_equal ["DualNames#pure", "DualNames.pure"], dual_results.map(&:name)
+
+    # Attribute writer calls discard the helper's return value in Ruby and must fail closed
+    attr_writer_call = <<~RUBY
+      class SetterBug
+        extend Trustmark
+        contract do
+          inputs x: Integer
+          returns Integer
+          ensures { |x, r| r == x + 1 }
+          pure
+        end
+        def val=(x)
+          x + 1
+        end
+
+        contract do
+          inputs x: Integer
+          returns Integer
+          ensures { |x, r| r == x + 1 }
+          pure
+        end
+        def f(x)
+          self.val = x
+        end
+      end
+    RUBY
+    assert_equal [:proved, :unsupported], checker.source(attr_writer_call).map(&:status)
   end
 end

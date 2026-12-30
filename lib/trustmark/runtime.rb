@@ -22,7 +22,7 @@ module Trustmark
 
   module Boolean
     def self.===(value)
-      value == true || value == false
+      true.equal?(value) || false.equal?(value)
     end
   end
 

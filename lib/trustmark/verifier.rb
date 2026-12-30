@@ -151,7 +151,7 @@ module Trustmark
       end
 
       def compile_call(node, env, path, context)
-        reject!("unsupported receiver/block") if node.block || node.safe_navigation?
+        reject!("unsupported receiver/block") if node.block || node.safe_navigation? || node.attribute_write?
         return compile_helper_call(node, env, path, context) if helper_call_receiver?(node)
 
         receiver = compile_node(node.receiver, env, path, context)
@@ -168,6 +168,7 @@ module Trustmark
       end
 
       def compile_helper_call(node, env, path, context)
+        reject!("attribute writer helper call is unsupported") if node.name.to_s.end_with?("=")
         helper = context.helpers[node.name]
         reject!("unsupported call #{node.name}") unless helper
 
@@ -589,9 +590,10 @@ module Trustmark
       end
 
       def record_singleton_context_def(node, scope, inventory_state)
-        return if node.receiver
+        return inventory_state[:singleton_definitions][[scope, node.name]] += 1 unless node.receiver
+        return if node.receiver.is_a?(Prism::SelfNode)
 
-        inventory_state[:singleton_definitions][[scope, node.name]] += 1
+        inventory_state[:singleton_invalid_names][node.name] = true
       end
 
       def record_constant_write(node, scope, container_id, constants_state, direct_body)
@@ -646,17 +648,25 @@ module Trustmark
         return unless node.is_a?(Prism::CallNode)
 
         record_constant_hazards_call(node, constants_state)
-        record_external_define_singleton_call(node, inventory_state)
+        record_external_singleton_mutation_call(node, inventory_state, constants_state)
         return unless !node.receiver || node.receiver.is_a?(Prism::SelfNode)
 
         record_method_changes(node, scope, inventory_state, singleton_context)
       end
 
-      def record_external_define_singleton_call(node, inventory_state)
-        return unless node.name == :define_singleton_method
+      def record_external_singleton_mutation_call(node, inventory_state, constants_state)
+        scan_external_singleton_hazards(node.block, inventory_state, constants_state) if singleton_eval_block?(node)
         return if !node.receiver || node.receiver.is_a?(Prism::SelfNode)
+        return mark_invalid_singleton_arg(node.arguments&.arguments&.first, inventory_state) if node.name == :define_singleton_method
 
-        mark_invalid_singleton_arg(node.arguments&.arguments&.first, inventory_state)
+        record_external_singleton_call(node, inventory_state)
+      end
+
+      def singleton_eval_block?(node)
+        return false unless node.block
+        return true if node.name == :instance_eval
+
+        [:class_eval, :module_eval].include?(node.name) && node.receiver && !node.receiver.is_a?(Prism::SelfNode)
       end
 
       def record_constant_hazards_call(node, constants_state)
@@ -782,14 +792,26 @@ module Trustmark
       def record_define_singleton_method(args, scope, inventory_state, singleton_context)
         return if singleton_context
 
-        inventory_state[:singleton_definitions][[scope, literal_method_name(args.first)]] += 1
+        name = literal_name_string(args.first)
+        return inventory_state[:singleton_definitions][[scope, name.to_sym]] += 1 if name && name.valid_encoding?
+
+        inventory_state[:singleton_invalid_scopes][scope] = true
       end
 
       def record_module_function_change(args, scope, inventory_state, singleton_context)
         return if singleton_context
         return inventory_state[:singleton_invalid_scopes][scope] = true if args.empty?
 
-        args.each { |arg| inventory_state[:singleton_definitions][[scope, literal_method_name(arg)]] += 1 }
+        args.each { |arg| record_module_function_arg(arg, scope, inventory_state) }
+      end
+
+      def record_module_function_arg(arg, scope, inventory_state)
+        return inventory_state[:singleton_definitions][[scope, arg.name]] += 1 if arg.is_a?(Prism::DefNode)
+
+        name = literal_name_string(arg)
+        return inventory_state[:singleton_definitions][[scope, name.to_sym]] += 1 if name && name.valid_encoding?
+
+        inventory_state[:singleton_invalid_scopes][scope] = true
       end
 
       def record_accessor_or_removal(call_name, args, scope, table)
@@ -1419,7 +1441,9 @@ module Trustmark
         reject!("rest, post-required, keyword-rest, and block parameters are unsupported for proof") if parameters.rest || !parameters.posts.empty? || parameters.keyword_rest || parameters.block
         reject!("destructuring not supported") unless parameters.requireds.all? { |p| p.is_a?(Prism::RequiredParameterNode) }
 
-        raw_params = parameters.requireds + parameters.optionals + parameters.keywords
+        req_keywords = parameters.keywords.select { |p| p.is_a?(Prism::RequiredKeywordParameterNode) }
+        opt_keywords = parameters.keywords.select { |p| p.is_a?(Prism::OptionalKeywordParameterNode) }
+        raw_params = parameters.requireds + parameters.optionals + req_keywords + opt_keywords
         names = raw_params.map(&:name)
         reject!("duplicate parameter names are not supported") unless names.uniq == names
         reject!("inputs must match method parameter names/order") unless names == input_types.map(&:first)
@@ -1455,8 +1479,9 @@ module Trustmark
 
       def literal_int_default_value(node)
         return node.value if node.is_a?(Prism::IntegerNode)
-        return nil unless node.is_a?(Prism::CallNode) && [:-@, :+@].include?(node.name)
-        return nil unless node.receiver.is_a?(Prism::IntegerNode) && !node.arguments && !node.block && !node.safe_navigation?
+        return nil unless node.is_a?(Prism::CallNode) && [:-@, :+@].include?(node.name) && node.call_operator_loc.nil?
+        return nil unless node.receiver.is_a?(Prism::IntegerNode) && !node.receiver.slice.start_with?("-", "+")
+        return nil if node.arguments || node.block || node.safe_navigation?
 
         node.name == :-@ ? -node.receiver.value : node.receiver.value
       end
@@ -1533,9 +1558,11 @@ module Trustmark
 
       def bind_all_keyword_predicate(key_names, method_params, variables, is_postcondition, result_var)
         reject!("keyword postcondition cannot be used when a parameter is named :result") if is_postcondition && method_params.any? { |p| p.name == :result }
+        expected_keys = method_params.map(&:name)
+        expected_keys += [:result] if is_postcondition
+        reject!("predicate keyword mismatch") unless key_names == expected_keys
         env = method_params.map(&:name).zip(variables).to_h
         env[:result] = result_var if is_postcondition
-        reject!("predicate keyword mismatch") unless key_names.sort == env.keys.sort
         env
       end
 
@@ -1543,12 +1570,15 @@ module Trustmark
         reject!("keyword postcondition cannot be used when a parameter is named :result") if is_postcondition && method_params.any? { |p| p.name == :result }
         positional_pairs = method_params.zip(variables).select { |p, _| [:req, :opt].include?(p.kind) }
         keyword_pairs = method_params.zip(variables).select { |p, _| [:keyreq, :key].include?(p.kind) }
-        reject!("predicate positional count mismatch") unless pos_names.length == positional_pairs.length
+        expected_pos_names = positional_pairs.map { |p, _| p.name }
+        expected_kw_names = keyword_pairs.map { |p, _| p.name }
+        expected_kw_names += [:result] if is_postcondition
+        reject!("predicate positional name mismatch") unless pos_names == expected_pos_names
+        reject!("predicate keyword mismatch") unless key_names == expected_kw_names
 
         env = pos_names.zip(positional_pairs.map(&:last)).to_h
         kw_env = keyword_pairs.to_h { |p, v| [p.name, v] }
         kw_env[:result] = result_var if is_postcondition
-        reject!("predicate keyword mismatch") unless key_names.sort == kw_env.keys.sort
         env.merge(kw_env)
       end
 
