@@ -92,33 +92,34 @@ module OracleGuard
     after = contracts_at(head_rev)
     findings = []
 
-    before.each do |key, clauses|
-      current = after[key]
+    before[:named].each do |key, clauses|
+      current = after[:named][key]
       unless current
         findings << Finding.new(kind: "contract", detail: "removed or moved contract #{format_key(key)}")
         next
       end
 
-      missing_counts(clause_texts(clauses), clause_texts(current)).each do |clause, count|
-        location = clauses[clause] || key
+      missing_clause_records(clauses, current).each do |clause|
         findings << Finding.new(
           kind: "contract",
-          detail: "removed or weakened #{clause} on #{format_key(key)} at #{location} (#{count})"
+          detail: "removed or weakened #{clause[:display]} on #{format_key(key)} at #{clause[:location]}"
         )
       end
     end
+
+    findings.concat(anonymous_contract_findings(before[:anonymous], after[:anonymous]))
     findings
   end
 
   def contracts_at(rev)
-    contracts = {}
+    contracts = { named: {}, anonymous: [] }
     guarded_files(rev).each do |path|
       next unless contract_path?(path)
 
       source = file_at(rev, path)
       sexp = Ripper.sexp(source)
       unless sexp
-        contracts[["parse", path, "", false]] = { "parse error" => 1 }
+        contracts[:named][["parse", path, "", false]] = [{ ast: "parse error", display: "parse error", location: path }]
         next
       end
 
@@ -170,8 +171,7 @@ module OracleGuard
 
       method = method_definition(statement, singleton)
       if method && pending
-        key = contract_key(area, path, owner, method[:name], method[:singleton], pending)
-        contracts[key] = pending
+        store_contract(contracts, area, path, owner, method[:name], method[:singleton], pending)
         pending = nil
       end
 
@@ -180,17 +180,72 @@ module OracleGuard
 
     return unless pending
 
-    key = contract_key(area, path, owner, "", singleton, pending)
-    contracts[key] = pending
+    store_contract(contracts, area, path, owner, "", singleton, pending)
   end
 
-  def contract_key(area, path, owner, method, singleton, clauses)
+  def store_contract(contracts, area, path, owner, method, singleton, clauses)
     owner_name = owner.join("::")
+    record = {
+      path: path,
+      method: method,
+      singleton: singleton,
+      clauses: clauses,
+      fingerprint: clauses.map { |clause| clause[:ast] }.sort.join("\n")
+    }
     if owner.last == "anonymous" || owner_name.empty?
-      line = clauses.values.first.to_s[/:(\d+)\z/, 1] || "0"
-      owner_name = "anonymous:#{path}:#{line}"
+      contracts[:anonymous] << record
+    else
+      contracts[:named][[area, owner_name, method, singleton]] = clauses
     end
-    [area, owner_name, method, singleton]
+  end
+
+  def anonymous_contract_findings(before, after)
+    before_groups = anonymous_groups(before)
+    after_groups = anonymous_groups(after)
+    unmatched_before = before_groups.keys - after_groups.keys
+    unmatched_after = after_groups.keys - before_groups.keys
+
+    unmatched_before.each do |path|
+      renamed = unmatched_after.find { |candidate| after_groups[candidate] == before_groups[path] }
+      if renamed
+        unmatched_after.delete(renamed)
+        before_groups.delete(path)
+        after_groups.delete(renamed)
+      end
+    end
+
+    findings = []
+    before_groups.each do |path, counts|
+      current = after_groups[path] || Hash.new(0)
+      missing_counts(counts, current).each do |fingerprint, count|
+        sample = before.find { |record| record[:path] == path && record[:fingerprint] == fingerprint }
+        location = sample ? sample[:clauses].first&.dig(:location) || path : path
+        findings << Finding.new(
+          kind: "contract",
+          detail: "removed or moved anonymous contract in #{path} at #{location} (#{count})"
+        )
+      end
+    end
+    findings
+  end
+
+  def anonymous_groups(records)
+    records.each_with_object(Hash.new { |hash, path| hash[path] = Hash.new(0) }) do |record, groups|
+      groups[record[:path]]["#{record[:method]}:#{record[:singleton]}:#{record[:fingerprint]}"] += 1
+    end
+  end
+
+  def missing_clause_records(before, after)
+    remaining = after.map { |clause| clause[:ast] }
+    before.select do |clause|
+      index = remaining.index(clause[:ast])
+      if index
+        remaining.delete_at(index)
+        false
+      else
+        true
+      end
+    end
   end
 
   def contract_statement?(node)
@@ -198,22 +253,19 @@ module OracleGuard
   end
 
   def clause_counts(contract_node, source, path)
-    counts = {}
-    block_statements(block_node(contract_node)).each do |statement|
+    block_statements(block_node(contract_node)).filter_map do |statement|
       next if conditional?(statement)
 
       name = call_name(statement)
       next unless CLAUSE_NAMES.include?(name)
 
       line = node_line(statement) || 1
-      text = normalize(clause_source(source, line))
-      counts["#{name} #{text}"] = "#{path}:#{line}"
+      {
+        ast: normalize_sexp(statement),
+        display: "#{name} #{clause_source(source, line)}",
+        location: "#{path}:#{line}"
+      }
     end
-    counts
-  end
-
-  def clause_texts(clauses)
-    clauses.keys.each_with_object(Hash.new(0)) { |clause, counts| counts[clause] += 1 }
   end
 
   def clause_source(source, line)
@@ -261,14 +313,18 @@ module OracleGuard
   def disable_findings(base_rev, head_rev)
     before = disable_calls(base_rev)
     after = disable_calls(head_rev)
-    missing = after - before
-    return [] unless missing.positive?
+    findings = []
+    after.each do |path, count|
+      added = count - before[path].to_i
+      next unless added.positive?
 
-    [Finding.new(kind: "disable", detail: "added #{missing} Trustmark.disable! call(s)")]
+      findings << Finding.new(kind: "disable", detail: "added #{added} Trustmark.disable! call(s) in #{path}")
+    end
+    findings
   end
 
   def disable_calls(rev)
-    count = 0
+    counts = Hash.new(0)
     guarded_files(rev).each do |path|
       next unless contract_path?(path)
 
@@ -276,10 +332,10 @@ module OracleGuard
       next unless sexp
 
       walk_nodes(sexp) do |node|
-        count += 1 if disable_call?(node)
+        counts[path] += 1 if disable_call?(node)
       end
     end
-    count
+    counts
   end
 
   def disable_call?(node)
@@ -298,7 +354,7 @@ module OracleGuard
   end
 
   def trustmark_receiver?(node)
-    node.is_a?(Array) && node[0] == :var_ref && ident_name(node[1]) == "Trustmark"
+    node.is_a?(Array) && %i[var_ref top_const_ref].include?(node[0]) && ident_name(node[1]) == "Trustmark"
   end
 
   def rakefile_wiring(rev)

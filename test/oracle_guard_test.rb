@@ -378,6 +378,66 @@ class OracleGuardTest < Minitest::Test
     assert_flagged result, /runtime_test\.rb|anonymous|call/
   end
 
+  def test_multiline_ensures_body_edit_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(
+      "ensures { |count, amount, result| result == count + amount }",
+      "ensures do |count, amount, result|\n      result == count + amount\n    end"
+    )
+    with_base_override("examples/counts.rb", source) do |dir|
+      write(dir, "examples/counts.rb", source.sub("result == count + amount", "true"))
+      commit(dir, "weaken multiline ensures")
+      assert_flagged run_guard(dir), /ensures|true|counts\.rb/
+    end
+  end
+
+  def test_postcondition_operator_change_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(
+      "ensures { |count, amount, result| result == count + amount }",
+      "ensures do |count, amount, result|\n      result == count + amount && result >= count\n    end"
+    )
+    with_base_override("examples/counts.rb", source) do |dir|
+      write(dir, "examples/counts.rb", source.sub("&&", "||"))
+      commit(dir, "weaken operator")
+      assert_flagged run_guard(dir), /ensures|counts\.rb/
+    end
+  end
+
+  def test_string_content_edit_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(
+      "result == count + amount",
+      'result == count + amount && "two  spaces" == "two  spaces"'
+    )
+    with_base_override("examples/counts.rb", source) do |dir|
+      write(dir, "examples/counts.rb", source.sub('"two  spaces" == "two  spaces"', '"two spaces" == "two spaces"'))
+      commit(dir, "change string spacing")
+      assert_flagged run_guard(dir), /ensures|counts\.rb/
+    end
+  end
+
+  def test_comment_before_anonymous_contract_passes
+    result = anonymous_repo do |dir|
+      original = File.read(File.join(dir, "test/runtime_test.rb"))
+      write(dir, "test/runtime_test.rb", "# comment\n#{original}")
+      commit(dir, "add comment")
+      run_guard(dir)
+    end
+    assert result[:status], result[:output]
+  end
+
+  def test_renamed_anonymous_contract_file_passes
+    result = anonymous_repo do |dir|
+      FileUtils.mv(File.join(dir, "test/runtime_test.rb"), File.join(dir, "test/renamed_runtime_test.rb"))
+      commit(dir, "rename anonymous contract file")
+      run_guard(dir)
+    end
+    assert result[:status], result[:output]
+  end
+
+  def test_top_level_trustmark_disable_fails
+    source = BASE_FILES.fetch("examples/counts.rb") + "::Trustmark.disable!\n"
+    assert_flagged guard_change("examples/counts.rb", source), /disable!/
+  end
+
   def test_removed_clause_diagnostic_prints_file_line_and_source
     source = BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, "")
     result = guard_change("examples/counts.rb", source)
@@ -396,6 +456,36 @@ class OracleGuardTest < Minitest::Test
     refute result[:status], result[:output]
     assert_match(pattern, result[:output])
     assert_match(/oracle-guard-override/, result[:output])
+  end
+
+  def with_base_override(path, contents)
+    with_repo do |dir|
+      write(dir, path, contents)
+      commit(dir, "update base #{path}")
+      git(dir, "branch", "-f", "main", "HEAD")
+      yield dir
+    end
+  end
+
+  def anonymous_repo
+    with_repo do |dir|
+      write(dir, "test/runtime_test.rb", <<~RUBY)
+        class RuntimeTest
+          def test_one
+            klass = Class.new do
+              extend Trustmark
+              contract do
+                requires { |value| value > 0 }
+              end
+              def call(value) = value
+            end
+          end
+        end
+      RUBY
+      commit(dir, "add anonymous contract")
+      git(dir, "branch", "-f", "main", "HEAD")
+      yield dir
+    end
   end
 
   def guard_change(path, contents, labels: [])
