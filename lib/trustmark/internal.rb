@@ -472,9 +472,13 @@ module Trustmark
       result
     end
 
-    def owner_has_invariants?(owner)
+    def own_invariants?(owner)
       invariants = owner.instance_variable_get(:@trustmark_invariants)
       !invariants.nil? && !invariants.empty?
+    end
+
+    def owner_has_invariants?(owner)
+      owner.ancestors.any? { |ancestor| own_invariants?(ancestor) }
     end
 
     def stateful_wrapper_needed?(owner, definition)
@@ -489,6 +493,17 @@ module Trustmark
     end
 
     def rewrap_for_invariants(owner)
+      rewrap_owner_contracts(owner)
+      ObjectSpace.each_object(Module) do |descendant|
+        next if descendant.equal?(owner)
+        next unless descendant.instance_variable_defined?(:@trustmark_contracts)
+        next unless descendant < owner
+
+        rewrap_owner_contracts(descendant)
+      end
+    end
+
+    def rewrap_owner_contracts(owner)
       contracts = owner.instance_variable_get(:@trustmark_contracts)
       return if contracts.nil? || contracts.empty?
 
@@ -540,12 +555,14 @@ module Trustmark
     end
 
     def record_invariant_owner(recorded, owner, name)
-      return unless owner_has_invariants?(owner)
+      owner.ancestors.each do |ancestor|
+        next unless own_invariants?(ancestor)
 
-      existing = recorded.find { |entry_owner, _| entry_owner.equal?(owner) }
-      return existing[1] = name if existing
+        existing = recorded.find { |entry_owner, _| entry_owner.equal?(ancestor) }
+        next existing[1] = name if existing
 
-      recorded << [owner, name]
+        recorded << [ancestor, name]
+      end
     end
 
     def check_recorded_invariants(receiver, recorded)
@@ -1075,7 +1092,7 @@ module Trustmark
       :module_function_entry?, :remember_module_function, :module_function_signature,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
       :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper,
-      :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants, :rewrap_for_invariants, :run_stateful_contract, :invoke_stale,
+      :own_invariants?, :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants, :rewrap_for_invariants, :rewrap_owner_contracts, :run_stateful_contract, :invoke_stale,
       :run_before_hooks, :record_invariant_owner, :check_recorded_invariants, :decrement_active
     )
   end

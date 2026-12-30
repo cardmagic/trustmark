@@ -238,7 +238,10 @@ end
 with `--expect`) and are not evaluated at all when the scope is disabled.
 Declare `invariant` blocks before aliasing contracted methods so aliases
 include the invariant check; module `invariant` blocks apply to instance
-methods rather than `module_function` singleton copies.
+methods rather than `module_function` singleton copies. Reentrant invariant
+deferral is tracked per fiber, so calling a contracted method on `self` from
+inside another fiber (such as `Enumerator#next`) is checked as an outermost
+call.
 
 ## Sorbet
 

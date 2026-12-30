@@ -689,6 +689,103 @@ class StatefulContractsTest < Minitest::Test
     assert_raises(Trustmark::InvariantError) { child_with_invariant.new.set(-1) }
     assert_raises(Trustmark::InvariantError) { child_with_invariant.new.set(100) }
     assert_equal 5, child_with_invariant.new.set(5)
+
+    # Plain subclass contracts (no guard or snapshot) must also enforce parent
+    # invariants and defer reader checks inside hooks.
+    plain_child = Class.new(parent) do
+      extend Trustmark
+
+      contract do
+        runtime_only
+        ensures { |_r| true }
+      end
+      def v
+        @v
+      end
+
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def set(x)
+        super(0)
+        @v = x
+      end
+
+      contract do
+        runtime_only
+        requires { v < 0 }
+        ensures { |r| r == 0 }
+      end
+      def repair
+        @v = 0
+      end
+    end
+
+    assert_raises(Trustmark::InvariantError) { plain_child.new.set(-1) }
+    broken_child = plain_child.new
+    broken_child.instance_variable_set(:@v, -5)
+    assert_equal 0, broken_child.repair
+
+    # Late parent invariant declared AFTER subclass defines a plain contract
+    late_parent = Class.new do
+      extend Trustmark
+
+      def initialize
+        @v = 0
+      end
+    end
+
+    late_child = Class.new(late_parent) do
+      extend Trustmark
+
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def set(x)
+        @v = x
+      end
+    end
+
+    late_parent.invariant { check { @v >= 0 } }
+    assert_raises(Trustmark::InvariantError) { late_child.new.set(-1) }
+    assert_equal 2, late_child.new.set(2)
+  end
+
+  def test_cross_fiber_nested_call_checks_invariant_independently
+    klass = Class.new do
+      extend Trustmark
+
+      invariant do
+        check { @v >= 0 }
+      end
+
+      def initialize
+        @v = 0
+      end
+
+      contract do
+        runtime_only
+        ensures { |_r| true }
+      end
+      def v
+        @v
+      end
+
+      contract do
+        runtime_only
+        ensures { |_r| true }
+      end
+      def fiber_work
+        @v = -1
+        seen = Enumerator.new { |y| y << v }.next
+        @v = 0
+        seen
+      end
+    end
+
+    assert_raises(Trustmark::InvariantError) { klass.new.fiber_work }
   end
 
   def test_contracted_reader_inside_guard_requires_or_snapshot_does_not_fire_invariant_prematurely
