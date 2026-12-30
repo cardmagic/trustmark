@@ -495,4 +495,113 @@ class StatefulContractsTest < Minitest::Test
     assert_equal 1, only_runtime_results.length
     assert_equal :unsupported, only_runtime_results.first.status
   end
+
+  def test_invariants_do_not_recurse_or_fire_mid_nested_call
+    klass = Class.new do
+      extend Trustmark
+
+      def initialize
+        @a = 1
+        @b = 1
+      end
+
+      invariant { check { total == @a + @b && @a == @b } }
+
+      contract do
+        runtime_only
+        ensures { |r| r.is_a?(Integer) }
+      end
+      def total
+        @a + @b
+      end
+
+      contract do
+        runtime_only
+        requires { |delta| delta > 0 }
+      end
+      def bump_a(delta)
+        @a += delta
+      end
+
+      contract do
+        runtime_only
+        requires { |delta| delta > 0 }
+        snapshot { total }
+        ensures { |delta, _result, before| total == before + (delta * 2) }
+      end
+      def bump_both(delta)
+        bump_a(delta)
+        @b += delta
+      end
+    end
+
+    obj = klass.new
+    assert_equal 2, obj.total
+    obj.bump_both(3)
+    assert_equal 8, obj.total
+    assert_raises(Trustmark::InvariantError) { obj.bump_a(1) }
+  end
+
+  def test_snapshot_rejects_keyword_postcondition_when_method_parameter_is_named_before
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract do
+          runtime_only
+          snapshot { :snap }
+          ensures { |before:, result:| before == result }
+        end
+        def f(before:) = before
+      end
+    end
+  end
+
+  def test_late_invariant_skips_removed_methods_and_does_not_double_wrap_prepended_methods
+    removed = Class.new do
+      extend Trustmark
+      contract do
+        runtime_only
+        ensures { |_r| true }
+      end
+      def a = :a
+
+      contract do
+        runtime_only
+        ensures { |_r| true }
+      end
+      def b = :b
+
+      remove_method :a
+      undef_method :b
+      invariant { check { true } }
+    end
+
+    assert_raises(NoMethodError) { removed.new.a }
+    assert_raises(NoMethodError) { removed.new.b }
+
+    calls = 0
+    wrapper_mod = Module.new do
+      def work(x)
+        super
+      end
+    end
+
+    prepended_class = Class.new do
+      extend Trustmark
+      contract do
+        runtime_only
+        requires do |x|
+          calls += 1
+          x > 0
+        end
+      end
+      def work(x) = x * 2
+
+      prepend wrapper_mod
+      invariant { check { true } }
+    end
+
+    assert_equal 10, prepended_class.new.work(5)
+    assert_equal 1, calls
+  end
 end

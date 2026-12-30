@@ -183,6 +183,10 @@ module Trustmark
       method_keywords = parameters.any? { |kind, _| [:key, :keyreq].include?(kind) }
       raise DeclarationError, "contract predicate must take the method parameters" unless method_keywords
 
+      if postcondition && snapshot? && names.include?(:before)
+        raise DeclarationError, "snapshot cannot be combined with a keyword postcondition when a method parameter is named :before"
+      end
+
       keys = kinds.map(&:last)
       return validate_all_keyword_predicate!(keys, names, postcondition) if kinds.all? { |kind, _| [:key, :keyreq].include?(kind) }
 
@@ -385,8 +389,37 @@ module Trustmark
 
     base.instance_variable_set(:@trustmark_mode_selected, enabled)
     base.instance_variable_set(:@trustmark_extension, extension)
-    base.extend(enabled ? CheckedDSL : DisabledDSL)
+    target = enabled ? CheckedDSL : DisabledDSL
+    return base.extend(target) unless base.is_a?(target)
+
+    override = build_dsl_override(enabled)
+    base.extend(override)
+    target.attach_to(base)
   end
+
+  def self.build_dsl_override(enabled)
+    return build_checked_override if enabled
+
+    Module.new do
+      def contract(&definition) = nil
+      def invariant(&definition) = nil
+      def trustmark_enabled? = false
+      def trustmark_contracts = DisabledDSL::EMPTY_CONTRACTS
+      def trustmark_invariants = DisabledDSL::EMPTY_INVARIANTS
+    end
+  end
+  private_class_method :build_dsl_override
+
+  def self.build_checked_override
+    Module.new do
+      def contract(&definition) = CheckedDSL.instance_method(:contract).bind_call(self, &definition)
+      def invariant(&definition) = CheckedDSL.instance_method(:invariant).bind_call(self, &definition)
+      def trustmark_enabled? = true
+      def trustmark_contracts = CheckedDSL.instance_method(:trustmark_contracts).bind_call(self)
+      def trustmark_invariants = CheckedDSL.instance_method(:trustmark_invariants).bind_call(self)
+    end
+  end
+  private_class_method :build_checked_override
 
   def self.validate_scope_name!(name)
     raise ArgumentError, "Trustmark scope name must be a Symbol, got #{name.inspect}" unless name.is_a?(Symbol)
@@ -408,6 +441,10 @@ module Trustmark
     EMPTY_INVARIANTS = [].freeze
 
     def self.extended(base)
+      attach_to(base)
+    end
+
+    def self.attach_to(base)
       return unless base.is_a?(Module)
       return if base.singleton_class?
 
@@ -439,8 +476,14 @@ module Trustmark
 
   module CheckedDSL
     def self.extended(base)
+      attach_to(base)
+    end
+
+    def self.attach_to(base)
       hook = Module.new do
         def method_added(name)
+          return super unless trustmark_enabled?
+
           unless instance_variable_get(:@trustmark_wrapping)
             unless instance_variable_get(:@trustmark_resolving_sig)
               contracts = instance_variable_get(:@trustmark_contracts) || {}
@@ -457,6 +500,8 @@ module Trustmark
         end
 
         def singleton_method_added(name)
+          return super unless trustmark_enabled?
+
           unless instance_variable_get(:@trustmark_wrapping) || instance_variable_get(:@trustmark_resolving_sig)
             singleton = singleton_class
             unless singleton.instance_variable_get(:@trustmark_wrapping) || singleton.instance_variable_get(:@trustmark_resolving_sig)
@@ -481,14 +526,15 @@ module Trustmark
 
     def extend(*modules)
       result = super
-      return result unless is_a?(Module)
+      return result unless is_a?(Module) && trustmark_enabled?
+      return result unless modules.any? { |mod| mod.name == "T::Sig" } && !@trustmark_reordering
 
-      extension = instance_variable_get(:@trustmark_extension) || Trustmark
-      if is_a?(CheckedDSL) && modules.any? { |mod| mod.name == "T::Sig" } && !@trustmark_reordering
-        @trustmark_reordering = true
-        extend(extension)
-        @trustmark_reordering = false
-      end
+      @trustmark_reordering = true
+      inherited = ancestors.find { |mod| mod.instance_variable_defined?(:@trustmark_extension) }
+      extension = instance_variable_get(:@trustmark_extension) || inherited&.instance_variable_get(:@trustmark_extension) || Trustmark
+      Trustmark.apply_mode(self, true, extension: extension) unless instance_variable_defined?(:@trustmark_mode_selected)
+      extend(extension)
+      @trustmark_reordering = false
       result
     end
 
@@ -526,12 +572,12 @@ module Trustmark
     # contract. A singleton method with no contract is left unchanged.
     def singleton_method_added(name)
       super
-      Internal.on_singleton_method_added(self, name)
+      Internal.on_singleton_method_added(self, name) if trustmark_enabled?
     end
 
     def method_added(name)
       super
-      Internal.on_method_added(self, name)
+      Internal.on_method_added(self, name) if trustmark_enabled?
     end
   end
   private_constant :CheckedDSL

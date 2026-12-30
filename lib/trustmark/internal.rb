@@ -18,7 +18,7 @@ module Trustmark
       wrapper = state && state[:wrapper]
       return false unless wrapper
 
-      owner.instance_method(name) == wrapper
+      owned_method(owner, name) == wrapper
     rescue NameError
       false
     end
@@ -342,7 +342,7 @@ module Trustmark
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
       contracts[name] = definition
-      state[name][:wrapper] = owner.instance_method(name)
+      state[name][:wrapper] = owned_method(owner, name) || owner.instance_method(name)
       state[name][:wrapper_path] = stateful ? :stateful : :shaped
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
@@ -382,7 +382,7 @@ module Trustmark
       contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
       owner.instance_variable_set(:@trustmark_contracts, contracts)
       contracts[name] = definition
-      state[name][:wrapper] = owner.instance_method(name)
+      state[name][:wrapper] = owned_method(owner, name) || owner.instance_method(name)
     ensure
       owner.instance_variable_set(:@trustmark_wrapping, false)
       flush_rewrap(owner)
@@ -497,6 +497,7 @@ module Trustmark
         entry = state[name]
         next unless entry
         next if entry[:wrapper_path] == :stateful || entry[:signed]
+        next unless wrapper_current?(owner, name)
 
         install_wrapper(owner, name, definition, entry[:parameters], entry[:signed], entry[:defaults], entry[:frozen_strings])
       end
@@ -511,10 +512,18 @@ module Trustmark
         definition.check_before(receiver, name, args)
       end
       before = definition.capture_snapshot(receiver, args, parameters)
-      result = yield
-      definition.check_after_stateful(receiver, name, args, result, before, parameters)
-      check_invariants(receiver, owner, name)
-      result
+      active = (Fiber[:__trustmark_active] ||= {})
+      key = receiver.object_id
+      depth = active[key] || 0
+      active[key] = depth + 1
+      begin
+        result = yield
+        definition.check_after_stateful(receiver, name, args, result, before, parameters)
+        check_invariants(receiver, owner, name) if depth.zero?
+        result
+      ensure
+        depth.zero? ? active.delete(key) : (active[key] = depth)
+      end
     end
 
     def build_validator(owner, name, state)

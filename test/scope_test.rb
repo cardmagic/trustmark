@@ -234,6 +234,97 @@ class ScopeTest < Minitest::Test
     assert_equal :unsupported, dynamic_results.first.status
   end
 
+  def test_subclass_extending_t_sig_keeps_inherited_scope_enabled
+    script = <<~RUBY
+      require "sorbet-runtime"
+      require "trustmark-runtime"
+      Trustmark.enable!(:lib)
+
+      class ParentModel
+        extend Trustmark.scope(:lib)
+      end
+
+      class ChildModel < ParentModel
+        extend T::Sig
+
+        contract { requires { |x| x > 0 } }
+        def f(x) = x
+
+        contract do
+          requires { |x| x > 0 }
+          ensures { |x, r| r == x + 1 }
+        end
+        sig { params(x: Integer).returns(Integer) }
+        def g(x) = x + 1
+      end
+
+      abort "child should stay enabled" unless ChildModel.trustmark_enabled?
+      abort "g failed" unless ChildModel.new.g(2) == 3
+      begin
+        ChildModel.new.f(-1)
+        abort "f precondition did not fire"
+      rescue Trustmark::PreconditionError
+        nil
+      end
+      begin
+        ChildModel.new.g(-1)
+        abort "g precondition did not fire"
+      rescue Trustmark::PreconditionError
+        nil
+      end
+    RUBY
+
+    assert_subprocess_succeeds(script)
+  end
+
+  def test_three_level_mixed_scope_hierarchy_honors_each_class_mode
+    script = <<~RUBY
+      require "trustmark-runtime"
+      Trustmark.enable!(:on)
+
+      class OnParent
+        extend Trustmark.scope(:on)
+      end
+
+      class OffChild < OnParent
+        extend Trustmark.scope(:off)
+      end
+
+      class OnGrandchild < OffChild
+        extend Trustmark.scope(:on)
+        contract { requires { |x| x > 0 } }
+        def f(x) = x
+      end
+
+      abort "OnGrandchild should be enabled" unless OnGrandchild.trustmark_enabled?
+      begin
+        OnGrandchild.new.f(-1)
+        abort "OnGrandchild precondition did not fire"
+      rescue Trustmark::PreconditionError
+        nil
+      end
+
+      class OffParent
+        extend Trustmark.scope(:off)
+      end
+
+      class OnChild < OffParent
+        extend Trustmark.scope(:on)
+      end
+
+      class OffGrandchild < OnChild
+        extend Trustmark.scope(:off)
+        contract { requires { |x| x > 0 } }
+        def f(x) = x
+      end
+
+      abort "OffGrandchild should be disabled" if OffGrandchild.trustmark_enabled?
+      abort "OffGrandchild should be inert" unless OffGrandchild.new.f(-1) == -1
+    RUBY
+
+    assert_subprocess_succeeds(script)
+  end
+
   private
 
   def assert_subprocess_succeeds(script)
