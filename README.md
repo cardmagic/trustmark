@@ -47,7 +47,7 @@ end
 ```
 
 In Rails apps the main value is runtime and test-time contract checks. Z3
-proofs apply only to small, pure Integer functions. They do not prove general
+proofs apply only to small, pure Integer/Boolean functions. They do not prove general
 Ruby, floating point, or a whole program. Keep `NOT NULL`, `UNIQUE`, and
 `CHECK` on the database where they fit, and use Trustmark for behavioral
 guarantees across method calls.
@@ -198,9 +198,10 @@ verified and raises
 with `def self.x` or inside `class << self`, or by a singleton declaration in a
 `class_eval` or `module_eval` string that does not name a file or whose source
 Trustmark cannot resolve, raises `Trustmark::DeclarationError`. String defaults
-keep the source file's encoding.
-The verifier does not prove optional arguments, keyword arguments, or class
-methods.
+keep the source file's encoding. For `pure` methods, the verifier also proves
+literal `Integer`/`Boolean` defaults, keyword parameters, and class methods
+(`Owner.method`); rest, keyword-rest, post-required, block, and non-literal
+defaults remain runtime-only.
 
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 
@@ -277,11 +278,13 @@ ruby -Ilib exe/trustmark verify examples/counts.rb
 
 A successful result means no counterexample exists to the postcondition in the
 supported integer model, assuming standard built-in Ruby Integer behavior. The
-modeled subset includes arbitrary-precision Integer literals, `+`, `-`, `*`,
-`/` and `%` (with proved positive divisors), comparisons, boolean logic,
-`if`/`elsif`/`else`, immutable single-assignment local bindings, same-file
-lexical Integer constants, and `.zero?`, `.positive?`, `.negative?`, `.abs`,
-`.between?`, and `.clamp` (with proved `min <= max`). The
+modeled subset includes arbitrary-precision Integer literals, `Trustmark::Boolean`,
+`+`, `-`, `*`, `/` and `%` (with proved positive divisors), comparisons, boolean
+logic, `if`/`elsif`/`else`, immutable single-assignment local bindings, same-file
+lexical Integer constants, `.zero?`, `.positive?`, `.negative?`, `.abs`,
+`.between?`, `.clamp` (with proved `min <= max`), class methods (`Owner.method`),
+literal Integer/Boolean defaults and keyword parameters, and compositional calls
+to same-file proved helpers. The
 checker first tests that the preconditions are satisfiable; a vacuous contract,
 counterexample, unsupported syntax, unavailable solver, or unknown result all
 exit nonzero. Repeat `--expect OWNER#METHOD` to check the exact list of proof obligations in CI, so removing a declaration cannot silently produce a green build. This does not certify general Ruby execution or a whole classifier.

@@ -11,7 +11,7 @@ end
 
 expected = []
 options = OptionParser.new do |parser|
-  parser.banner = "Usage: trustmark verify [--expect OWNER#METHOD]... FILE..."
+  parser.banner = "Usage: trustmark verify [--expect OWNER#METHOD|OWNER.METHOD]... FILE..."
   parser.on("--expect NAME", "Require exactly these proof names (repeatable)") { |name| expected << name }
 end
 begin
