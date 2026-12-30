@@ -266,12 +266,8 @@ module Trustmark
         constants_state = {
           values: {},
           name_bindings: Hash.new(0),
-          written_constants: {},
-          container_names: {},
           invalid_names: {},
-          invalid_all: false,
-          external_ancestors: {},
-          external_ancestors_all: false
+          invalid_all: false
         }
         inventory_body(parsed.value.statements, [], definitions, constants_state, true)
         walk(parsed.value.statements, [], [], false, results, definitions, constants_state)
@@ -331,6 +327,7 @@ module Trustmark
           inventory_container(node, scope, definitions, constants_state, direct_body)
         when Prism::DefNode
           inventory_def(node, scope, definitions, constants_state)
+          node.compact_child_nodes.each { |child| inventory(child, scope, definitions, constants_state, false) }
         when Prism::AliasMethodNode
           definitions[[scope, literal_method_name(node.new_name)]] += 1
         when Prism::UndefNode
@@ -357,10 +354,16 @@ module Trustmark
 
       def inventory_container(node, scope, definitions, constants_state, direct_body)
         record_container_constant(node, constants_state)
+        inventory_superclass(node, scope, definitions, constants_state)
         child_scope = owner_scope(scope, node.constant_path)
         compact_nested = !scope.empty? && node.constant_path.is_a?(Prism::ConstantPathNode)
-        mark_container_ancestors(node, child_scope, compact_nested, constants_state)
         inventory_body(node.body, child_scope, definitions, constants_state, direct_body && !compact_nested)
+      end
+
+      def inventory_superclass(node, scope, definitions, constants_state)
+        return unless node.is_a?(Prism::ClassNode) && node.superclass
+
+        inventory(node.superclass, scope, definitions, constants_state, false)
       end
 
       def record_container_constant(node, constants_state)
@@ -368,19 +371,10 @@ module Trustmark
         return constants_state[:invalid_all] = true unless path.respond_to?(:name) && path.name
 
         constants_state[:name_bindings][path.name] += 1
-        constants_state[:container_names][path.name] = true
-      end
-
-      def mark_container_ancestors(node, child_scope, compact_nested, constants_state)
-        constants_state[:external_ancestors_all] = true if root_container_scope?(child_scope)
-        return unless node.is_a?(Prism::ClassNode) && node.superclass
-
-        constants_state[:external_ancestors_all] = true if compact_nested
-        constants_state[:external_ancestors][child_scope] = true unless compact_nested
       end
 
       def root_container_scope?(scope)
-        scope == ["Object"] || scope == ["Kernel"] || scope == ["BasicObject"]
+        scope.empty? || scope == ["Object"] || scope == ["Kernel"] || scope == ["BasicObject"]
       end
 
       def inventory_def(node, scope, definitions, constants_state)
@@ -393,10 +387,9 @@ module Trustmark
       def record_constant_write(node, scope, constants_state, direct_body)
         name = node.name
         constants_state[:name_bindings][name] += 1
-        constants_state[:written_constants][name] = true
-        effective_scope = scope == ["Object"] ? [] : scope
-        key = [effective_scope, name]
-        literal = direct_body ? integer_constant_literal(node.value) : nil
+        key = [scope, name]
+        valid_scope = direct_body && !root_container_scope?(scope)
+        literal = valid_scope ? integer_constant_literal(node.value) : nil
         return constants_state[:values][key] = literal if literal && constants_state[:name_bindings][name] == 1
 
         constants_state[:values].delete(key)
@@ -404,7 +397,6 @@ module Trustmark
 
       def invalidate_constant_name(constants_state, name)
         constants_state[:name_bindings][name] += 2
-        constants_state[:written_constants][name] = true
         constants_state[:invalid_names][name] = true
       end
 
@@ -438,24 +430,16 @@ module Trustmark
         node.name == :-@ ? -inner : inner
       end
 
-      def record_call_inventory(node, scope, definitions, constants_state, direct_body)
+      def record_call_inventory(node, scope, definitions, constants_state, _direct_body)
         return unless node.is_a?(Prism::CallNode)
 
         record_constant_call(node, constants_state)
         record_send_call(node, constants_state)
         record_eval_call(node, constants_state)
-        record_ancestor_call(node, scope, constants_state, direct_body)
+        record_method_lookup_call(node, constants_state)
         return unless !node.receiver || node.receiver.is_a?(Prism::SelfNode)
 
         record_method_changes(node, scope, definitions)
-      end
-
-      def record_ancestor_call(node, scope, constants_state, direct_body)
-        return unless [:include, :prepend].include?(node.name)
-
-        direct_scoped = direct_body && (!node.receiver || node.receiver.is_a?(Prism::SelfNode)) && !scope.empty? && !root_container_scope?(scope)
-        constants_state[:external_ancestors][scope] = true if direct_scoped
-        constants_state[:external_ancestors_all] = true unless direct_scoped
       end
 
       def record_constant_call(node, constants_state)
@@ -467,12 +451,7 @@ module Trustmark
       def record_send_call(node, constants_state)
         return unless [:send, :__send__, :public_send].include?(node.name)
 
-        args = node.arguments&.arguments || []
-        target = literal_symbol_or_string(args[0])
-        return constants_state[:invalid_all] = true unless target
-
-        invalidate_named_arg(args[1], constants_state) if [:const_set, :remove_const, :autoload].include?(target)
-        constants_state[:external_ancestors_all] = true if [:include, :prepend].include?(target)
+        constants_state[:invalid_all] = true
       end
 
       def record_eval_call(node, constants_state)
@@ -480,6 +459,14 @@ module Trustmark
         return unless node.arguments
 
         constants_state[:invalid_all] = true
+      end
+
+      def record_method_lookup_call(node, constants_state)
+        return unless [:method, :public_method, :instance_method].include?(node.name)
+
+        target = literal_symbol_or_string(node.arguments&.arguments&.first)
+        dangerous = [:const_set, :remove_const, :autoload, :send, :__send__, :public_send, :eval, :class_eval, :module_eval, :instance_eval]
+        constants_state[:invalid_all] = true if target.nil? || dangerous.include?(target)
       end
 
       def invalidate_named_arg(arg, constants_state)
@@ -495,17 +482,14 @@ module Trustmark
         nil
       end
 
-      def resolve_lexical_constants(scope, nesting, ambiguous_nesting, constants_state)
+      def resolve_lexical_constants(_scope, nesting, ambiguous_nesting, constants_state)
         return {} if ambiguous_nesting || constants_state[:invalid_all]
 
-        reopened_written = constants_state[:container_names].any? { |name, _| constants_state[:written_constants][name] }
-        has_external = constants_state[:external_ancestors_all] || constants_state[:external_ancestors][scope] || reopened_written
-        search_scopes = has_external ? nesting : [[]] + nesting
         resolved = {}
         constants_state[:values].each do |(entry_scope, name), value|
           next unless constants_state[:name_bindings][name] == 1
           next if constants_state[:invalid_names][name]
-          next unless search_scopes.include?(entry_scope)
+          next unless nesting.include?(entry_scope)
 
           resolved[name] = value
         end

@@ -164,13 +164,14 @@ within `QF_NIA`, all checked fail-closed:
   `ArgumentError` when `min > max`); Range arguments are unsupported.
 - **Lexical Integer literal constants**: Bare constant reads resolving to a
   unique binding of that constant name in the file (a single direct-body
-  Integer literal assignment in an enclosing `Module.nesting` scope, with no
-  other constant, class, or module declaration of the same name). Fails closed
+  Integer literal assignment inside a non-root enclosing `Module.nesting`
+  class or module, with no other constant, class, or module declaration of the
+  same name). Top-level (`Object`) constants are not resolved so built-in
+  class constants and external ancestors can never shadow them. Fails closed
   on redefinition, conditional writes, non-literal expressions, path writes
-  (`A::X = ...`), `const_set` / `remove_const` / `autoload` (direct or via
-  `send`/`__send__`/`public_send`), string `eval`/`class_eval`/`module_eval`,
-  ambiguous compact paths (`module Q; class O::Foo`), reopened written class
-  constants, `Object`/`Kernel`/`BasicObject` reopening, or top-level constants
-  when external ancestors (`superclass`, `include`, `prepend`) may apply.
-  `Numeric` and `Comparable` redefinitions are also rejected alongside
-  `Integer` and `Trustmark`.
+  (`A::X = ...`), `const_set` / `remove_const` / `autoload`, any `send` /
+  `__send__` / `public_send`, string `eval` / `class_eval` / `module_eval` /
+  `instance_eval`, `method` / `public_method` / `instance_method` lookups of
+  dynamic or constant-mutating methods, `const_missing`, and ambiguous compact
+  paths (`module Q; class O::Foo`). `Numeric` and `Comparable` redefinitions
+  are also rejected alongside `Integer` and `Trustmark`.

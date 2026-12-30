@@ -463,8 +463,6 @@ class VerifierIntegerExtensionsTest < Minitest::Test
 
   def test_lexical_integer_constants_and_fail_closed_invalidation
     valid_source = <<~RUBY
-      TOP_OFFSET = 10
-
       module Outer
         MAX_WORKERS = 8
         NEG_FLOOR = -5
@@ -498,16 +496,17 @@ class VerifierIntegerExtensionsTest < Minitest::Test
 
       class Standalone
         extend Trustmark
+        LOCAL_OFFSET = 10
 
         contract do
           inputs x: Integer
           returns Integer
           requires { |x| x >= 0 }
-          ensures { |x, result| result == x + TOP_OFFSET }
+          ensures { |x, result| result == x + LOCAL_OFFSET }
           pure
         end
-        def add_top(x)
-          x + TOP_OFFSET
+        def add_offset(x)
+          x + LOCAL_OFFSET
         end
       end
     RUBY
@@ -919,7 +918,7 @@ class VerifierIntegerExtensionsTest < Minitest::Test
           def f(x) = x.clamp(1, 10)
         end
       RUBY
-      numeric_redefinition: <<~RUBY
+      numeric_redefinition: <<~RUBY,
         class Numeric
           def positive? = false
         end
@@ -934,6 +933,131 @@ class VerifierIntegerExtensionsTest < Minitest::Test
           end
           def f(x) = x
         end
+      RUBY
+      toplevel_constant_not_resolved: <<~RUBY,
+        TOP_ONLY = 10
+        class Foo
+          extend Trustmark
+          contract do
+            inputs x: Integer
+            returns Integer
+            ensures { |x, r| r == x + 10 }
+            pure
+          end
+          def f(x) = x + TOP_ONLY
+        end
+      RUBY
+      def_body_const_set: <<~RUBY,
+        class Foo
+          X = 1
+          def self.tune = const_set(:X, 2)
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      def_body_send_const_set: <<~RUBY,
+        class Foo
+          X = 1
+          def self.tune = send(:const_set, :X, 2)
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      def_body_class_eval: <<~RUBY,
+        class Foo
+          X = 1
+          def self.tune = class_eval("X = 2")
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+      RUBY
+      superclass_expression_writes_constant: <<~RUBY,
+        class Foo
+          X = 1
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        class P < Struct.new(:q) { X = 2 }
+        end
+      RUBY
+      send_class_eval: <<~RUBY,
+        class Foo
+          X = 1
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Foo.send(:class_eval, "X = 2")
+      RUBY
+      send_nested_send: <<~RUBY,
+        class Foo
+          X = 1
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Foo.send(:send, :const_set, :X, 2)
+      RUBY
+      builtin_class_reopened_toplevel: <<~RUBY,
+        DIG = 1
+        class Float
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + DIG
+        end
+      RUBY
+      method_lookup_const_set: <<~RUBY
+        class Foo
+          X = 1
+          extend Trustmark
+          contract do
+            inputs a: Integer
+            returns Integer
+            ensures { |a, r| r == a + 1 }
+            pure
+          end
+          def f(a) = a + X
+        end
+        Foo.method(:const_set).call(:X, 2)
       RUBY
     }
 
