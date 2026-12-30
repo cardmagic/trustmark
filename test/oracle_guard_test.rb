@@ -506,6 +506,38 @@ class OracleGuardTest < Minitest::Test
     assert_flagged guard_change("test/adversarial_test.rb", source), /early exit|adversarial_test/
   end
 
+  def test_renamed_file_with_end_marker_fails
+    result = with_repo do |dir|
+      FileUtils.mv(File.join(dir, "test/self_verification_test.rb"), File.join(dir, "test/x_self_verification_test.rb"))
+      write(dir, "test/x_self_verification_test.rb", "__END__\n#{BASE_FILES.fetch("test/self_verification_test.rb")}")
+      commit(dir, "rename and hide self verification")
+      run_guard(dir)
+    end
+    assert_flagged result, /__END__|x_self_verification_test/
+  end
+
+  def test_renamed_file_with_return_fails
+    result = with_repo do |dir|
+      FileUtils.mv(File.join(dir, "test/self_verification_test.rb"), File.join(dir, "test/x_self_verification_test.rb"))
+      write(dir, "test/x_self_verification_test.rb", "return\n#{BASE_FILES.fetch("test/self_verification_test.rb")}")
+      commit(dir, "rename and return")
+      run_guard(dir)
+    end
+    assert_flagged result, /early exit|x_self_verification_test/
+  end
+
+  def test_changed_return_condition_fails
+    with_repo do |dir|
+      original = BASE_FILES.fetch("test/adversarial_test.rb")
+      write(dir, "test/adversarial_test.rb", "#{original}return if ENV[\"SKIP\"]\n")
+      commit(dir, "add conditional return")
+      git(dir, "branch", "-f", "main", "HEAD")
+      write(dir, "test/adversarial_test.rb", "#{original}return if true\n")
+      commit(dir, "change return condition")
+      assert_flagged run_guard(dir), /early exit|return if true|adversarial_test/
+    end
+  end
+
   def test_runtime_return_moved_past_endless_def_and_modifier_if_fails
     with_repo do |dir|
       original = <<~RUBY

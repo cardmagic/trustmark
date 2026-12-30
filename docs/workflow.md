@@ -43,7 +43,7 @@ CODEOWNERS stays advisory. It can ask for a review of contract or proof files. I
 
 The guard looks for removed or weakened oracles in the pull request diff. It does not prove that a change is correct.
 
-Under `pull_request`, GitHub runs the workflow definition from the pull request. A deliberate edit to that workflow is a known limit. Workflow changes are flagged only when the modified workflow still runs the guard. Maintainers review workflow changes. After the guard exists on the base branch, the job runs the base branch copy of `script/oracle_guard.rb`. Edits to live contract clauses fail because each clause is compared by its complete syntax tree, including string contents.
+Under `pull_request`, GitHub runs the workflow definition from the pull request. A deliberate edit to that workflow is a known limit. Workflow changes are flagged only when the modified workflow still runs the guard. Maintainers review workflow changes. After the guard exists on the base branch, the job runs the base branch copy of `script/oracle_guard.rb` with a pinned Prism gem, not the pull request's bundle. Edits to live contract clauses fail because each clause is compared by its complete syntax tree, including string contents.
 
 Metaprogramming that redefines the contract DSL is out of scope for this check. The test suite is what catches those changes. Eval strings and dynamic dispatch such as `send(:exit)` are also out of scope.
 

@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Compare merge-base..HEAD and fail when a pull request removes or weakens
-# Trustmark's correctness oracles. Stdlib, Ripper, and git only.
+# Trustmark's correctness oracles. Uses Prism, Ripper, the Ruby standard library, and git.
 
 require "json"
 require "open3"
@@ -327,18 +327,16 @@ module OracleGuard
 
   def early_exit_findings(base_rev, head_rev)
     findings = []
+    renames = renamed_paths(base_rev, head_rev)
     protected_ruby_files(head_rev).each do |path|
-      before = file_exists?(base_rev, path) ? early_exit_keys(file_at(base_rev, path)) : Hash.new(0)
+      base_path = renames[path] || path
+      before = file_exists?(base_rev, base_path) ? early_exit_keys(file_at(base_rev, base_path)) : Hash.new(0)
       after = early_exit_keys(file_at(head_rev, path))
       missing_counts(after, before).each do |key, count|
         findings << Finding.new(kind: "exit", detail: "added or moved file-level early exit in #{path}: #{key} (#{count})")
       end
-    end
 
-    protected_ruby_files(base_rev).each do |path|
-      next unless file_exists?(head_rev, path)
-
-      before_line = end_marker_line(file_at(base_rev, path))
+      before_line = file_exists?(base_rev, base_path) ? end_marker_line(file_at(base_rev, base_path)) : nil
       after_line = end_marker_line(file_at(head_rev, path))
       next unless after_line
       next if before_line && after_line >= before_line
@@ -365,23 +363,38 @@ module OracleGuard
     return [] unless result.success?
 
     oracle_offsets = []
-    exits = []
-    collect_prism_exits(result.value, false, oracle_offsets, exits)
-    exits.map do |node|
-      offset = node.location.start_offset
-      before = oracle_offsets.count { |oracle_offset| oracle_offset < offset }
-      "#{node.location.slice.strip} before #{before} oracle(s)"
+    collect_prism_oracles(result.value, oracle_offsets)
+    result.value.statements.body.flat_map do |statement|
+      exits = []
+      collect_prism_exits(statement, false, exits)
+      exits.map do |node|
+        offset = node.location.start_offset
+        before = oracle_offsets.count { |oracle_offset| oracle_offset < offset }
+        "#{statement.location.slice.strip} before #{before} oracle(s)"
+      end
     end
   end
 
-  def collect_prism_exits(node, inside_scope, oracle_offsets, exits)
+  def collect_prism_oracles(node, oracle_offsets)
     return unless node.is_a?(Prism::Node)
 
     oracle_offsets << node.location.start_offset if oracle_node?(node)
+    node.compact_child_nodes.each { |child| collect_prism_oracles(child, oracle_offsets) }
+  end
+
+  def collect_prism_exits(node, inside_scope, exits)
+    return unless node.is_a?(Prism::Node)
 
     nested = inside_scope || node.is_a?(Prism::DefNode) || node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
     exits << node if !nested && early_exit_node?(node)
-    node.compact_child_nodes.each { |child| collect_prism_exits(child, nested, oracle_offsets, exits) }
+    node.compact_child_nodes.each { |child| collect_prism_exits(child, nested, exits) }
+  end
+
+  def renamed_paths(base_rev, head_rev)
+    git!("diff", "--name-status", "-M", base_rev, head_rev).each_line.with_object({}) do |line, renames|
+      status, old_path, new_path = line.split("\t").map(&:strip)
+      renames[new_path] = old_path if status&.start_with?("R") && new_path
+    end
   end
 
   def oracle_node?(node)

@@ -22,7 +22,8 @@ jobs:
       - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
         with:
           ruby-version: "3.3"
-          bundler-cache: true
+      - name: Install the pinned Prism parser
+        run: gem install prism -v 2.3.0 --no-document
       - name: Check contracts, proofs, and property tests
         run: |
           echo "oracle-guard merge commit: $(git rev-parse HEAD)"
@@ -30,8 +31,8 @@ jobs:
           base="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
           if git cat-file -e "${base}:script/oracle_guard.rb"; then
             git show "${base}:script/oracle_guard.rb" > /tmp/oracle_guard.rb
-            bundle exec ruby /tmp/oracle_guard.rb
+            ruby /tmp/oracle_guard.rb
           else
             echo "oracle-guard: base branch has no guard script yet; running the pull request script for this introduction."
-            bundle exec ruby script/oracle_guard.rb
+            ruby script/oracle_guard.rb
           fi
