@@ -86,8 +86,12 @@ module Trustmark
         return false if method.name != method.original_name
         return true if eval_source_declares_singleton?(method, eval_frame, method.name)
 
+        # A top-level script run without a source file (for example ruby -e)
+        # can still declare singleton methods inside a class_eval block. An eval
+        # chunk is not a script and must not use this fallback.
         path, line = method.source_location
-        if path && line && eval_frame.path == path && !File.file?(path)
+        if path && line && eval_frame.path == path && !File.file?(path) &&
+            frames.none? { |location| location.base_label == "eval" }
           return frames.any? do |location|
             location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
           end
@@ -143,7 +147,7 @@ module Trustmark
 
         eval_content_declares_singleton?(call[:source], name)
       end
-    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError, SystemStackError
       false
     end
 
@@ -251,7 +255,7 @@ module Trustmark
         left && right ? left + right : nil
       when :paren
         eval_source_value(node[1], context, position, parents)
-      when :var_ref, :vcall
+      when :var_ref
         token = node[1]
         return nil unless token.is_a?(Array) && EVAL_REFERENCE_TOKEN_TYPES.include?(token[0])
 
@@ -293,8 +297,18 @@ module Trustmark
         value = candidate[:value]
         return nil unless value
 
-        value_position = eval_first_position(value) || candidate[:position]
-        return eval_source_value(value, context, value_position, parents)
+        key = [scope.object_id, candidate[:position], name]
+        resolving = (context[:resolving] ||= {})
+        return nil if resolving.key?(key)
+
+        resolving[key] = true
+        begin
+          value_position = eval_first_position(value) || candidate[:position]
+          value_source = eval_source_value(value, context, value_position, parents)
+        ensure
+          resolving.delete(key)
+        end
+        return value_source
       end
       nil
     end
@@ -413,7 +427,13 @@ module Trustmark
           records << record
         when :on_tstring_end
           record = strings.pop
-          record[:end_offset] = token[:finish] if record
+          record[:end_offset] = token[:finish] if record.is_a?(Hash)
+        when :on_symbeg
+          # Quoted symbols such as :"foo" and %s(foo) close with on_tstring_end
+          # without a matching on_tstring_beg.
+          strings << :nested_literal if token[:text].bytesize > 1
+        when :on_backtick, :on_qwords_beg, :on_words_beg, :on_qsymbols_beg, :on_symbols_beg
+          strings << :nested_literal
         when :on_heredoc_beg
           record = {
             kind: :heredoc, beg_text: token[:text], beg_position: token[:position],
@@ -457,19 +477,18 @@ module Trustmark
 
       records.select { |record| record[:kind] == :heredoc }
         .group_by { |record| record[:beg_position][0] }
-        .each_value { |group| group.each { |record| record[:multi] = true } if group.size > 1 }
+        .each_value do |group|
+          # Heredoc bodies opened on the same line appear in opener order.
+          body_start = offsets[group.first[:beg_position][0]]
+          group.sort_by { |record| record[:beg_position][1] }.each do |record|
+            body_end = record[:heredoc_end_start]
+            break unless body_start && body_end && body_end >= body_start
 
-      records.each do |record|
-        next unless record[:kind] == :heredoc
-        next if record[:multi]
-
-        body_start = offsets[record[:beg_position][0]]
-        body_end = record[:heredoc_end_start]
-        next unless body_start && body_end && body_end >= body_start
-
-        record[:body_start] = body_start
-        record[:body_end] = body_end
-      end
+            record[:body_start] = body_start
+            record[:body_end] = body_end
+            body_start = record[:end_offset]
+          end
+        end
 
       context[:raw] = raw
       context[:offsets] = offsets
@@ -478,7 +497,7 @@ module Trustmark
     end
 
     def eval_active_record(strings, heredocs)
-      string = strings.last
+      string = strings.reverse_each.find { |entry| entry.is_a?(Hash) }
       heredoc = eval_active_heredoc(heredocs)
       return string if heredoc.nil?
       return heredoc if string.nil?
@@ -637,8 +656,9 @@ module Trustmark
 
       candidates = []
       collect_ripper_callables(sexp, name.to_s, nil, { singleton: false, owner: nil }, candidates, true)
-      candidates.any? { |candidate| candidate[:singleton] }
-    rescue SyntaxError, ArgumentError, EncodingError
+      declarations = candidates.select { |candidate| candidate[:singleton] }
+      !declarations.empty? && candidates.length == declarations.length
+    rescue SyntaxError, ArgumentError, EncodingError, SystemStackError
       false
     end
 
@@ -758,7 +778,7 @@ module Trustmark
       return unless node.is_a?(Array)
 
       if node[0] == :sclass
-        collect_ripper_callables(node[1], name, line, scope, candidates, self_receiver_only)
+        collect_ripper_callables(node[1], name, line, scope, candidates) unless self_receiver_only
         if !self_receiver_only || ripper_self_ref?(node[1])
           collect_ripper_callables(node[2], name, line, scope.merge(singleton: true), candidates, self_receiver_only)
         end
@@ -766,6 +786,8 @@ module Trustmark
       end
 
       if node[0] == :class || node[0] == :module
+        return if self_receiver_only
+
         nested = scope.merge(owner: nested_owner_name(scope[:owner], ripper_const_name(node[1])), singleton: false)
         node.drop(1).each do |child|
           collect_ripper_callables(child, name, line, nested, candidates, self_receiver_only)
@@ -775,12 +797,18 @@ module Trustmark
 
       if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && (line.nil? || node[1][2]&.first == line)
         params = ripper_params(node[2])
-        candidates << { singleton: scope[:singleton], owner: scope[:owner], params: params } if params
-      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && (line.nil? || node[3][2]&.first == line) &&
-          (!self_receiver_only || ripper_self_ref?(node[1]))
+        if params || self_receiver_only
+          candidates << { singleton: scope[:singleton], owner: scope[:owner], params: params }
+        end
+      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && (line.nil? || node[3][2]&.first == line)
         params = ripper_params(node[4])
-        candidates << { singleton: true, owner: scope[:owner], params: params } if params
+        singleton = !self_receiver_only || ripper_self_ref?(node[1])
+        if params || self_receiver_only
+          candidates << { singleton: singleton, owner: scope[:owner], params: params }
+        end
       end
+
+      return if self_receiver_only && (node[0] == :def || node[0] == :defs)
 
       node.each { |child| collect_ripper_callables(child, name, line, scope, candidates, self_receiver_only) }
     end
