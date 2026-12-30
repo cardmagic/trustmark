@@ -23,4 +23,13 @@ jobs:
         with:
           ruby-version: "3.3"
       - name: Check contracts, proofs, and property tests
-        run: ruby script/oracle_guard.rb
+        run: |
+          echo "oracle-guard head: $(git rev-parse HEAD)"
+          base="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+          if git cat-file -e "${base}:script/oracle_guard.rb"; then
+            git show "${base}:script/oracle_guard.rb" > /tmp/oracle_guard.rb
+            ruby /tmp/oracle_guard.rb
+          else
+            echo "oracle-guard: base branch has no guard script yet; running the pull request script for this introduction."
+            ruby script/oracle_guard.rb
+          fi

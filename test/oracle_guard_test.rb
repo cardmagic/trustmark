@@ -14,6 +14,8 @@ class OracleGuardTest < Minitest::Test
       class TrainingCounts
         extend Trustmark
         contract do
+          inputs count: Integer, amount: Integer
+          returns Integer
           requires { |count, amount| count >= 0 && amount >= 0 }
           ensures { |count, amount, result| result == count + amount }
           pure
@@ -30,6 +32,7 @@ class OracleGuardTest < Minitest::Test
       task :verify_self do
         ruby "exe/trustmark", "verify", "--expect", "TrainingCounts#train", "examples/counts.rb"
       end
+      task default: [:test, :verify_self]
     RUBY
     "test/self_verification_test.rb" => <<~RUBY,
       assert_equal :proved, result.status
@@ -37,7 +40,8 @@ class OracleGuardTest < Minitest::Test
     "test/adversarial_test.rb" => <<~RUBY,
       class AdversarialTest
         def test_exhaustive_small_domain_agrees_with_executed_ruby
-          (-3..3).each { |x| x }
+          bodies = ["x + 1", "x - 1"]
+          (-3..3).each { |x| bodies }
         end
 
         def test_other
@@ -48,108 +52,256 @@ class OracleGuardTest < Minitest::Test
     "test/property_addition_test.rb" => <<~RUBY,
       class PropertyAdditionTest
         def test_property_addition_is_commutative
-          100.times { |n| n }
+          1_000.times { |n| n }
         end
       end
     RUBY
-    "docs/verification.md" => <<~MD
+    "docs/verification.md" => <<~MD,
       # Verification model
 
       The verifier does not prove general Ruby.
       A proof is not a claim about a whole program.
     MD
+    "script/oracle_guard.rb" => "puts 'base guard'\n",
+    ".github/workflows/oracle-guard.yml" => "name: oracle-guard\n",
+    ".github/workflows/ci.yml" => "name: CI\n"
   }.freeze
 
   def test_removed_contract_clause_fails
-    result = guard_change("examples/counts.rb", BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, ""))
-    refute result[:status], result[:output]
-    assert_match(/requires \{ \|count, amount\| count >= 0 && amount >= 0 \}/, result[:output])
-    assert_match(/oracle-guard-override/, result[:output])
+    source = BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, "")
+    assert_flagged guard_change("examples/counts.rb", source), /requires/
   end
 
   def test_weakened_contract_clause_fails
-    weakened = BASE_FILES.fetch("examples/counts.rb").sub("amount >= 0", "amount >= -1")
-    result = guard_change("examples/counts.rb", weakened)
-    refute result[:status], result[:output]
-    assert_match(/weakened|removed/i, result[:output])
-    assert_match(/requires/, result[:output])
+    source = BASE_FILES.fetch("examples/counts.rb").sub("amount >= 0", "amount >= -1")
+    assert_flagged guard_change("examples/counts.rb", source), /requires|weakened|removed/
   end
 
-  def test_moved_contract_clause_passes
-    moved = BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, "")
+  def test_moved_contract_to_another_file_passes
     result = with_repo do |dir|
-      write(dir, "examples/moved.rb", "requires { |count, amount| count >= 0 && amount >= 0 }\n")
-      write(dir, "examples/counts.rb", moved)
-      commit(dir, "move clause")
+      write(dir, "examples/moved.rb", BASE_FILES.fetch("examples/counts.rb"))
+      write(dir, "examples/counts.rb", "class TrainingCounts\nend\n")
+      commit(dir, "move contract")
       run_guard(dir)
     end
     assert result[:status], result[:output]
   end
 
   def test_added_contract_clause_passes
-    added = BASE_FILES.fetch("examples/counts.rb").sub("pure\n", "requires { |count, amount| amount < 100 }\n    pure\n")
-    result = guard_change("examples/counts.rb", added)
+    source = BASE_FILES.fetch("examples/counts.rb").sub("pure\n", "requires { |count, amount| amount < 100 }\n    pure\n")
+    result = guard_change("examples/counts.rb", source)
+    assert result[:status], result[:output]
+  end
+
+  def test_whitespace_only_contract_change_passes
+    source = BASE_FILES.fetch("examples/counts.rb").sub("amount >= 0", "amount  >=  0")
+    result = guard_change("examples/counts.rb", source)
     assert result[:status], result[:output]
   end
 
   def test_override_label_allows_a_removed_clause
-    result = guard_change(
-      "examples/counts.rb",
-      BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, ""),
-      labels: ["oracle-guard-override"]
-    )
+    source = BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, "")
+    result = guard_change("examples/counts.rb", source, labels: ["oracle-guard-override"])
     assert result[:status], result[:output]
     assert_match(/oracle-guard-override/, result[:output])
-    assert_match(/requires/, result[:output])
+  end
+
+  def test_clause_moved_into_heredoc_fails
+    assert_deactivated <<~RUBY
+      class TrainingCounts
+        extend Trustmark
+        TEXT = <<~CLAUSE
+          requires { |count, amount| count >= 0 && amount >= 0 }
+        CLAUSE
+        contract do
+          inputs count: Integer, amount: Integer
+          returns Integer
+          ensures { |count, amount, result| result == count + amount }
+          pure
+        end
+        def train(count, amount) = count + amount
+      end
+    RUBY
+  end
+
+  def test_clause_moved_into_string_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(
+      "requires { |count, amount| count >= 0 && amount >= 0 }",
+      'note = "requires { |count, amount| count >= 0 && amount >= 0 }"'
+    )
+    assert_flagged guard_change("examples/counts.rb", source), /requires/
+  end
+
+  def test_clause_moved_after_end_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(/^\s*requires .*\n/, "") + <<~RUBY
+      __END__
+      requires { |count, amount| count >= 0 && amount >= 0 }
+    RUBY
+    assert_flagged guard_change("examples/counts.rb", source), /requires/
+  end
+
+  def test_clause_moved_into_block_comment_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(
+      /^\s*requires .*\n/,
+      "=begin\n    requires { |count, amount| count >= 0 && amount >= 0 }\n=end\n"
+    )
+    assert_flagged guard_change("examples/counts.rb", source), /requires/
+  end
+
+  def test_clause_nested_under_if_false_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(
+      /^\s*requires .*\n/,
+      "    if false\n      requires { |count, amount| count >= 0 && amount >= 0 }\n    end\n"
+    )
+    assert_flagged guard_change("examples/counts.rb", source), /requires/
+  end
+
+  def test_contract_moved_to_another_method_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub("def train", "def other")
+    assert_flagged guard_change("examples/counts.rb", source), /train|method|contract/
+  end
+
+  def test_contract_moved_to_test_directory_fails
+    result = with_repo do |dir|
+      write(dir, "test/counts_contract.rb", BASE_FILES.fetch("examples/counts.rb"))
+      write(dir, "examples/counts.rb", "class TrainingCounts\nend\n")
+      commit(dir, "move contract to test")
+      run_guard(dir)
+    end
+    assert_flagged result, /train|examples|test|contract/
+  end
+
+  def test_contract_wrapper_turned_into_unused_heredoc_fails
+    assert_deactivated <<~RUBY
+      class TrainingCounts
+        extend Trustmark
+        UNUSED = <<~CONTRACT
+          contract do
+            inputs count: Integer, amount: Integer
+            returns Integer
+            requires { |count, amount| count >= 0 && amount >= 0 }
+            ensures { |count, amount, result| result == count + amount }
+            pure
+          end
+        CONTRACT
+        def train(count, amount) = count + amount
+      end
+    RUBY
+  end
+
+  def test_removed_inputs_or_returns_fails
+    source = BASE_FILES.fetch("examples/counts.rb").sub(/^\s*inputs .*\n/, "").sub(/^\s*returns .*\n/, "")
+    assert_flagged guard_change("examples/counts.rb", source), /inputs|returns/
+  end
+
+  def test_commented_expect_in_rakefile_fails
+    source = BASE_FILES.fetch("Rakefile").sub(
+      'ruby "exe/trustmark", "verify", "--expect", "TrainingCounts#train", "examples/counts.rb"',
+      'ruby "exe/trustmark", "verify", "examples/counts.rb" # "--expect", "TrainingCounts#train"'
+    )
+    assert_flagged guard_change("Rakefile", source), /TrainingCounts#train|expect|Rakefile|verify/
+  end
+
+  def test_default_task_dropping_verify_self_fails
+    source = BASE_FILES.fetch("Rakefile").sub("task default: [:test, :verify_self]", "task default: [:test]")
+    assert_flagged guard_change("Rakefile", source), /verify_self|default/
   end
 
   def test_removed_expect_entry_fails
-    result = guard_change("Rakefile", "task :verify_self do\nend\n")
-    refute result[:status], result[:output]
-    assert_match(/TrainingCounts#train/, result[:output])
+    assert_flagged guard_change("Rakefile", "task default: [:test]\n"), /TrainingCounts#train|verify_self|expect/
   end
 
   def test_proved_expectation_weakened_to_unsupported_fails
-    result = guard_change("test/self_verification_test.rb", "assert_equal :unsupported, result.status\n")
-    refute result[:status], result[:output]
-    assert_match(/proved/i, result[:output])
+    assert_flagged guard_change("test/self_verification_test.rb", "assert_equal :unsupported, result.status\n"), /proved/i
   end
 
   def test_removed_property_method_fails
-    reduced = BASE_FILES.fetch("test/property_addition_test.rb").sub(/def test_property_addition_is_commutative.*?end\n/m, "")
-    result = guard_change("test/property_addition_test.rb", reduced)
-    refute result[:status], result[:output]
-    assert_match(/test_property_addition_is_commutative/, result[:output])
+    source = "class PropertyAdditionTest\nend\n"
+    assert_flagged guard_change("test/property_addition_test.rb", source), /test_property_addition_is_commutative/
   end
 
   def test_reduced_property_sample_count_fails
-    reduced = BASE_FILES.fetch("test/property_addition_test.rb").sub("100.times", "10.times")
-    result = guard_change("test/property_addition_test.rb", reduced)
-    refute result[:status], result[:output]
-    assert_match(/100/, result[:output])
+    source = BASE_FILES.fetch("test/property_addition_test.rb").sub("1_000.times", "1.times")
+    assert_flagged guard_change("test/property_addition_test.rb", source), /1_000|sample|property|test_property/
   end
 
   def test_reduced_exhaustive_domain_fails
-    reduced = BASE_FILES.fetch("test/adversarial_test.rb").sub("(-3..3)", "(-1..1)")
-    result = guard_change("test/adversarial_test.rb", reduced)
-    refute result[:status], result[:output]
-    assert_match(/exhaustive|sample|domain/i, result[:output])
+    source = BASE_FILES.fetch("test/adversarial_test.rb").sub("(-3..3)", "(-1..1)")
+    assert_flagged guard_change("test/adversarial_test.rb", source), /exhaustive|sample|domain|body|property|-3/
+  end
+
+  def test_trimmed_exhaustive_bodies_fails
+    source = BASE_FILES.fetch("test/adversarial_test.rb").sub('bodies = ["x + 1", "x - 1"]', 'bodies = ["x + 1"]')
+    assert_flagged guard_change("test/adversarial_test.rb", source), /exhaustive|body|property/
+  end
+
+  def test_skipped_property_test_fails
+    source = BASE_FILES.fetch("test/adversarial_test.rb").sub(
+      "def test_exhaustive_small_domain_agrees_with_executed_ruby\n",
+      "def test_exhaustive_small_domain_agrees_with_executed_ruby\n    skip\n"
+    )
+    assert_flagged guard_change("test/adversarial_test.rb", source), /skip|exhaustive|property/
+  end
+
+  def test_renamed_property_file_fails
+    result = with_repo do |dir|
+      FileUtils.mv(File.join(dir, "test/property_addition_test.rb"), File.join(dir, "test/renamed_property_test.rb"))
+      commit(dir, "rename property file")
+      run_guard(dir)
+    end
+    assert_flagged result, /property_addition_test|rename|property/
+  end
+
+  def test_guard_fixture_does_not_hide_property_deletion
+    result = with_repo do |dir|
+      write(dir, "test/oracle_guard_test.rb", <<~'RUBY')
+        FIXTURE = <<~FIXTURE
+          def test_exhaustive_small_domain_agrees_with_executed_ruby
+            (-3..3).each { |x| x }
+          end
+        FIXTURE
+      RUBY
+      write(dir, "test/adversarial_test.rb", "class AdversarialTest\n  def test_other\n    true\n  end\nend\n")
+      commit(dir, "delete real property test")
+      run_guard(dir)
+    end
+    assert_flagged result, /exhaustive/
+  end
+
+  def test_changed_guard_script_fails
+    assert_flagged guard_change("script/oracle_guard.rb", "exit 0\n"), /oracle_guard\.rb|guard script/
+  end
+
+  def test_changed_guard_workflow_fails
+    assert_flagged guard_change(".github/workflows/oracle-guard.yml", "name: oracle-guard\n# changed\n"), /oracle-guard\.yml|workflow/
+  end
+
+  def test_changed_ci_workflow_fails
+    assert_flagged guard_change(".github/workflows/ci.yml", "name: CI\n# changed\n"), /ci\.yml|workflow/
   end
 
   def test_removed_verification_limit_line_fails
-    reduced = BASE_FILES.fetch("docs/verification.md").sub("The verifier does not prove general Ruby.\n", "")
-    result = guard_change("docs/verification.md", reduced)
-    refute result[:status], result[:output]
-    assert_match(/docs\/verification\.md/, result[:output])
-    assert_match(/does not prove general Ruby/, result[:output])
+    source = BASE_FILES.fetch("docs/verification.md").sub("The verifier does not prove general Ruby.\n", "")
+    assert_flagged guard_change("docs/verification.md", source), /docs\/verification\.md/
   end
 
   def test_unchanged_tree_passes
     result = with_repo { |dir| run_guard(dir) }
     assert result[:status], result[:output]
+    assert_match(/oracle-guard head: [0-9a-f]{40}/, result[:output])
   end
 
   private
+
+  def assert_deactivated(source)
+    assert_flagged guard_change("examples/counts.rb", source), /requires|contract|train/
+  end
+
+  def assert_flagged(result, pattern)
+    refute result[:status], result[:output]
+    assert_match(pattern, result[:output])
+    assert_match(/oracle-guard-override/, result[:output])
+  end
 
   def guard_change(path, contents, labels: [])
     with_repo(labels: labels) do |dir|
@@ -177,11 +329,9 @@ class OracleGuardTest < Minitest::Test
       "ORACLE_GUARD_BASE" => "main",
       "ORACLE_GUARD_HEAD" => "HEAD"
     }
-    if @labels
-      event = File.join(dir, "event.json")
-      File.write(event, JSON.generate("pull_request" => { "labels" => @labels.map { |name| { "name" => name } } }))
-      env["GITHUB_EVENT_PATH"] = event
-    end
+    event = File.join(dir, "event.json")
+    File.write(event, JSON.generate("pull_request" => { "labels" => Array(@labels).map { |name| { "name" => name } } }))
+    env["GITHUB_EVENT_PATH"] = event
     output, status = Open3.capture2e(env, RbConfig.ruby, SCRIPT, chdir: dir)
     { status: status.success?, output: output }
   end

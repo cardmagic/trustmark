@@ -1,21 +1,31 @@
 # frozen_string_literal: true
 
 # Compare merge-base..HEAD and fail when a pull request removes or weakens
-# Trustmark's correctness oracles. Stdlib and git only.
+# Trustmark's correctness oracles. Stdlib, Ripper, and git only.
 
 require "json"
 require "open3"
+require "ripper"
 require "set"
 
 module OracleGuard
   OVERRIDE_LABEL = "oracle-guard-override"
-  CONTRACT_ROOTS = %w[lib/ examples/ test/].freeze
-  WEAKER_RESULTS = %w[unsupported unknown vacuous counterexample].freeze
+  CONTRACT_ROOTS = %w[lib examples test].freeze
+  GUARD_FILES = [
+    "script/oracle_guard.rb",
+    ".github/workflows/oracle-guard.yml",
+    ".github/workflows/ci.yml"
+  ].freeze
+  EXCLUDED_TEST_PATHS = [
+    %r{\Atest/oracle_guard_test\.rb\z},
+    %r{\Atest/fixtures/oracle_guard/}
+  ].freeze
   ADR_PATTERNS = [
     %r{\Adocs/adr/},
     %r{\Adocs/decisions/},
     %r{\Adocs/.*adr.*\.md\z}i
   ].freeze
+  CLAUSE_NAMES = %w[inputs returns requires ensures pure].freeze
 
   Finding = Struct.new(:kind, :detail, keyword_init: true)
 
@@ -26,6 +36,8 @@ module OracleGuard
       head_rev = head || ENV["ORACLE_GUARD_HEAD"] || "HEAD"
       base_rev = resolve_base(base)
       merge_base = git!("merge-base", base_rev, head_rev).strip
+      head_sha = git!("rev-parse", head_rev).strip
+      puts "oracle-guard head: #{head_sha}"
       findings = compare(merge_base, head_rev)
       labels = labels.nil? ? event_labels : labels
       report(findings, labels)
@@ -51,7 +63,9 @@ module OracleGuard
 
   def compare(base_rev, head_rev)
     findings = []
+    findings.concat(guard_file_findings(base_rev, head_rev))
     findings.concat(contract_findings(base_rev, head_rev))
+    findings.concat(rakefile_findings(base_rev, head_rev))
     findings.concat(expect_findings(base_rev, head_rev))
     findings.concat(result_findings(base_rev, head_rev))
     findings.concat(property_findings(base_rev, head_rev))
@@ -59,51 +73,223 @@ module OracleGuard
     findings
   end
 
-  def contract_findings(base_rev, head_rev)
-    before = contract_clauses(base_rev)
-    after = contract_clauses(head_rev)
-    missing_counts(before, after).map do |text, count|
-      Finding.new(kind: "contract", detail: "removed or weakened contract clause (#{count}): #{text}")
+  def guard_file_findings(base_rev, head_rev)
+    return [] unless file_exists?(base_rev, "script/oracle_guard.rb")
+
+    GUARD_FILES.filter_map do |path|
+      next unless file_exists?(base_rev, path)
+      next if file_exists?(head_rev, path) && file_at(base_rev, path) == file_at(head_rev, path)
+
+      Finding.new(kind: "guard", detail: "changed guard file #{path}")
     end
   end
 
-  def contract_clauses(rev)
-    counts = Hash.new(0)
-    guarded_files(rev).each do |path|
-      next unless CONTRACT_ROOTS.any? { |root| path.start_with?(root) }
-      next unless path.end_with?(".rb")
+  def contract_findings(base_rev, head_rev)
+    before = contracts_at(base_rev)
+    after = contracts_at(head_rev)
+    findings = []
 
-      extract_clauses(file_at(rev, path)).each { |text| counts[text] += 1 }
+    before.each do |key, clauses|
+      current = after[key]
+      unless current
+        findings << Finding.new(kind: "contract", detail: "removed or moved contract #{format_key(key)}")
+        next
+      end
+
+      missing_counts(clauses, current).each do |clause, count|
+        findings << Finding.new(
+          kind: "contract",
+          detail: "removed or weakened #{clause} on #{format_key(key)} (#{count})"
+        )
+      end
+    end
+    findings
+  end
+
+  def contracts_at(rev)
+    contracts = {}
+    guarded_files(rev).each do |path|
+      next unless contract_path?(path)
+
+      source = file_at(rev, path)
+      sexp = Ripper.sexp(source)
+      unless sexp
+        contracts[["parse", path, "", false]] = { "parse error" => 1 }
+        next
+      end
+
+      area = path.split("/").first
+      collect_contracts(sexp, area, [], false, contracts)
+    end
+    contracts
+  end
+
+  def contract_path?(path)
+    return false unless path.end_with?(".rb")
+    return false if EXCLUDED_TEST_PATHS.any? { |pattern| path.match?(pattern) }
+
+    CONTRACT_ROOTS.include?(path.split("/").first)
+  end
+
+  def collect_contracts(node, area, owner, singleton, contracts)
+    return unless node.is_a?(Array)
+
+    case node[0]
+    when :program, :bodystmt
+      collect_contracts(node[1], area, owner, singleton, contracts)
+    when :class, :module
+      name = const_name(node[1])
+      collect_statement_list(body_statements(node[3] || node[2]), area, owner + [name], false, contracts)
+    when :sclass
+      collect_statement_list(body_statements(node[2]), area, owner, true, contracts)
+    when :method_add_block
+      if class_new_block?(node)
+        collect_statement_list(block_statements(node[2]), area, owner + ["anonymous"], singleton, contracts)
+      else
+        node.each { |child| collect_contracts(child, area, owner, singleton, contracts) }
+      end
+    when Array
+      node.each { |child| collect_contracts(child, area, owner, singleton, contracts) }
+    else
+      node.each { |child| collect_contracts(child, area, owner, singleton, contracts) if child.is_a?(Array) }
+    end
+  end
+
+  def collect_statement_list(statements, area, owner, singleton, contracts)
+    pending = nil
+    Array(statements).each do |statement|
+      if contract_statement?(statement)
+        pending = clause_counts(statement)
+        next
+      end
+
+      method = method_definition(statement, singleton)
+      if method && pending
+        key = contract_key(area, owner, method[:name], method[:singleton], pending)
+        contracts[key] = pending
+        pending = nil
+      end
+
+      collect_contracts(statement, area, owner, singleton, contracts)
+    end
+
+    return unless pending
+
+    key = contract_key(area, owner, "", singleton, pending)
+    contracts[key] = pending
+  end
+
+  def contract_key(area, owner, method, singleton, clauses)
+    owner_name = owner.join("::")
+    owner_name = "anonymous:#{clauses.keys.sort.join("|")}" if owner.last == "anonymous" || owner_name.empty?
+    [area, owner_name, method, singleton]
+  end
+
+  def contract_statement?(node)
+    call_name(node) == "contract" && block_node(node)
+  end
+
+  def clause_counts(contract_node)
+    counts = Hash.new(0)
+    block_statements(block_node(contract_node)).each do |statement|
+      name = call_name(statement)
+      next unless CLAUSE_NAMES.include?(name)
+
+      counts["#{name} #{normalize_sexp(statement)}"] += 1
     end
     counts
   end
 
-  def extract_clauses(source)
-    clauses = []
-    scan_source(source) do |index, _char|
-      next unless identifier_start?(source, index)
+  def method_definition(node, singleton)
+    return unless node.is_a?(Array)
 
-      keyword = source[index..][/\A(requires|ensures|pure)\b/]
-      next unless keyword
-      next if keyword == "pure" && pure_definition?(source, index)
-
-      if keyword == "pure"
-        clauses << "pure" unless source[index + 4] == "?"
-        next
-      end
-
-      opener = source[index + keyword.length..][/\A\s*(\{|\bdo\b)/, 1]
-      next unless opener
-
-      block = read_block(source, index + keyword.length)
-      clauses << normalize("#{keyword} #{block}") if block
+    case node[0]
+    when :def
+      { name: ident_name(node[1]), singleton: singleton }
+    when :defs
+      { name: ident_name(node[3]), singleton: true }
     end
-    clauses
   end
 
-  def pure_definition?(source, index)
-    prefix = source[0...index]
-    prefix.match?(/(?:\bdef\s+|[.@])\z/)
+  def rakefile_findings(base_rev, head_rev)
+    return [] unless file_exists?(base_rev, "Rakefile")
+
+    before = rakefile_wiring(base_rev)
+    after = file_exists?(head_rev, "Rakefile") ? rakefile_wiring(head_rev) : empty_wiring
+    findings = []
+
+    if before[:verify_self] && !after[:verify_self]
+      findings << Finding.new(kind: "rakefile", detail: "removed Rakefile verify_self task")
+    end
+    if before[:default_verify_self] && !after[:default_verify_self]
+      findings << Finding.new(kind: "rakefile", detail: "Rakefile default task no longer depends on verify_self")
+    end
+    missing_counts(before[:expects], after[:expects]).each do |name, count|
+      findings << Finding.new(kind: "rakefile", detail: "removed live Rakefile --expect entry (#{count}): #{name}")
+    end
+    findings
+  end
+
+  def rakefile_wiring(rev)
+    source = file_at(rev, "Rakefile")
+    sexp = Ripper.sexp(source)
+    return empty_wiring.merge(parse_error: true) unless sexp
+
+    expects = Hash.new(0)
+    verify_self = false
+    default_verify_self = false
+    walk_nodes(sexp) do |node|
+      task = task_node(node)
+      next unless task
+
+      args = command_args(task)
+      if verify_self_task?(args, node)
+        verify_self = true
+        live_expect_names(node).each { |name| expects[name] += 1 }
+      end
+      default_verify_self = true if default_depends_on_verify_self?(args)
+    end
+    { verify_self: verify_self, default_verify_self: default_verify_self, expects: expects }
+  end
+
+  def empty_wiring
+    { verify_self: false, default_verify_self: false, expects: Hash.new(0) }
+  end
+
+  def task_node(node)
+    return unless node.is_a?(Array)
+
+    call = node[0] == :method_add_block ? node[1] : node
+    return call if call.is_a?(Array) && call[0] == :command && ident_name(call[1]) == "task"
+  end
+
+  def verify_self_task?(args, node)
+    args.any? { |arg| symbol_name(arg) == "verify_self" } || normalize_sexp(node).include?("verify_self")
+  end
+
+  def default_depends_on_verify_self?(args)
+    args.any? do |arg|
+      next false unless arg.is_a?(Array) && arg[0] == :bare_assoc_hash
+
+      Array(arg[1]).any? do |assoc|
+        label = assoc[1]
+        label_name = label.is_a?(Array) ? label[1].to_s.delete_suffix(":") : ""
+        label_name == "default" && normalize_sexp(assoc[2]).include?("verify_self")
+      end
+    end
+  end
+
+  def live_expect_names(node)
+    names = []
+    strings = []
+    walk_nodes(node) do |child|
+      strings << string_content(child) if string_content(child)
+    end
+    strings.each_with_index do |text, index|
+      names << strings[index + 1] if text == "--expect" && strings[index + 1]
+      names << text.split.last if text.start_with?("--expect ")
+    end
+    names.compact
   end
 
   def expect_findings(base_rev, head_rev)
@@ -117,10 +303,15 @@ module OracleGuard
   def expect_entries(rev)
     counts = Hash.new(0)
     guarded_files(rev).each do |path|
+      next if path == "Rakefile"
       next unless oracle_source?(path)
 
-      file_at(rev, path).scan(/--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+#[A-Za-z0-9_]+)["']?/) do |name|
-        counts[name.first] += 1
+      file_at(rev, path).each_line do |line|
+        next if line.match?(/\A\s*#/)
+
+        line.scan(/--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+#[A-Za-z0-9_]+)["']?/) do |name|
+          counts[name.first] += 1
+        end
       end
     end
     counts
@@ -129,48 +320,20 @@ module OracleGuard
   def result_findings(base_rev, head_rev)
     before = proved_expectations(base_rev)
     after = proved_expectations(head_rev)
-    findings = missing_counts(before, after).map do |text, count|
+    missing_counts(before, after).map do |text, count|
       Finding.new(kind: "result", detail: "removed or weakened proved expectation (#{count}): #{text}")
     end
-
-    weaker_before = weaker_expectations(base_rev)
-    weaker_after = weaker_expectations(head_rev)
-    missing_counts(before, after).each_key do
-      WEAKER_RESULTS.each do |status|
-        gained = weaker_after[status].to_i - weaker_before[status].to_i
-        next unless gained.positive?
-
-        findings << Finding.new(
-          kind: "result",
-          detail: "proved expectation weakened to #{status.upcase}"
-        )
-      end
-    end
-    findings.uniq { |finding| finding.detail }
   end
 
   def proved_expectations(rev)
     counts = Hash.new(0)
     guarded_files(rev).each do |path|
-      next unless result_oracle?(path)
+      next unless path.end_with?("self_verification_test.rb")
 
       file_at(rev, path).each_line do |line|
         next unless line.match?(/:proved\b|\bPROVED\b/)
-        next if line.match?(/UNSUPPORTED|UNKNOWN|VACUOUS|COUNTEREXAMPLE/)
 
         counts[normalize(line)] += 1
-      end
-    end
-    counts
-  end
-
-  def weaker_expectations(rev)
-    counts = Hash.new(0)
-    guarded_files(rev).each do |path|
-      next unless result_oracle?(path)
-
-      file_at(rev, path).scan(/:(unsupported|unknown|vacuous|counterexample)\b|\b(UNSUPPORTED|UNKNOWN|VACUOUS|COUNTEREXAMPLE)\b/) do |symbol, constant|
-        counts[(symbol || constant).downcase] += 1
       end
     end
     counts
@@ -181,20 +344,23 @@ module OracleGuard
     after = property_methods(head_rev)
     findings = []
 
-    before.each do |name, info|
-      current = after[name]
+    before.each do |key, info|
+      current = after[key]
       unless current
-        findings << Finding.new(kind: "property", detail: "removed property test #{name} from #{info[:path]}")
+        findings << Finding.new(kind: "property", detail: "removed, renamed, or skipped property test #{key.join(" ")}")
         next
       end
-
+      if current[:skipped]
+        findings << Finding.new(kind: "property", detail: "skipped property test #{key.join(" ")}")
+        next
+      end
+      if current[:body] != info[:body]
+        findings << Finding.new(kind: "property", detail: "changed property test body #{key.join(" ")}")
+      end
       info[:samples].each do |sample, count|
         next if current[:samples][sample].to_i >= count
 
-        findings << Finding.new(
-          kind: "property",
-          detail: "reduced sample count in property test #{name}: #{sample}"
-        )
+        findings << Finding.new(kind: "property", detail: "reduced sample count in property test #{key.join(" ")}: #{sample}")
       end
     end
     findings
@@ -204,58 +370,60 @@ module OracleGuard
     methods = {}
     guarded_files(rev).each do |path|
       next unless path.start_with?("test/") && path.end_with?(".rb")
+      next if EXCLUDED_TEST_PATHS.any? { |pattern| path.match?(pattern) }
 
-      source = file_at(rev, path)
-      source.scan(/^\s*def (test_\w+)/) do |name|
-        method_name = name.first
-        next unless property_test?(path, method_name)
+      sexp = Ripper.sexp(file_at(rev, path))
+      next unless sexp
 
-        body = method_body(source, method_name)
-        methods[method_name] = { path: path, samples: sample_counts(body) }
-      end
+      collect_property_methods(sexp, path, [], methods)
     end
     methods
+  end
+
+  def collect_property_methods(node, path, owner, methods)
+    return unless node.is_a?(Array)
+
+    case node[0]
+    when :class, :module
+      name = const_name(node[1])
+      collect_property_methods(node[3] || node[2], path, owner + [name], methods)
+    when :def
+      method_name = ident_name(node[1])
+      if property_test?(path, method_name)
+        body = normalize_sexp(node[3])
+        methods[[path, owner.join("::"), method_name]] = {
+          body: body,
+          samples: sample_counts(body),
+          skipped: body.match?(/\bskip\b/)
+        }
+      end
+    else
+      node.each { |child| collect_property_methods(child, path, owner, methods) if child.is_a?(Array) }
+    end
   end
 
   def property_test?(path, method_name)
     path.match?(/property/i) || method_name.match?(/property|exhaustive/)
   end
 
-  def method_body(source, method_name)
-    start = source.index(/^\s*def #{Regexp.escape(method_name)}\b/)
-    return "" unless start
-
-    rest = source[start..]
-    following = rest.index(/^\s*def test_/, 1)
-    following ? rest[0...following] : rest
-  end
-
   def sample_counts(body)
     counts = Hash.new(0)
+    body.scan(/@int", "([0-9_]+)"/).flatten.each { |literal| counts[literal.delete("_")] += 1 }
     body.scan(/(\d+)\.times/) { |count| counts["#{count.first}.times"] += 1 }
-    body.scan(/\((-?\d+)\.\.(-?\d+)\)/) do |low, high|
-      span = high.to_i - low.to_i + 1
-      counts["range #{low}..#{high} (#{span} samples)"] += 1
-    end
     counts
   end
 
   def document_findings(base_rev, head_rev)
-    paths = guarded_documents(base_rev)
-    findings = []
-    paths.each do |path|
+    guarded_documents(base_rev).flat_map do |path|
       before = document_lines(base_rev, path)
-      if !file_exists?(head_rev, path)
-        findings << Finding.new(kind: "document", detail: "deleted guarded document #{path}")
-        next
+      unless file_exists?(head_rev, path)
+        next [Finding.new(kind: "document", detail: "deleted guarded document #{path}")]
       end
 
-      after = document_lines(head_rev, path)
-      missing_counts(before, after).each do |line, count|
-        findings << Finding.new(kind: "document", detail: "removed line from #{path} (#{count}): #{line}")
+      missing_counts(before, document_lines(head_rev, path)).map do |line, count|
+        Finding.new(kind: "document", detail: "removed line from #{path} (#{count}): #{line}")
       end
     end
-    findings
   end
 
   def guarded_documents(rev)
@@ -310,6 +478,133 @@ module OracleGuard
     []
   end
 
+  def format_key(key)
+    area, owner, method, singleton = key
+    "#{area} #{owner}#{singleton ? "." : "#"}#{method}"
+  end
+
+  def body_statements(node)
+    return [] unless node.is_a?(Array)
+    return Array(node[1]) if node[0] == :bodystmt
+
+    node
+  end
+
+  def block_node(node)
+    return unless node.is_a?(Array) && node[0] == :method_add_block
+
+    node[2]
+  end
+
+  def block_statements(block)
+    return [] unless block.is_a?(Array)
+
+    case block[0]
+    when :do_block
+      body_statements(block[2])
+    when :brace_block
+      Array(block[2])
+    else
+      []
+    end
+  end
+
+  def class_new_block?(node)
+    call = node[1]
+    return false unless call.is_a?(Array) && call[0] == :call
+
+    receiver = call[1]
+    receiver.is_a?(Array) && receiver[0] == :var_ref && ident_name(receiver[1]) == "Class" && ident_name(call[3]) == "new" ||
+      receiver.is_a?(Array) && receiver[0] == :var_ref && ident_name(receiver[1]) == "Module" && ident_name(call[3]) == "new"
+  end
+
+  def call_name(node)
+    return unless node.is_a?(Array)
+
+    case node[0]
+    when :method_add_block
+      call_name(node[1])
+    when :method_add_arg
+      call_name(node[1])
+    when :command, :command_call, :fcall, :vcall
+      ident_name(node[1])
+    when :vcall
+      ident_name(node[1])
+    end
+  end
+
+  def command_args(node)
+    args = node[2]
+    return [] unless args.is_a?(Array) && args[0] == :args_add_block
+
+    Array(args[1])
+  end
+
+  def const_name(node)
+    return node unless node.is_a?(Array)
+
+    case node[0]
+    when :const_ref, :top_const_ref, :var_ref
+      ident_name(node[1])
+    when :const_path_ref
+      "#{const_name(node[1])}::#{ident_name(node[2])}"
+    else
+      normalize_sexp(node)
+    end
+  end
+
+  def ident_name(node)
+    node.is_a?(Array) ? node[1].to_s : node.to_s
+  end
+
+  def symbol_name(node)
+    return unless node.is_a?(Array)
+
+    if node[0] == :symbol_literal
+      ident_name(node[1][1])
+    elsif node[0] == :symbol
+      ident_name(node[1])
+    end
+  end
+
+  def string_content(node)
+    return unless node.is_a?(Array) && node[0] == :string_literal
+
+    content = node[1]
+    return unless content.is_a?(Array) && content[0] == :string_content
+
+    parts = content[1..].select { |part| part.is_a?(Array) && part[0] == :@tstring_content }
+    parts.map { |part| part[1] }.join
+  end
+
+  def normalize_sexp(node)
+    case node
+    when Array
+      if node[0].is_a?(Symbol) && node[0].to_s.start_with?("@")
+        [node[0], node[1]].inspect
+      else
+        node.map { |child| normalize_sexp(child) }.inspect
+      end
+    else
+      node.inspect
+    end
+  end
+
+  def walk_nodes(node, &block)
+    yield node
+    return unless node.is_a?(Array)
+
+    node.each { |child| walk_nodes(child, &block) if child.is_a?(Array) }
+  end
+
+  def normalize(text)
+    text.gsub(/\s+/, " ").strip
+  end
+
+  def oracle_source?(path)
+    path.start_with?(".github/", "script/", "test/", "exe/", "lib/")
+  end
+
   def guarded_files(rev)
     git!("ls-tree", "-r", "--name-only", rev).split("\n")
   end
@@ -320,123 +615,6 @@ module OracleGuard
 
   def file_exists?(rev, path)
     git_ok?("cat-file", "-e", "#{rev}:#{path}")
-  end
-
-  def oracle_source?(path)
-    path == "Rakefile" || path.start_with?(".github/", "script/", "test/", "exe/", "lib/")
-  end
-
-  def result_oracle?(path)
-    path == "Rakefile" || path.start_with?(".github/", "script/") || path.end_with?("self_verification_test.rb")
-  end
-
-  def normalize(text)
-    text.gsub(/\s+/, " ").strip
-  end
-
-  def identifier_start?(source, index)
-    return true if index.zero?
-
-    source[index - 1] !~ /[A-Za-z0-9_]/
-  end
-
-  def scan_source(source)
-    index = 0
-    while index < source.length
-      if source[index] == "#"
-        index = source.index("\n", index) || source.length
-        next
-      end
-      yield index, source[index]
-      index += 1
-    end
-  end
-
-  def skip_string(source, index)
-    quote = source[index]
-    index += 1
-    while index < source.length
-      if source[index] == "\\"
-        index += 2
-        next
-      end
-      return index + 1 if source[index] == quote
-
-      index += 1
-    end
-    index
-  end
-
-  def read_block(source, index)
-    index += 1 while index < source.length && source[index] =~ /\s/
-    if source[index] == "{"
-      read_braced(source, index)
-    elsif source[index, 2] == "do" && source[index + 2] !~ /[A-Za-z0-9_]/
-      read_do_block(source, index)
-    end
-  end
-
-  def read_braced(source, index)
-    depth = 0
-    start = index
-    while index < source.length
-      char = source[index]
-      if char == "#"
-        index = source.index("\n", index) || source.length
-        next
-      end
-      if char == "'" || char == "\""
-        index = skip_string(source, index)
-        next
-      end
-      depth += 1 if char == "{"
-      depth -= 1 if char == "}"
-      index += 1
-      return source[start...index] if depth.zero?
-    end
-    nil
-  end
-
-  def read_do_block(source, index)
-    start = index
-    depth = 0
-    scan_keywords(source, index) do |keyword, at|
-      case keyword
-      when "do", "def", "class", "module", "begin", "case", "while", "until", "for"
-        depth += 1
-      when "if", "unless"
-        depth += 1 if block_keyword?(source, at)
-      when "end"
-        depth -= 1
-        return source[start..at + 2] if depth.zero?
-      end
-    end
-    nil
-  end
-
-  def block_keyword?(source, index)
-    line_start = source.rindex("\n", index) || -1
-    source[(line_start + 1)...index].strip.empty? || source[0...index].match?(/(?:;|\b(?:do|then))\s*\z/)
-  end
-
-  def scan_keywords(source, index)
-    while index < source.length
-      char = source[index]
-      if char == "#"
-        index = source.index("\n", index) || source.length
-        next
-      end
-      if char == "'" || char == "\""
-        index = skip_string(source, index)
-        next
-      end
-      if identifier_start?(source, index) && (keyword = source[index..][/\A(do|def|class|module|begin|case|if|unless|while|until|for|end)\b/])
-        yield keyword, index
-        index += keyword.length
-        next
-      end
-      index += 1
-    end
   end
 
   def git!(*args)
