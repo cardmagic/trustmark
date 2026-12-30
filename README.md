@@ -236,6 +236,9 @@ end
 `runtime_only` contracts and `invariant` blocks are skipped by
 `trustmark verify` (so proved `pure` methods in the same file remain verifiable
 with `--expect`) and are not evaluated at all when the scope is disabled.
+Declare `invariant` blocks before aliasing contracted methods so aliases
+include the invariant check; module `invariant` blocks apply to instance
+methods rather than `module_function` singleton copies.
 
 ## Sorbet
 

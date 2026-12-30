@@ -504,26 +504,57 @@ module Trustmark
     end
 
     def run_stateful_contract(receiver, owner, name, args, definition, parameters = nil)
-      return yield unless definition.guard_passes?(receiver, args, parameters)
-
-      if parameters
-        definition.check_before_shaped(receiver, name, args, parameters)
-      else
-        definition.check_before(receiver, name, args)
+      active = (Thread.current[:__trustmark_active] ||= {}.compare_by_identity)
+      entry = active[receiver]
+      outermost = entry.nil?
+      entry = (active[receiver] = [0, []]) if outermost
+      entry[0] += 1
+      ready = false
+      before = nil
+      begin
+        if definition.guard_passes?(receiver, args, parameters)
+          run_before_hooks(receiver, name, args, definition, parameters)
+          before = definition.capture_snapshot(receiver, args, parameters)
+          ready = true
+        end
+      ensure
+        decrement_active(active, receiver, entry) unless ready
       end
-      before = definition.capture_snapshot(receiver, args, parameters)
-      active = (Fiber[:__trustmark_active] ||= {})
-      key = receiver.object_id
-      depth = active[key] || 0
-      active[key] = depth + 1
+      return yield unless ready
+
       begin
         result = yield
         definition.check_after_stateful(receiver, name, args, result, before, parameters)
-        check_invariants(receiver, owner, name) if depth.zero?
+        record_invariant_owner(entry[1], owner, name)
+        check_recorded_invariants(receiver, entry[1]) if outermost
         result
       ensure
-        depth.zero? ? active.delete(key) : (active[key] = depth)
+        decrement_active(active, receiver, entry)
       end
+    end
+
+    def run_before_hooks(receiver, name, args, definition, parameters)
+      return definition.check_before_shaped(receiver, name, args, parameters) if parameters
+
+      definition.check_before(receiver, name, args)
+    end
+
+    def record_invariant_owner(recorded, owner, name)
+      return unless owner_has_invariants?(owner)
+
+      existing = recorded.find { |entry_owner, _| entry_owner.equal?(owner) }
+      return existing[1] = name if existing
+
+      recorded << [owner, name]
+    end
+
+    def check_recorded_invariants(receiver, recorded)
+      recorded.dup.each { |entry_owner, method_name| check_invariants(receiver, entry_owner, method_name) }
+    end
+
+    def decrement_active(active, receiver, entry)
+      entry[0] -= 1
+      active.delete(receiver) if entry[0].zero?
     end
 
     def build_validator(owner, name, state)
@@ -1044,7 +1075,8 @@ module Trustmark
       :module_function_entry?, :remember_module_function, :module_function_signature,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
       :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper,
-      :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants, :rewrap_for_invariants, :run_stateful_contract, :invoke_stale
+      :owner_has_invariants?, :stateful_wrapper_needed?, :check_invariants, :rewrap_for_invariants, :run_stateful_contract, :invoke_stale,
+      :run_before_hooks, :record_invariant_owner, :check_recorded_invariants, :decrement_active
     )
   end
 end

@@ -240,7 +240,7 @@ module Trustmark
           elsif invariant_declaration?(node)
             report_nested(node.block, scope, results)
           elsif runtime_only_contract_node?(node)
-            report_nested(node.block, scope, results)
+            verify_runtime_only_contract_node(nodes, index, node, scope, results)
           elsif contract_declaration?(node)
             verify_contract_node(nodes, index, node, scope, enabled, results, definitions)
           else
@@ -256,13 +256,24 @@ module Trustmark
       def walk_singleton_class(statements, scope, results)
         return report_nested(statements, scope, results) unless statements.nil? || statements.is_a?(Prism::StatementsNode)
 
-        (statements&.body || []).each do |node|
-          if invariant_declaration?(node) || runtime_only_contract_node?(node)
+        nodes = statements&.body || []
+        nodes.each_with_index do |node, index|
+          if invariant_declaration?(node)
             report_nested(node.block, scope, results)
+          elsif runtime_only_contract_node?(node)
+            verify_runtime_only_contract_node(nodes, index, node, scope, results)
           else
             report_nested(node, scope, results)
           end
         end
+      end
+
+      def verify_runtime_only_contract_node(nodes, index, node, scope, results)
+        method = nodes[contracted_method_index(nodes, index)]
+        unless method.is_a?(Prism::DefNode)
+          results << Result.new(scope.join("::"), node.location.start_line, :unsupported, "contract must immediately precede a method")
+        end
+        report_nested(node.block, scope, results)
       end
 
       def runtime_only_contract_node?(node)

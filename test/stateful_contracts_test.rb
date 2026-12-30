@@ -554,6 +554,287 @@ class StatefulContractsTest < Minitest::Test
         def f(before:) = before
       end
     end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract do
+          runtime_only
+          snapshot { :snap }
+          ensures { |x, before:, result:| x == before && result == before }
+        end
+        def f(x, before:) = before
+      end
+    end
+  end
+
+  def test_invariants_remain_active_across_threads_fibers_and_abandoned_enumerators
+    klass = Class.new do
+      extend Trustmark
+
+      invariant do
+        check { @value >= 0 }
+      end
+
+      def initialize
+        @value = 0
+      end
+
+      contract do
+        runtime_only
+        ensures { |_delta, _result| true }
+      end
+      def set(value)
+        @value = value
+      end
+
+      contract do
+        runtime_only
+        ensures { |_result| true }
+      end
+      def stream
+        return enum_for(:stream) unless block_given?
+
+        yield @value
+        yield @value + 1
+      end
+    end
+
+    # Prime main thread fiber storage before spawning threads
+    primed = klass.new
+    primed.set(1)
+
+    objects = Array.new(20) { klass.new }
+    threads = Array.new(8) do
+      Thread.new do
+        50.times do |i|
+          objects[i % objects.length].set(i)
+        end
+      end
+    end
+    threads.each(&:join)
+
+    objects.each do |obj|
+      assert_raises(Trustmark::InvariantError) { obj.set(-1) }
+    end
+
+    # Interleaved fibers and abandoned Enumerator#next must not disable invariants
+    target = klass.new
+    enum = target.stream
+    assert_equal 0, enum.next
+    assert_raises(Trustmark::InvariantError) { target.set(-1) }
+
+    paused = klass.new
+    f1 = Fiber.new do
+      paused.set(1)
+      Fiber.yield :mid
+      paused.set(2)
+    end
+    assert_equal :mid, f1.resume
+    assert_raises(Trustmark::InvariantError) { paused.set(-1) }
+  end
+
+  def test_subclass_call_still_enforces_parent_invariant
+    parent = Class.new do
+      extend Trustmark
+
+      invariant do
+        check { @v >= 0 }
+      end
+
+      def initialize
+        @v = 0
+      end
+
+      contract do
+        runtime_only
+        ensures { |_x, _r| true }
+      end
+      def set(x)
+        @v = x
+      end
+    end
+
+    child_without_invariant = Class.new(parent) do
+      extend Trustmark
+
+      contract do
+        runtime_only
+        snapshot { @v }
+        ensures { |_x, _r, _b| true }
+      end
+      def set(x)
+        super
+      end
+    end
+
+    child_with_invariant = Class.new(parent) do
+      extend Trustmark
+
+      invariant do
+        check { @v < 100 }
+      end
+
+      contract do
+        runtime_only
+        snapshot { @v }
+        ensures { |_x, _r, _b| true }
+      end
+      def set(x)
+        super
+      end
+    end
+
+    assert_raises(Trustmark::InvariantError) { child_without_invariant.new.set(-1) }
+    assert_raises(Trustmark::InvariantError) { child_with_invariant.new.set(-1) }
+    assert_raises(Trustmark::InvariantError) { child_with_invariant.new.set(100) }
+    assert_equal 5, child_with_invariant.new.set(5)
+  end
+
+  def test_contracted_reader_inside_guard_requires_or_snapshot_does_not_fire_invariant_prematurely
+    klass = Class.new do
+      extend Trustmark
+
+      invariant do
+        check { @v >= 0 }
+      end
+
+      def initialize(v)
+        @v = v
+      end
+
+      contract do
+        runtime_only
+        ensures { |_r| true }
+      end
+      def v
+        @v
+      end
+
+      contract do
+        runtime_only
+        guard { v < 0 }
+        requires { v < 0 }
+        snapshot { v }
+        ensures { |result, before| before < 0 && result == 0 }
+      end
+      def repair
+        @v = 0
+      end
+
+      contract do
+        runtime_only
+        guard { v > 0 }
+        ensures { |_r| true }
+      end
+      def guarded_noop
+        :skipped
+      end
+    end
+
+    broken = klass.new(-5)
+    assert_equal :skipped, broken.guarded_noop
+    assert_equal 0, broken.repair
+    assert_equal 0, broken.v
+  end
+
+  def test_stateful_contracts_support_basic_object_and_overridden_object_id
+    basic = Class.new(BasicObject) do
+      extend ::Trustmark
+
+      invariant do
+        check { @v >= 0 }
+      end
+
+      def initialize
+        @v = 0
+      end
+
+      contract do
+        runtime_only
+        snapshot { @v }
+        ensures { |delta, result, before| result == before + delta }
+      end
+      def add(delta)
+        @v += delta
+      end
+    end
+
+    obj = basic.new
+    assert_equal 3, obj.add(3)
+    assert_raises(Trustmark::InvariantError) { obj.add(-10) }
+
+    object_id_calls = 0
+    custom_id = Class.new do
+      extend Trustmark
+
+      invariant do
+        check { @v >= 0 }
+      end
+
+      def initialize
+        @v = 0
+      end
+
+      old_verbose = $VERBOSE
+      $VERBOSE = nil
+      begin
+        define_method(:object_id) do
+          object_id_calls += 1
+          42
+        end
+      ensure
+        $VERBOSE = old_verbose
+      end
+
+      contract do
+        runtime_only
+        snapshot { @v }
+        ensures { |delta, result, before| result == before + delta }
+      end
+      def add(delta)
+        @v += delta
+      end
+    end
+
+    custom = custom_id.new
+    assert_equal 5, custom.add(5)
+    assert_equal 0, object_id_calls
+    assert_raises(Trustmark::InvariantError) { custom.add(-10) }
+    assert_equal 0, object_id_calls
+  end
+
+  def test_verifier_rejects_dangling_runtime_only_contracts
+    source = <<~RUBY
+      class Dangling
+        extend Trustmark
+
+        contract do
+          runtime_only
+        end
+
+        contract do
+          inputs x: Integer
+          returns Integer
+          ensures { |x, result| result == x }
+          pure
+        end
+        def id(x)
+          x
+        end
+
+        class << self
+          contract do
+            runtime_only
+          end
+        end
+      end
+    RUBY
+
+    results = Trustmark::Verifier::Check.new.source(source)
+    unsupported = results.select { |r| r.status == :unsupported }
+    assert_equal 2, unsupported.length
+    assert unsupported.all? { |r| r.detail.include?("must immediately precede a method") }
   end
 
   def test_late_invariant_skips_removed_methods_and_does_not_double_wrap_prepended_methods
