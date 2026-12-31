@@ -939,8 +939,11 @@ class CliGuardTest < Minitest::Test
              "bundle exec trustmark guard --base \#{ref}"
           sh "\#{ci ? "bundle exec trustmark guard" : "true"}"
           sh "trustmark verify --expect \#{owner}#train --expect B#c x.rb"
-          sh "trustmark verify --expect \#{ns}::Foo#bar x.rb"
+          sh "trustmark verify --expect \#{ns}::Foo#bar --expect \#{a}\#{b}::Bar#baz x.rb"
           sh "cd pkg\#{n}#x && bundle exec trustmark guard"
+          ruby "-e", "system('trustmark guard\#{flags}')"
+          ruby "-e", "system('\#{bundle}trustmark guard')"
+          ruby "-e", "system('trustmark verify --mutate\#{flags} --expect \#{ns}::Baz#qux x.rb')"
         end
       RUBY
       write(dir, "lib/ensure_contract.rb", <<~RUBY)
@@ -973,13 +976,26 @@ class CliGuardTest < Minitest::Test
         ['sh "#{ci ? "bundle exec trustmark guard" : "true"}"', 'sh "true"'],
         ['--expect B#c ', ''],
         ['--expect #{ns}::Foo#bar ', ''],
-        ['sh "cd pkg#{n}#x && bundle exec trustmark guard"', 'sh "true"']
+        ['--expect #{a}#{b}::Bar#baz ', ''],
+        ['sh "cd pkg#{n}#x && bundle exec trustmark guard"', 'sh "true"'],
+        ['ruby "-e", "system(\'trustmark guard#{flags}\')"', 'sh "true"'],
+        ['ruby "-e", "system(\'#{bundle}trustmark guard\')"', 'sh "true"'],
+        ['--mutate#{flags} ', '']
       ].each do |snippet, replacement|
         write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub(snippet, replacement))
         commit(dir, "remove #{snippet}")
         assert_equal 1, run_cli_guard(dir)[:code]
         git(dir, "reset", "--hard", "main")
       end
+
+      # Adding a new interpolation before an unchanged ruby -e --expect must NOT false-positive
+      write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub(
+        'ruby "-e", "system(\'trustmark verify --mutate#{flags} --expect #{ns}::Baz#qux x.rb\')"',
+        'ruby "-e", "z = #{q}; system(\'trustmark verify --mutate#{flags} --expect #{ns}::Baz#qux x.rb\')"'
+      ))
+      commit(dir, "add interpolation before unchanged ruby -e expect")
+      assert_equal 0, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
 
       # Quoted YAML comment with unquoted date in file must FAIL
       write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(

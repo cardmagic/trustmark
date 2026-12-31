@@ -45,7 +45,7 @@ module Trustmark
     YAML_NON_COMMAND_KEYS = %w[name id description].freeze
     RUBY_EOF_BYTES = [0x00, 0x04, 0x1A].freeze
     IGNORED_AST_KEYS = %i[node_id location opening closing if_keyword then_keyword end_keyword].freeze
-    EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?(?:\x01\d+\x02)?([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|=~|!~|<=|>=|<<|>>|\*\*|\[\]=?|[-+!~]@|[+\-*\/%<>&|^~]))["']?/
+    EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?(?:\x01\d+\x02)*([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|=~|!~|<=|>=|<<|>>|\*\*|\[\]=?|[-+!~]@|[+\-*\/%<>&|^~]))["']?/
     GUARD_INVOCATION_PATTERN = /\btrustmark(?:["']\s*,\s*["']|\s+)guard\b/
 
     Finding = Data.define(:kind, :detail)
@@ -1092,7 +1092,7 @@ module Trustmark
     def sanitize_ruby_eval_arg(bytes, arg, text, embedded, fragments)
       code = text.start_with?("-e") ? text.delete_prefix("-e") : text
       stripped = strip_ruby_comments(code)
-      fragments << stripped
+      fragments << stripped.gsub(/__tm_interp_(\d+)__/, "\x01\\1\x02")
       append_surviving_embedded(stripped, embedded, fragments, :ruby)
       blank_string_node_spans(bytes, arg)
       false
