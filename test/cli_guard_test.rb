@@ -536,6 +536,187 @@ class CliGuardTest < Minitest::Test
     end
   end
 
+  def test_weak_duplicate_in_new_file_renamed_decoy_and_invariant_decoy_fail
+    with_repo do |dir|
+      # 1. Weak duplicate in a brand-new file reopens Counter with ensures { true }
+      write(dir, "lib/z_weak.rb", <<~RUBY)
+        class Counter
+          contract do
+            ensures { |count, amount, result| true }
+          end
+          def self.valid_sum?(count, amount) = count + amount
+        end
+      RUBY
+      commit(dir, "add weak duplicate contract in new file")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/weaker duplicate contract.*Counter\.valid_sum\?/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      # 2. Renamed file weakened + decoy file with original contract
+      FileUtils.mv(File.join(dir, "lib/counter.rb"), File.join(dir, "lib/counter_renamed.rb"))
+      write(dir, "lib/counter_renamed.rb", File.read(File.join(dir, "lib/counter_renamed.rb")).sub("result == count + amount", "true"))
+      write(dir, "lib/z_decoy.rb", BASE_FILES.fetch("lib/counter.rb"))
+      commit(dir, "rename weaken and add decoy")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/Counter\.valid_sum\?/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      # 3. Weakened invariant + decoy invariant in another file
+      write(dir, "lib/counter.rb", BASE_FILES.fetch("lib/counter.rb").sub("check { @total >= 0 }", "check { true }"))
+      write(dir, "lib/z_inv_decoy.rb", "class Counter\n  invariant do\n    check { @total >= 0 }\n  end\nend\n")
+      commit(dir, "weaken invariant with decoy")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/removed or weakened invariant/, res[:output])
+    end
+  end
+
+  def test_commented_yaml_and_shell_commands_and_unary_operators_are_caught
+    with_repo do |dir|
+      write(dir, ".github/workflows/ci.yml", <<~YAML)
+        name: CI
+        jobs:
+          verify:
+            steps:
+              - run: bundle exec trustmark verify --mutate --expect 'Counter#-@' lib/counter.rb
+              - run: bundle exec trustmark guard --base origin/main
+      YAML
+      write(dir, "script/check.sh", "bundle exec trustmark verify --expect 'Counter#+@' lib/counter.rb\n")
+      commit(dir, "add workflow and shell checks with unary operators")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      # Commenting out YAML line must fail
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub("- run: bundle exec trustmark guard", "# - run: bundle exec trustmark guard"))
+      commit(dir, "comment out yaml guard")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/removed trustmark guard invocation/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      # Commenting out --mutate in YAML must fail
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub("--mutate", "# --mutate"))
+      commit(dir, "comment out yaml mutate")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/removed --mutate/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      # Changing Counter#-@ to Counter#- must fail (unary operator not truncated)
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub("Counter#-@", "Counter#-"))
+      commit(dir, "change unary operator expect")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/Counter#-@/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      # Commenting out shell script --expect must fail
+      write(dir, "script/check.sh", "# bundle exec trustmark verify --expect 'Counter#+@' lib/counter.rb\n")
+      commit(dir, "comment out shell script")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/Counter#\+\\?@|Counter#\+/, res[:output])
+    end
+  end
+
+  def test_nul_byte_in_ruby_file_does_not_bypass_guard
+    with_repo do |dir|
+      File.binwrite(File.join(dir, "lib/sneaky.rb"), "Trustmark.disable! # \x00\n".b)
+      commit(dir, "add disable with nul comment")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/Trustmark\.disable!/, res[:output])
+      git(dir, "reset", "--hard", "main")
+
+      File.binwrite(File.join(dir, "test/sneaky_test.rb"), "exit 0 # \x00\nclass SneakyTest; end\n".b)
+      commit(dir, "add exit with nul comment")
+      res = run_cli_guard(dir)
+      assert_equal 1, res[:code], res[:output]
+      assert_match(/early exit/, res[:output])
+    end
+  end
+
+  def test_rspec_property_edge_cases_and_struct_blocks
+    with_repo do |dir|
+      write(dir, "spec/property_edges_spec.rb", <<~RUBY)
+        RSpec.describe "Group A" do
+          xit "preexisting skipped property" do
+            100.times { |n| n }
+          end
+
+          it do
+            200.times { |n| n }
+          end
+
+          it "shared label" do
+            500.times { |n| n }
+          end
+        end
+
+        RSpec.describe "Group B" do
+          it "shared label" do
+            500.times { |n| n }
+          end
+        end
+      RUBY
+      write(dir, "lib/structs.rb", <<~RUBY)
+        module M
+          A = Struct.new(:v) do
+            extend Trustmark
+            contract do
+              ensures { |r| r == 1 }
+            end
+            def call = 1
+          end
+        end
+      RUBY
+      commit(dir, "add rspec edge cases and struct block")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      # Pre-existing xit + shifting unlabeled `it` down + adding Struct B must all PASS
+      write(dir, "spec/property_edges_spec.rb", "# comment line\n" + File.read(File.join(dir, "spec/property_edges_spec.rb")))
+      write(dir, "lib/structs.rb", File.read(File.join(dir, "lib/structs.rb")).sub(
+        "\nend\n",
+        "\n  B = Struct.new(:w) do\n    extend Trustmark\n    contract do\n      ensures { |r| r == 2 }\n    end\n    def call = 2\n  end\nend\n"
+      ))
+      commit(dir, "safe shift and second struct")
+      res = run_cli_guard(dir)
+      assert_equal 0, res[:code], res[:output]
+      git(dir, "reset", "--hard", "main")
+
+      # Weakening first of two same-labeled examples must FAIL
+      write(dir, "spec/property_edges_spec.rb", File.read(File.join(dir, "spec/property_edges_spec.rb")).sub("500.times", "5.times"))
+      commit(dir, "weaken first shared-label example")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Adding skip: true must FAIL
+      write(dir, "spec/property_edges_spec.rb", File.read(File.join(dir, "spec/property_edges_spec.rb")).sub('it "shared label" do', 'it "shared label", skip: true do'))
+      commit(dir, "skip via keyword")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Changing RSpec.describe to RSpec.xdescribe must FAIL
+      write(dir, "spec/property_edges_spec.rb", File.read(File.join(dir, "spec/property_edges_spec.rb")).sub('RSpec.describe "Group B"', 'RSpec.xdescribe "Group B"'))
+      commit(dir, "skip via xdescribe")
+      assert_equal 1, run_cli_guard(dir)[:code]
+    end
+  end
+
+  def test_non_utf8_filename_does_not_crash_guard
+    with_repo do |dir|
+      # Commit a Latin-1 filename directly into git index (works even on macOS APFS)
+      blob_sha = git(dir, "hash-object", "-w", "--stdin", input: "class LatinPath; end\n").strip
+      git(dir, "update-index", "--add", "--cacheinfo", "100644,#{blob_sha},lib/caf\xe9_raw.rb".b)
+      git(dir, "commit", "-m", "add non-utf8 path")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      res = run_cli_guard(dir)
+      assert_equal 0, res[:code], res[:output]
+    end
+  end
+
   private
 
   def guard_change(path, contents, labels: [], extra_args: [])
@@ -587,8 +768,10 @@ class CliGuardTest < Minitest::Test
     git(dir, "commit", "-m", message)
   end
 
-  def git(dir, *args)
-    output, status = Open3.capture2e("git", *args, chdir: dir)
+  def git(dir, *args, input: nil)
+    opts = { chdir: dir }
+    opts[:stdin_data] = input unless input.nil?
+    output, status = Open3.capture2e("git", *args, **opts)
     raise output unless status.success?
 
     output
