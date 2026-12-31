@@ -19,7 +19,8 @@ Gem::Specification.new do |spec|
     lib/trustmark/verifier/internal_arithmetic.rb lib/trustmark/verifier/mutator.rb
     lib/trustmark/oracle_guard.rb
     exe/trustmark examples/counts.rb examples/best_label.rb examples/counterexample.rb
-    docs/prior-art.md docs/verification.md docs/cli-results.md README.md LICENSE CHANGELOG.md SECURITY.md
+    docs/prior-art.md docs/verification.md docs/cli-results.md docs/workflow.md
+    README.md LICENSE CHANGELOG.md SECURITY.md
   ]
   spec.bindir = "exe"
   spec.executables = ["trustmark"]

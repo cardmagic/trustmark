@@ -2,15 +2,23 @@
 
 ## Unreleased
 
+## 0.4.0 (2026-12-31)
+
+Applies to both `trustmark-runtime` and `trustmark`, which are released
+together. `trustmark` 0.4.0 requires `trustmark-runtime` 0.4.0.
+
 ### Both gems
 
 - Added `Trustmark::Boolean` (`true` or `false` via `===`) for typing Boolean
-  inputs and returns at runtime and in static verification.
+  inputs and returns at runtime and in static verification
+  ([#22](https://github.com/cardmagic/trustmark/pull/22)).
 - Named runtime scopes (`Trustmark.scope(:name)`) isolate a library's runtime
   checks from global `Trustmark.enable!` / `require "trustmark"`. Scopes are
   inert by default and toggled independently via `Trustmark.enable!(:name)`,
-  `Trustmark.disable!(:name)`, and `Trustmark.enabled?(:name)`.
-- Stateful runtime contract clauses inside `contract do ... end`:
+  `Trustmark.disable!(:name)`, and `Trustmark.enabled?(:name)`
+  ([#19](https://github.com/cardmagic/trustmark/pull/19)).
+- Stateful runtime contract clauses inside `contract do ... end`
+  ([#19](https://github.com/cardmagic/trustmark/pull/19)):
   - `guard { ... }` skips contract and invariant checks for a call when falsy
     (useful for legacy state or subclass-override guards).
   - `snapshot { ... }` captures before-state prior to invoking the method body
@@ -20,7 +28,13 @@
 - Class-level `invariant do ... end` declarations with `check { ... }` blocks
   and an optional `guard { ... }` block, raising `Trustmark::InvariantError` on
   violation after any contracted method on the owner returns normally. In
-  disabled mode, `invariant` is a no-op and evaluates nothing.
+  disabled mode, `invariant` is a no-op and evaluates nothing
+  ([#19](https://github.com/cardmagic/trustmark/pull/19)).
+- `extend Trustmark` and `extend Trustmark.scope(...)` now forward `included`,
+  `prepended`, and `extended` to `super`, so `ActiveSupport::Concern` block
+  hooks still run. Invariant lookup also sees later `include`, `prepend`, and
+  `extend` of modules that declare invariants
+  ([#20](https://github.com/cardmagic/trustmark/pull/20)).
 
 ### trustmark
 
@@ -30,15 +44,18 @@
   final-expression perturbations) and fail if `ensures` kills zero mutants,
   catching tautological or overly weak postconditions. Side-obligation-only
   counterexamples (`divisor > 0`, `clamp`, callee preconditions) and
-  inconclusive/timeout results do not count as postcondition kills.
+  inconclusive/timeout results do not count as postcondition kills
+  ([#23](https://github.com/cardmagic/trustmark/pull/23)).
 - Packaged the oracle guard as `Trustmark::OracleGuard`
   (`lib/trustmark/oracle_guard.rb`) and exposed `trustmark guard [--base REF]
   [--head REF] [--repo DIR] [--override-label LABEL]` so downstream repositories
   can guard contracts, `invariant` blocks, `--expect` proof inventories
   (`Owner#method` / `Owner.method`), `--mutate` flags, `trustmark guard`
-  invocations, property tests, and verification-limit documents in CI.
+  invocations, property tests, and verification-limit documents in CI
+  ([#23](https://github.com/cardmagic/trustmark/pull/23)).
 - Expanded the static verifier with `Trustmark::Boolean`, class methods,
-  literal defaults/keywords, and compositional same-file helper proofs:
+  literal defaults/keywords, and compositional same-file helper proofs
+  ([#22](https://github.com/cardmagic/trustmark/pull/22)):
   - `Trustmark::Boolean` inputs and returns mapped to SMT-LIB `Bool` (and
     checked for sort alignment with Sorbet `T::Boolean` when a `sig` is
     present). `TrueClass`, `FalseClass`, and `Boolean` redefinitions are
@@ -54,7 +71,8 @@
     proved callee precondition obligations; recursion, cycles, unproved
     helpers, and cross-kind/cross-block calls fail closed).
 - Expanded the static verifier's `QF_NIA` Integer expression subset while
-  preserving fail-closed soundness:
+  preserving fail-closed soundness
+  ([#21](https://github.com/cardmagic/trustmark/pull/21)):
   - Integer division (`/`) and modulo (`%`) with mandatory proved side
     obligations (`divisor > 0`) under accumulated branch and short-circuit path
     conditions, guaranteeing both absence of `ZeroDivisionError` and exact
@@ -75,7 +93,15 @@
   alongside `extend Trustmark`, ignores `invariant` blocks and `runtime_only`
   contracts in mixed source files so proved `pure` methods and stateful runtime
   contracts can live in the same file, and fails closed when a contract
-  declares both `pure` and `runtime_only`.
+  declares both `pure` and `runtime_only`
+  ([#19](https://github.com/cardmagic/trustmark/pull/19)).
+
+### Documentation and packaging
+
+- The `trustmark` gem now ships `docs/workflow.md`. The `trustmark-runtime`
+  gem now ships `docs/verification.md`, `docs/cli-results.md`,
+  `docs/prior-art.md`, and `docs/workflow.md`, so relative links in the
+  packaged README and security policy resolve inside each installed gem.
 
 ## 0.3.0 (2026-12-29)
 
