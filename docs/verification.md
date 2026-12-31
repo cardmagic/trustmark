@@ -246,4 +246,9 @@ permitted under the additive-clause rule; use `trustmark verify` to catch
 vacuous preconditions on proved methods and human review for runtime-only
 contracts. Property-test tracking recognizes Minitest `def` methods (in
 `*property*` files or named `*property*`/`*exhaustive*`) and RSpec
-`it`/`specify`/`example` blocks with matching file or example names.
+`it`/`specify`/`example` blocks with matching file or example names (it does
+not trace dynamic skip hooks such as `before { skip }`). Renaming or deleting a
+file that declares an `invariant` while simultaneously adding another
+`invariant` for the same owner in a second file fails closed to block
+decoy-file weakening; separate the rename or apply the override label when
+intentional.

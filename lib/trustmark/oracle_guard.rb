@@ -42,6 +42,7 @@ module Trustmark
     RSPEC_GROUP_NAMES = %i[describe context].freeze
     RSPEC_SKIPPED_GROUP_NAMES = %i[xdescribe xcontext].freeze
     SHELL_EXEC_NAMES = %i[sh system exec].freeze
+    YAML_NON_COMMAND_KEYS = %w[name id description].freeze
     RUBY_EOF_BYTES = [0x00, 0x04, 0x1A].freeze
     IGNORED_AST_KEYS = %i[node_id location opening closing if_keyword then_keyword end_keyword].freeze
     EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|=~|!~|<=|>=|<<|>>|\*\*|\[\]=?|[-+!~]@|[+\-*\/%<>&|^~]))["']?/
@@ -282,16 +283,18 @@ module Trustmark
         after_pool = after_all.dup
         moved = match_same_path_invariants(findings, key, before_list, after_pool, reverse_renames)
         match_moved_invariants(findings, key, moved, after_pool)
-        append_split_invariant_findings(findings, key, before_list, after_all)
+        append_split_invariant_findings(findings, key, before_list, after_all, reverse_renames)
       end
       findings
     end
 
-    def append_split_invariant_findings(findings, key, before_list, after_all)
+    def append_split_invariant_findings(findings, key, before_list, after_all, reverse_renames)
+      return unless after_all.length > before_list.length
+
       before_paths = before_list.map { |rec| rec[:path] }.uniq
       after_paths = after_all.map { |rec| rec[:path] }.uniq
-      return unless after_paths.length > before_paths.length
       return if before_paths.all? { |path| after_paths.include?(path) }
+      return if before_paths.map { |path| reverse_renames[path] || path }.uniq.sort == after_paths.sort
 
       after_all.each do |after_rec|
         preserved = before_list.any? { |before_rec| clauses_preserved?(before_rec[:clauses], after_rec[:clauses]) }
@@ -390,9 +393,9 @@ module Trustmark
         collect_statement_list(node.body, raw_path, shown_path, area, owner, singleton, records, source)
       when Prism::ClassNode, Prism::ModuleNode
         next_owner = owner + [constant_path_name(node.constant_path)]
-        collect_statement_list(body_statements(node.body), raw_path, shown_path, area, next_owner, false, records, source)
+        collect_body_declarations(node.body, raw_path, shown_path, area, next_owner, false, records, source)
       when Prism::SingletonClassNode
-        collect_statement_list(body_statements(node.body), raw_path, shown_path, area, owner, true, records, source)
+        collect_body_declarations(node.body, raw_path, shown_path, area, owner, true, records, source)
       when Prism::ConstantWriteNode
         collect_const_assigned_declarations(node.name.to_s, node.value, raw_path, shown_path, area, owner, singleton, records, source)
       when Prism::ConstantPathWriteNode
@@ -403,6 +406,27 @@ module Trustmark
         node.compact_child_nodes.each do |child|
           collect_node_declarations(child, raw_path, shown_path, area, owner, singleton, records, source)
         end
+      end
+    end
+
+    def collect_body_declarations(body_node, raw_path, shown_path, area, owner, singleton, records, source)
+      return unless body_node
+      return collect_begin_declarations(body_node, raw_path, shown_path, area, owner, singleton, records, source) if body_node.is_a?(Prism::BeginNode)
+
+      collect_statement_list(body_statements(body_node), raw_path, shown_path, area, owner, singleton, records, source)
+    end
+
+    def collect_begin_declarations(begin_node, raw_path, shown_path, area, owner, singleton, records, source)
+      collect_statement_list(body_statements(begin_node.statements), raw_path, shown_path, area, owner, singleton, records, source)
+      collect_rescue_chain(begin_node.rescue_clause, raw_path, shown_path, area, owner, singleton, records, source)
+      collect_statement_list(body_statements(begin_node.else_clause&.statements), raw_path, shown_path, area, owner, singleton, records, source)
+      collect_statement_list(body_statements(begin_node.ensure_clause&.statements), raw_path, shown_path, area, owner, singleton, records, source)
+    end
+
+    def collect_rescue_chain(rescue_node, raw_path, shown_path, area, owner, singleton, records, source)
+      while rescue_node
+        collect_statement_list(body_statements(rescue_node.statements), raw_path, shown_path, area, owner, singleton, records, source)
+        rescue_node = rescue_node.subsequent
       end
     end
 
@@ -421,7 +445,7 @@ module Trustmark
     end
 
     def collect_named_constructor_block(node, raw_path, shown_path, area, next_owner, records, source)
-      collect_statement_list(body_statements(node.block&.body), raw_path, shown_path, area, next_owner, false, records, source)
+      collect_body_declarations(node.block&.body, raw_path, shown_path, area, next_owner, false, records, source)
     end
 
     def collect_call_declarations(node, raw_path, shown_path, area, owner, singleton, records, source)
@@ -433,7 +457,7 @@ module Trustmark
     end
 
     def collect_anonymous_block(node, raw_path, shown_path, area, owner, singleton, records, source)
-      collect_statement_list(body_statements(node.block&.body), raw_path, shown_path, area, owner + ["anonymous"], singleton, records, source)
+      collect_body_declarations(node.block&.body, raw_path, shown_path, area, owner + ["anonymous"], singleton, records, source)
     end
 
     def collect_statement_list(statements, raw_path, shown_path, area, owner, singleton, records, source)
@@ -876,23 +900,64 @@ module Trustmark
     end
 
     def strip_yaml_comments(source)
-      parsed = YAML.safe_load(source, permitted_classes: [], aliases: true)
+      doc = YAML.parse(source)
+      return "" unless doc
+
       strings = []
-      collect_yaml_strings(parsed, strings)
+      collect_yaml_ast_strings(doc.root, {}, {}, strings)
       strings.map { |str| strip_hash_comments(str) }.join("\n")
     rescue Psych::Exception
-      strip_hash_comments(source)
+      ""
     end
 
-    def collect_yaml_strings(obj, strings)
-      case obj
-      when String
-        strings << obj
-      when Array
-        obj.each { |item| collect_yaml_strings(item, strings) }
-      when Hash
-        obj.each_value { |value| collect_yaml_strings(value, strings) }
+    def collect_yaml_ast_strings(node, anchors, visiting, strings)
+      return unless node
+
+      anchors[node.anchor] = node if node.respond_to?(:anchor) && node.anchor
+      case node
+      when Psych::Nodes::Scalar
+        strings << node.value.to_s
+      when Psych::Nodes::Sequence
+        node.children.each { |child| collect_yaml_ast_strings(child, anchors, visiting, strings) }
+      when Psych::Nodes::Mapping
+        collect_yaml_mapping(node, anchors, visiting, strings)
+      when Psych::Nodes::Alias
+        collect_yaml_alias(node, anchors, visiting, strings)
       end
+    end
+
+    def collect_yaml_alias(node, anchors, visiting, strings)
+      target = anchors[node.anchor]
+      return unless target && !visiting[node.anchor]
+
+      visiting[node.anchor] = true
+      collect_yaml_ast_strings(target, anchors, visiting, strings)
+      visiting.delete(node.anchor)
+    end
+
+    def collect_yaml_mapping(node, anchors, visiting, strings)
+      pairs = node.children.each_slice(2).to_a
+      return if disabled_yaml_mapping?(pairs)
+
+      pairs.each do |key_node, value_node|
+        next if skipped_yaml_key?(key_node)
+
+        collect_yaml_ast_strings(value_node, anchors, visiting, strings)
+      end
+    end
+
+    def disabled_yaml_mapping?(pairs)
+      pairs.any? do |key_node, value_node|
+        yaml_scalar_value(key_node) == "if" && yaml_scalar_value(value_node)&.strip&.downcase == "false"
+      end
+    end
+
+    def skipped_yaml_key?(key_node)
+      YAML_NON_COMMAND_KEYS.include?(yaml_scalar_value(key_node))
+    end
+
+    def yaml_scalar_value(node)
+      node.is_a?(Psych::Nodes::Scalar) ? node.value.to_s : nil
     end
 
     def strip_hash_comments(source)
@@ -967,6 +1032,7 @@ module Trustmark
       return process_shell_string_node(bytes, node, fragments) if shell_xstring_node?(node)
 
       process_shell_call_args(bytes, node, fragments) if shell_exec_call?(node)
+      process_ruby_eval_call_args(bytes, node, fragments) if ruby_eval_call?(node)
       node.compact_child_nodes.each { |child| extract_ruby_shell_fragments(bytes, child, fragments) }
     end
 
@@ -984,23 +1050,74 @@ module Trustmark
       node.receiver.nil? || top_const_receiver?(node.receiver, :Kernel)
     end
 
+    def ruby_eval_call?(node)
+      node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :ruby
+    end
+
     def process_shell_call_args(bytes, node, fragments)
       args = node.arguments&.arguments || []
       args.each do |arg|
-        process_shell_string_node(bytes, arg, fragments) if shell_string_node?(arg)
+        target = unwrap_shell_string_arg(arg)
+        process_shell_string_node(bytes, target, fragments) if target
       end
     end
 
+    def unwrap_shell_string_arg(node)
+      return node if shell_string_node?(node)
+      return unwrap_shell_string_arg(node.receiver) if node.is_a?(Prism::CallNode) && node.receiver
+
+      nil
+    end
+
+    def process_ruby_eval_call_args(bytes, node, fragments)
+      args = node.arguments&.arguments || []
+      after_dash_e = false
+      args.each do |arg|
+        after_dash_e = process_single_ruby_arg(bytes, arg, after_dash_e, fragments)
+      end
+    end
+
+    def process_single_ruby_arg(bytes, arg, after_dash_e, fragments)
+      return false unless arg.is_a?(Prism::StringNode)
+
+      text = decode_text(arg.unescaped)
+      return true if text == "-e"
+      return sanitize_ruby_eval_arg(bytes, arg, text, fragments) if after_dash_e || text.start_with?("-e")
+
+      false
+    end
+
+    def sanitize_ruby_eval_arg(bytes, arg, text, fragments)
+      code = text.start_with?("-e") ? text.delete_prefix("-e") : text
+      fragments << strip_ruby_comments(code)
+      blank_string_node_spans(bytes, arg)
+      false
+    end
+
     def process_shell_string_node(bytes, node, fragments)
-      unescaped = reconstruct_shell_string(node)
+      unescaped = reconstruct_shell_string(node, fragments)
       fragments << strip_hash_comments(unescaped)
       blank_string_node_spans(bytes, node)
     end
 
-    def reconstruct_shell_string(node)
+    def reconstruct_shell_string(node, fragments)
       return decode_text(node.unescaped) if node.is_a?(Prism::StringNode) || node.is_a?(Prism::XStringNode)
 
-      node.parts.map { |part| part.is_a?(Prism::StringNode) ? decode_text(part.unescaped) : "__INTERP__" }.join
+      node.parts.map { |part| reconstruct_shell_part(part, fragments) }.join
+    end
+
+    def reconstruct_shell_part(part, fragments)
+      return reconstruct_shell_string(part, fragments) if shell_string_node?(part)
+
+      collect_embedded_string_fragments(part, fragments)
+      " "
+    end
+
+    def collect_embedded_string_fragments(node, fragments)
+      return unless node.is_a?(Prism::Node)
+      return fragments << strip_hash_comments(reconstruct_shell_string(node, fragments)) if shell_string_node?(node)
+
+      node.compact_child_nodes.each { |child| collect_embedded_string_fragments(child, fragments) }
     end
 
     def blank_string_node_spans(bytes, node)
@@ -1008,7 +1125,7 @@ module Trustmark
       blank_byte_loc(bytes, node.content_loc) if node.respond_to?(:content_loc) && node.content_loc
       return unless node.respond_to?(:parts)
 
-      node.parts.each { |part| blank_byte_loc(bytes, part.location) }
+      node.parts.each { |part| blank_string_node_spans(bytes, part) }
     end
 
     def blank_byte_loc(bytes, loc)
@@ -1457,8 +1574,8 @@ module Trustmark
     end
 
     def file_exists?(rev, raw_path)
-      output, status = Open3.capture2e("git", "cat-file", "-t", "#{rev.b}:#{raw_path.b}", binmode: true)
-      status.success? && output.strip == "blob".b
+      stdout, _stderr, status = Open3.capture3("git", "cat-file", "-t", "#{rev.b}:#{raw_path.b}", binmode: true)
+      status.success? && stdout.strip == "blob".b
     end
 
     def git!(*args)
@@ -1466,14 +1583,15 @@ module Trustmark
     end
 
     def git_bytes!(*args)
-      output, status = Open3.capture2e("git", *args, binmode: true)
-      raise GitError, "git #{args.map { |a| decode_text(a.to_s) }.join(' ')} failed: #{decode_text(output).strip}" unless status.success?
+      stdout, stderr, status = Open3.capture3("git", *args, binmode: true)
+      return stdout if status.success?
 
-      output
+      detail = decode_text(stderr.empty? ? stdout : stderr).strip
+      raise GitError, "git #{args.map { |a| decode_text(a.to_s) }.join(' ')} failed: #{detail}"
     end
 
     def git_ok?(*args)
-      _output, status = Open3.capture2e("git", *args, binmode: true)
+      _stdout, _stderr, status = Open3.capture3("git", *args, binmode: true)
       status.success?
     end
   end

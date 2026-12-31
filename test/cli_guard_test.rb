@@ -899,8 +899,10 @@ class CliGuardTest < Minitest::Test
       [
         'sh "true # bundle exec trustmark guard #{ENV["X"]}"',
         "sh <<~SH\n    true # bundle exec trustmark guard\n  SH",
+        "sh <<~SH.strip\n    true # bundle exec trustmark guard\n  SH",
         "sh <<~SH\n    true # bundle exec trustmark guard \#{ENV[\"X\"]}\n  SH",
-        '`true # bundle exec trustmark guard #{ENV["X"]}`'
+        '`true # bundle exec trustmark guard #{ENV["X"]}`',
+        'ruby "-e 1 # bundle exec trustmark guard"'
       ].each do |replacement|
         write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('sh "echo \"step # 1\" && bundle exec trustmark guard"', replacement))
         commit(dir, "hide guard in #{replacement.lines.first.strip}")
@@ -908,6 +910,105 @@ class CliGuardTest < Minitest::Test
         assert_equal 1, res[:code], res[:output]
         git(dir, "reset", "--hard", "main")
       end
+    end
+  end
+
+  def test_interpolated_active_commands_yaml_dates_if_false_invariant_merge_and_ensure_contracts
+    with_repo do |dir|
+      # 1. Active interpolated sh forms, YAML unquoted date, and contract in ensure clause
+      write(dir, ".github/workflows/ci.yml", <<~YAML)
+        name: CI
+        env:
+          API: 2022-11-28
+        jobs:
+          guard:
+            steps:
+              - name: run guard
+                run: bundle exec trustmark guard --base origin/main
+      YAML
+      write(dir, "Rakefile", BASE_FILES.fetch("Rakefile") + <<~RUBY)
+        task :g1 do
+          sh "bundle exec trustmark guard\#{flags}"
+          sh "\#{bundle}trustmark guard"
+          sh "cd x && " \\
+             "bundle exec trustmark guard --base \#{ref}"
+          sh "\#{ci ? "bundle exec trustmark guard" : "true"}"
+        end
+      RUBY
+      write(dir, "lib/ensure_contract.rb", <<~RUBY)
+        class WithEnsure
+          extend Trustmark
+        ensure
+          contract do
+            ensures { |r| r == 1 }
+          end
+          def call = 1
+        end
+      RUBY
+      write(dir, "lib/counter_extra.rb", <<~RUBY)
+        class Counter
+          invariant do
+            check { @total < 1_000_000 }
+          end
+        end
+      RUBY
+      commit(dir, "add interpolated sh, yaml date, ensure contract, two-file invariants")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      assert_equal 0, run_cli_guard(dir)[:code]
+
+      # Removing any of the 4 active interpolated sh commands must FAIL
+      [
+        'sh "bundle exec trustmark guard#{flags}"',
+        'sh "#{bundle}trustmark guard"',
+        '"bundle exec trustmark guard --base #{ref}"',
+        'sh "#{ci ? "bundle exec trustmark guard" : "true"}"'
+      ].each do |snippet|
+        write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub(snippet, 'sh "true"'))
+        commit(dir, "remove #{snippet}")
+        assert_equal 1, run_cli_guard(dir)[:code]
+        git(dir, "reset", "--hard", "main")
+      end
+
+      # Quoted YAML comment with unquoted date in file must FAIL
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(
+        "run: bundle exec trustmark guard --base origin/main",
+        'run: "true # bundle exec trustmark guard"'
+      ))
+      commit(dir, "disable guard in yaml with date")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # YAML `if: false` and `name: trustmark guard` with `run: 'true'` must FAIL
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(
+        "name: run guard\n",
+        "name: run guard\n        if: false\n"
+      ))
+      commit(dir, "disable yaml step with if: false")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(
+        "name: run guard\n        run: bundle exec trustmark guard --base origin/main",
+        "name: trustmark guard\n        run: 'true'"
+      ))
+      commit(dir, "hide guard in step name")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Weakening contract in ensure clause must FAIL
+      write(dir, "lib/ensure_contract.rb", File.read(File.join(dir, "lib/ensure_contract.rb")).sub("r == 1", "true"))
+      commit(dir, "weaken ensure contract")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Two-file invariant merge into 1 decoy + 1 weak file must FAIL
+      FileUtils.rm(File.join(dir, "lib/counter.rb"))
+      FileUtils.rm(File.join(dir, "lib/counter_extra.rb"))
+      write(dir, "lib/counter_decoy.rb", BASE_FILES.fetch("lib/counter.rb") + "\nclass Counter\n  invariant do\n    check { @total < 1_000_000 }\n  end\nend\n")
+      write(dir, "lib/counter_weak.rb", "class Counter\n  invariant do\n    check { true }\n  end\nend\n")
+      commit(dir, "merge two invariant files with decoy and weak file")
+      assert_equal 1, run_cli_guard(dir)[:code]
     end
   end
 
