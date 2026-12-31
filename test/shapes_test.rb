@@ -634,6 +634,33 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(dir) if dir && File.directory?(dir)
   end
 
+  def test_named_eval_string_inside_eval_chunk_raises_declaration_error
+    tag = "call"
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        instance_eval(%Q{class_eval("def self.\#{tag}(x) = x", __FILE__, __LINE__ + 1)})
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        instance_eval(%Q{class_eval { def self.call(x) = x }})
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        module_eval(%Q{class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)})
+      end
+    end
+  end
+
   def test_file_less_eval_strings_reject_nested_eval_singleton_definitions
     assert_raises(Trustmark::DeclarationError) do
       eval(<<~RUBY)
@@ -654,6 +681,41 @@ class ShapesTest < Minitest::Test
         end
       RUBY
     end
+  end
+
+  def test_file_less_script_class_eval_block_loads_but_string_raises
+    lib = File.expand_path("../lib", __dir__)
+    block_output, block_status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", <<~'RUBY')
+      require "trustmark"
+      klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval { def self.inc(x) = x }
+      end
+      raise "expected value" unless klass.inc(2) == 2
+      begin
+        klass.inc(-1)
+        raise "expected precondition failure"
+      rescue Trustmark::PreconditionError
+      end
+    RUBY
+    assert block_status.success?, block_output
+
+    string_output, string_status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", <<~'RUBY')
+      require "trustmark"
+      begin
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+        end
+        warn "LOADED"
+        exit 1
+      rescue Trustmark::DeclarationError
+        exit 0
+      end
+    RUBY
+    assert string_status.success?, string_output
   end
 
   def test_named_eval_string_with_singleton_decoys_and_plain_singleton_def_raises_declaration_error
@@ -749,6 +811,46 @@ class ShapesTest < Minitest::Test
         [1].each { src = "def self.call(x) = x" }
         contract { requires { |x| x > 0 } }
         singleton_class.class_eval(src, __FILE__, __LINE__ + 1)
+      end
+    end
+  end
+
+  def test_conditional_eval_source_assignment_does_not_resolve_method_parameter
+    name = "call"
+    builder = Object.new
+    builder.define_singleton_method(:build) do |source|
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        source = "def self.call(x) = x" if false
+        singleton_class.class_eval(source, __FILE__, __LINE__ + 1)
+      end
+    end
+    assert_raises(Trustmark::DeclarationError) { builder.build("def #{name}(x) = x") }
+  end
+
+  def test_block_parameter_shadowing_does_not_resolve_eval_source
+    assert_raises(Trustmark::DeclarationError) do
+      name = "call"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        source = "def self.call(x) = x"
+        ["def #{name}(x) = x"].each do |source|
+          singleton_class.class_eval(source, __FILE__, __LINE__ + 1)
+        end
+      end
+    end
+  end
+
+  def test_lambda_parameter_shadowing_does_not_resolve_eval_source
+    assert_raises(Trustmark::DeclarationError) do
+      name = "call"
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        source = "def self.call(x) = x"
+        ->(source) { singleton_class.class_eval(source, __FILE__, __LINE__ + 1) }.call("def #{name}(x) = x")
       end
     end
   end

@@ -91,7 +91,9 @@ module Trustmark
         # chunk is not a script and must not use this fallback.
         path, line = method.source_location
         if path && line && eval_frame.path == path && !File.file?(path) &&
-            frames.none? { |location| location.base_label == "eval" }
+            eval_block_definition?(method) &&
+            !path.start_with?("(eval") &&
+            frames.none? { |location| eval_chunk_frame?(location) }
           return frames.any? do |location|
             location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
           end
@@ -106,9 +108,14 @@ module Trustmark
     end
 
     EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
+    EVAL_CHUNK_FRAME_LABELS = %w[eval instance_eval module_eval].freeze
     GENERATED_SINGLETON_FRAME_LABELS = %w[
       define_singleton_method define_method attr attr_reader attr_writer attr_accessor alias_method
     ].freeze
+
+    def eval_chunk_frame?(location)
+      EVAL_CHUNK_FRAME_LABELS.include?(location.base_label) || location.path.to_s.start_with?("(eval")
+    end
 
     def generated_singleton_frame?(location)
       return false unless GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label)
@@ -227,6 +234,9 @@ module Trustmark
       value
     end
 
+    EVAL_CONDITIONAL_TAGS = %i[
+      if if_mod unless unless_mod case when in while while_mod until until_mod for rescue rescue_mod
+    ].freeze
     EVAL_SCOPE_TAGS = %i[def defs class module sclass program].freeze
     EVAL_CONSTANT_SCOPE_TAGS = %i[class module sclass program].freeze
     EVAL_SOURCE_TOKEN_TYPES = %i[@ident @const @ivar @cvar @gvar].freeze
@@ -289,6 +299,7 @@ module Trustmark
 
       scopes.each do |scope|
         candidates = eval_scope_assignments(scope, name, position)
+        candidates = eval_unshadowed_candidates(candidates, name, parents) if token[0] == :@ident
         next if candidates.empty?
 
         return nil unless candidates.length == 1
@@ -313,20 +324,66 @@ module Trustmark
       nil
     end
 
+    def eval_unshadowed_candidates(candidates, name, parents)
+      shadow_position = eval_block_param_position(name, parents)
+      return candidates unless shadow_position
+
+      candidates.select { |candidate| !eval_position_before?(candidate[:position], shadow_position) }
+    end
+
+    def eval_block_param_position(name, parents)
+      block = parents.reverse.find { |node| eval_block_binds_name?(node, name) }
+      return nil unless block
+
+      tokens = eval_parameter_tokens(block[1])
+      tokens.select { |token| token[1] == name }.map { |token| token[2] }.compact.min_by { |position| position }
+    end
+
+    def eval_block_binds_name?(node, name)
+      return false unless node.is_a?(Array)
+
+      params =
+        case node[0]
+        when :do_block, :brace_block
+          block_var = node[1]
+          return false unless block_var.is_a?(Array) && block_var[0] == :block_var
+
+          block_var[1]
+        when :lambda
+          node[1]
+        end
+      return false unless params.is_a?(Array)
+
+      eval_parameter_tokens(params).any? { |token| token[1] == name }
+    end
+
+    def eval_parameter_tokens(node, tokens = [])
+      return tokens unless node.is_a?(Array)
+
+      tokens << node if node[0] == :@ident
+      node.each { |child| eval_parameter_tokens(child, tokens) if child.is_a?(Array) }
+      tokens
+    end
+
     def eval_scope_assignments(scope, name, position)
       found = []
       collect_eval_assignments(scope, scope, name, found)
       found.select { |candidate| eval_position_before?(candidate[:position], position) }
     end
 
-    def collect_eval_assignments(node, root, name, found)
+    def collect_eval_assignments(node, root, name, found, conditional = false)
       return unless node.is_a?(Array)
       return if !node.equal?(root) && EVAL_SCOPE_TAGS.include?(node[0])
 
+      conditional ||= EVAL_CONDITIONAL_TAGS.include?(node[0]) ||
+        (node[0] == :binary && %w[&& || and or].include?(node[2]))
       case node[0]
       when :assign
         if eval_var_field_name(node[1]) == name
-          found << { value: node[2], position: eval_first_position(node[1]) }
+          found << {
+            value: conditional ? nil : node[2],
+            position: eval_first_position(node[1])
+          }
         end
       when :opassign, :massign
         if eval_assignment_target_contains?(node[1], name)
@@ -335,7 +392,7 @@ module Trustmark
       end
 
       node.each do |child|
-        collect_eval_assignments(child, root, name, found) if child.is_a?(Array)
+        collect_eval_assignments(child, root, name, found, conditional) if child.is_a?(Array)
       end
     end
 
@@ -659,6 +716,21 @@ module Trustmark
       declarations = candidates.select { |candidate| candidate[:singleton] }
       !declarations.empty? && candidates.length == declarations.length
     rescue SyntaxError, ArgumentError, EncodingError, SystemStackError
+      false
+    end
+
+    # A method compiled from an eval string starts at column zero of its own
+    # source, while a block definition keeps the column in the script.
+    def eval_block_definition?(method)
+      return false unless defined?(RubyVM::InstructionSequence)
+
+      sequence = RubyVM::InstructionSequence.of(method)
+      return false unless sequence
+
+      details = sequence.to_a[4]
+      code_location = details.is_a?(Hash) ? details[:code_location] : nil
+      code_location.is_a?(Array) && code_location[1].to_i.positive?
+    rescue ArgumentError, TypeError
       false
     end
 
