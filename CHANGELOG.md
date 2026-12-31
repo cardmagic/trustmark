@@ -24,6 +24,19 @@
 
 ### trustmark
 
+- Added `trustmark verify --mutate` (`Trustmark::Verifier::Mutator`) to run
+  deterministic AST mutations on each Z3-proved method body (operators,
+  comparisons, branch conditions, integer/boolean literals, unary helpers, and
+  final-expression perturbations) and fail if `ensures` kills zero mutants,
+  catching tautological or overly weak postconditions. Side-obligation-only
+  counterexamples (`divisor > 0`, `clamp`, callee preconditions) and
+  inconclusive/timeout results do not count as postcondition kills.
+- Packaged the oracle guard as `Trustmark::OracleGuard`
+  (`lib/trustmark/oracle_guard.rb`) and exposed `trustmark guard [--base REF]
+  [--head REF] [--repo DIR] [--override-label LABEL]` so downstream repositories
+  can guard contracts, `invariant` blocks, `--expect` proof inventories
+  (`Owner#method` / `Owner.method`), `--mutate` flags, `trustmark guard`
+  invocations, property tests, and verification-limit documents in CI.
 - Expanded the static verifier with `Trustmark::Boolean`, class methods,
   literal defaults/keywords, and compositional same-file helper proofs:
   - `Trustmark::Boolean` inputs and returns mapped to SMT-LIB `Bool` (and

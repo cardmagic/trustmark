@@ -122,6 +122,8 @@ RUBY
 PATH=/nonexistent "$ruby_bin" "$tmp/full_signed.rb"
 "$ruby_bin" "$GEM_HOME/bin/trustmark" --version
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' "$installed/examples/counts.rb"
+"$ruby_bin" "$GEM_HOME/bin/trustmark" verify --mutate --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' "$installed/examples/counts.rb"
+"$ruby_bin" -e 'require "trustmark/oracle_guard"; raise "missing OracleGuard" unless defined?(Trustmark::OracleGuard)'
 "$ruby_bin" "$GEM_HOME/bin/trustmark" verify \
   --expect 'Trustmark::Verifier::InternalArithmetic#integer_magnitude' \
   --expect 'Trustmark::Verifier::InternalArithmetic#adjacent_method_index' \

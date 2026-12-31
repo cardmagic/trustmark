@@ -359,11 +359,53 @@ module Trustmark
         end
       end
       def source(text)
+        results, specs, constants_state = collect_source(text)
+        return results unless specs
+
+        verify_specs(specs, results, constants_state)
+        results.empty? ? [Result.new("<source>", 1, :unsupported, "no contracts found")] : results
+      rescue Unsupported => error
+        [Result.new("<source>", 1, :unsupported, error.message)]
+      end
+
+      def inspect_specs(text)
+        _results, specs, _constants_state = collect_source(text)
+        specs || []
+      rescue Unsupported
+        []
+      end
+
+      def spec_return_sort(spec)
+        clauses = parse_contract_clauses(spec.declaration)
+        parse_returns_clause(clauses)
+      rescue Unsupported
+        nil
+      end
+
+      def verify_target(text, target_name, target_line = nil)
+        results, specs, constants_state = collect_source(text)
+        return results.first unless specs
+
+        target = find_target_spec(specs, target_name, target_line)
+        return Result.new(target_name, target_line || 1, :unsupported, "target method not found") unless target
+
+        group = specs.select { |spec| spec.container_id == target.container_id && spec.singleton == target.singleton }
+        filtered = transitive_spec_group(group, target)
+        verify_spec_group(filtered, results, constants_state, [0])
+        results[target.slot]
+      rescue Unsupported => error
+        Result.new(target_name, target_line || 1, :unsupported, error.message)
+      end
+
+      private
+
+      def collect_source(text)
         parsed = Prism.parse(text)
-        return [Result.new("<source>", 1, :unsupported, "invalid Ruby syntax")] unless parsed.success?
+        return [[Result.new("<source>", 1, :unsupported, "invalid Ruby syntax")], nil, nil] unless parsed.success?
         if (hazard = obvious_model_violation(parsed.value))
-          return [Result.new("<source>", hazard.location.start_line, :unsupported, "explicit refinement or redefinition of modeled semantics")]
+          return [[Result.new("<source>", hazard.location.start_line, :unsupported, "explicit refinement or redefinition of modeled semantics")], nil, nil]
         end
+
         results = []
         specs = []
         inventory_state = {
@@ -382,13 +424,33 @@ module Trustmark
         }
         inventory_body(parsed.value.statements, [], nil, inventory_state, constants_state, true, false)
         walk(parsed.value.statements, [], nil, false, results, specs, inventory_state, constants_state)
-        verify_specs(specs, results, constants_state)
-        results.empty? ? [Result.new("<source>", 1, :unsupported, "no contracts found")] : results
-      rescue Unsupported => error
-        [Result.new("<source>", 1, :unsupported, error.message)]
+        [results, specs, constants_state]
       end
 
-      private
+      def find_target_spec(specs, target_name, target_line)
+        exact = specs.find { |spec| spec.name == target_name && spec.line == target_line }
+        return exact if exact
+
+        specs.find { |spec| spec.name == target_name }
+      end
+
+      def transitive_spec_group(group, target)
+        by_name = group.each_with_object({}) { |spec, map| map[spec.method.name] = spec }
+        deps = group.each_with_object({}) { |spec, map| map[spec.method.name] = helper_dependencies(spec, by_name) }
+        needed = {}
+        queue = [target.method.name]
+        while (name = queue.shift)
+          collect_needed_spec(name, by_name, deps, needed, queue)
+        end
+        group.select { |spec| needed.key?(spec.method.name) }
+      end
+
+      def collect_needed_spec(name, by_name, deps, needed, queue)
+        return if needed.key?(name) || !by_name.key?(name)
+
+        needed[name] = true
+        deps[name].each { |dep_name| queue << dep_name unless needed.key?(dep_name) }
+      end
 
       # Refuse visible violations of the model assumptions. This deliberately
       # does not promise detection of indirect or cross-file metaprogramming.

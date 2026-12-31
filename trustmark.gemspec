@@ -5,7 +5,7 @@ Gem::Specification.new do |spec|
   spec.version = Trustmark::VERSION
   spec.authors = ["Lucas Carlson"]
   spec.summary = "Executable Ruby contracts with bounded formal verification"
-  spec.description = "Declare preconditions, postconditions, and purity above a Ruby method. Optionally prove supported integer functions with Z3."
+  spec.description = "Declare preconditions, postconditions, and purity above a Ruby method. Optionally prove supported Integer/Boolean functions with Z3."
   spec.license = "MIT"
   spec.homepage = "https://github.com/cardmagic/trustmark"
   spec.metadata = {
@@ -16,7 +16,8 @@ Gem::Specification.new do |spec|
   spec.required_ruby_version = ">= 3.3"
   spec.files = %w[
     lib/trustmark.rb lib/trustmark/sorbet_source.rb lib/trustmark/verifier.rb
-    lib/trustmark/verifier/internal_arithmetic.rb
+    lib/trustmark/verifier/internal_arithmetic.rb lib/trustmark/verifier/mutator.rb
+    lib/trustmark/oracle_guard.rb
     exe/trustmark examples/counts.rb examples/best_label.rb examples/counterexample.rb
     docs/prior-art.md docs/verification.md docs/cli-results.md README.md LICENSE CHANGELOG.md SECURITY.md
   ]
