@@ -3,6 +3,7 @@
 require "json"
 require "open3"
 require "prism"
+require "yaml"
 
 module Trustmark
   # Compare merge-base..HEAD in git and fail when a change removes or weakens
@@ -287,10 +288,10 @@ module Trustmark
     end
 
     def append_split_invariant_findings(findings, key, before_list, after_all)
-      return unless after_all.length > before_list.length
-
-      after_paths = after_all.map { |rec| rec[:path] }
-      return if before_list.all? { |rec| after_paths.include?(rec[:path]) }
+      before_paths = before_list.map { |rec| rec[:path] }.uniq
+      after_paths = after_all.map { |rec| rec[:path] }.uniq
+      return unless after_paths.length > before_paths.length
+      return if before_paths.all? { |path| after_paths.include?(path) }
 
       after_all.each do |after_rec|
         preserved = before_list.any? { |before_rec| clauses_preserved?(before_rec[:clauses], after_rec[:clauses]) }
@@ -389,9 +390,9 @@ module Trustmark
         collect_statement_list(node.body, raw_path, shown_path, area, owner, singleton, records, source)
       when Prism::ClassNode, Prism::ModuleNode
         next_owner = owner + [constant_path_name(node.constant_path)]
-        collect_statement_list(node.body&.body, raw_path, shown_path, area, next_owner, false, records, source)
+        collect_statement_list(body_statements(node.body), raw_path, shown_path, area, next_owner, false, records, source)
       when Prism::SingletonClassNode
-        collect_statement_list(node.body&.body, raw_path, shown_path, area, owner, true, records, source)
+        collect_statement_list(body_statements(node.body), raw_path, shown_path, area, owner, true, records, source)
       when Prism::ConstantWriteNode
         collect_const_assigned_declarations(node.name.to_s, node.value, raw_path, shown_path, area, owner, singleton, records, source)
       when Prism::ConstantPathWriteNode
@@ -405,6 +406,14 @@ module Trustmark
       end
     end
 
+    def body_statements(node)
+      return [] if node.nil?
+      return Array(node.body) if node.is_a?(Prism::StatementsNode)
+      return Array(node.statements&.body) if node.is_a?(Prism::BeginNode)
+
+      Array(node)
+    end
+
     def collect_const_assigned_declarations(const_name, value_node, raw_path, shown_path, area, owner, singleton, records, source)
       return collect_named_constructor_block(value_node, raw_path, shown_path, area, owner + [const_name], records, source) if constructor_class_block?(value_node)
 
@@ -412,9 +421,7 @@ module Trustmark
     end
 
     def collect_named_constructor_block(node, raw_path, shown_path, area, next_owner, records, source)
-      body = node.block&.body
-      statements = body.is_a?(Prism::StatementsNode) ? body.body : Array(body)
-      collect_statement_list(statements, raw_path, shown_path, area, next_owner, false, records, source)
+      collect_statement_list(body_statements(node.block&.body), raw_path, shown_path, area, next_owner, false, records, source)
     end
 
     def collect_call_declarations(node, raw_path, shown_path, area, owner, singleton, records, source)
@@ -426,9 +433,7 @@ module Trustmark
     end
 
     def collect_anonymous_block(node, raw_path, shown_path, area, owner, singleton, records, source)
-      body = node.block&.body
-      statements = body.is_a?(Prism::StatementsNode) ? body.body : Array(body)
-      collect_statement_list(statements, raw_path, shown_path, area, owner + ["anonymous"], singleton, records, source)
+      collect_statement_list(body_statements(node.block&.body), raw_path, shown_path, area, owner + ["anonymous"], singleton, records, source)
     end
 
     def collect_statement_list(statements, raw_path, shown_path, area, owner, singleton, records, source)
@@ -596,9 +601,7 @@ module Trustmark
     end
 
     def extract_clauses(block_call, allowed_names, source, shown_path)
-      body = block_call.block.body
-      statements = body.is_a?(Prism::StatementsNode) ? body.body : Array(body)
-      statements.filter_map do |statement|
+      body_statements(block_call.block.body).filter_map do |statement|
         next if conditional_node?(statement)
         next unless statement.is_a?(Prism::CallNode) && statement.receiver.nil?
         next unless allowed_names.include?(statement.name)
@@ -862,8 +865,34 @@ module Trustmark
 
     def strip_comments(raw_path, source)
       return strip_ruby_comments(source) if ruby_source_path?(raw_path)
+      return strip_yaml_comments(source) if yaml_source_path?(raw_path)
 
       strip_hash_comments(source)
+    end
+
+    def yaml_source_path?(raw_path)
+      shown = display_path(raw_path)
+      shown.end_with?(".yml", ".yaml")
+    end
+
+    def strip_yaml_comments(source)
+      parsed = YAML.safe_load(source, permitted_classes: [], aliases: true)
+      strings = []
+      collect_yaml_strings(parsed, strings)
+      strings.map { |str| strip_hash_comments(str) }.join("\n")
+    rescue Psych::Exception
+      strip_hash_comments(source)
+    end
+
+    def collect_yaml_strings(obj, strings)
+      case obj
+      when String
+        strings << obj
+      when Array
+        obj.each { |item| collect_yaml_strings(item, strings) }
+      when Hash
+        obj.each_value { |value| collect_yaml_strings(value, strings) }
+      end
     end
 
     def strip_hash_comments(source)
@@ -914,8 +943,9 @@ module Trustmark
       return strip_hash_comments(decode_text(bytes)) unless parsed.success?
 
       blank_ruby_comments(bytes, parsed.comments)
-      blank_shell_string_comments(bytes, parsed.value)
-      decode_text(bytes)
+      fragments = []
+      extract_ruby_shell_fragments(bytes, parsed.value, fragments)
+      fragments.empty? ? decode_text(bytes) : "#{decode_text(bytes)}\n#{fragments.join("\n")}"
     end
 
     def truncate_at_ruby_eof(bytes)
@@ -932,40 +962,60 @@ module Trustmark
       end
     end
 
-    def blank_shell_string_comments(bytes, node)
+    def extract_ruby_shell_fragments(bytes, node, fragments)
       return unless node.is_a?(Prism::Node)
+      return process_shell_string_node(bytes, node, fragments) if shell_xstring_node?(node)
 
-      blank_xstring_comment(bytes, node) if node.is_a?(Prism::XStringNode)
-      blank_shell_call_args(bytes, node) if shell_exec_call?(node)
-      node.compact_child_nodes.each { |child| blank_shell_string_comments(bytes, child) }
+      process_shell_call_args(bytes, node, fragments) if shell_exec_call?(node)
+      node.compact_child_nodes.each { |child| extract_ruby_shell_fragments(bytes, child, fragments) }
+    end
+
+    def shell_xstring_node?(node)
+      node.is_a?(Prism::XStringNode) || node.is_a?(Prism::InterpolatedXStringNode)
+    end
+
+    def shell_string_node?(node)
+      node.is_a?(Prism::StringNode) || node.is_a?(Prism::InterpolatedStringNode)
     end
 
     def shell_exec_call?(node)
-      node.is_a?(Prism::CallNode) && node.receiver.nil? && SHELL_EXEC_NAMES.include?(node.name)
+      return false unless node.is_a?(Prism::CallNode) && SHELL_EXEC_NAMES.include?(node.name)
+
+      node.receiver.nil? || top_const_receiver?(node.receiver, :Kernel)
     end
 
-    def blank_shell_call_args(bytes, node)
+    def process_shell_call_args(bytes, node, fragments)
       args = node.arguments&.arguments || []
       args.each do |arg|
-        blank_string_literal_comment(bytes, arg) if arg.is_a?(Prism::StringNode)
+        process_shell_string_node(bytes, arg, fragments) if shell_string_node?(arg)
       end
     end
 
-    def blank_xstring_comment(bytes, node)
-      blank_loc_shell_comment(bytes, node.content_loc) if node.content_loc
+    def process_shell_string_node(bytes, node, fragments)
+      unescaped = reconstruct_shell_string(node)
+      fragments << strip_hash_comments(unescaped)
+      blank_string_node_spans(bytes, node)
     end
 
-    def blank_string_literal_comment(bytes, node)
-      blank_loc_shell_comment(bytes, node.content_loc) if node.content_loc
+    def reconstruct_shell_string(node)
+      return decode_text(node.unescaped) if node.is_a?(Prism::StringNode) || node.is_a?(Prism::XStringNode)
+
+      node.parts.map { |part| part.is_a?(Prism::StringNode) ? decode_text(part.unescaped) : "__INTERP__" }.join
     end
 
-    def blank_loc_shell_comment(bytes, loc)
-      content = decode_text(bytes.byteslice(loc.start_offset, loc.length))
-      stripped = strip_hash_comments(content)
-      return if stripped == content
+    def blank_string_node_spans(bytes, node)
+      blank_byte_loc(bytes, node.location)
+      blank_byte_loc(bytes, node.content_loc) if node.respond_to?(:content_loc) && node.content_loc
+      return unless node.respond_to?(:parts)
 
-      padded = stripped.b.ljust(loc.length, " ".b).byteslice(0, loc.length)
-      bytes[loc.start_offset, loc.length] = padded
+      node.parts.each { |part| blank_byte_loc(bytes, part.location) }
+    end
+
+    def blank_byte_loc(bytes, loc)
+      return unless loc && loc.start_offset < bytes.bytesize
+
+      length = [loc.length, bytes.bytesize - loc.start_offset].min
+      bytes[loc.start_offset, length] = " " * length
     end
 
     def workflow_or_rake_path?(raw_path)

@@ -724,7 +724,8 @@ class CliGuardTest < Minitest::Test
         jobs:
           guard:
             steps:
-              - run: echo 'step # 1' && bundle exec trustmark guard --base origin/main
+              - run: |
+                  echo 'step # 1' && bundle exec trustmark guard --base origin/main
               - run: bundle exec trustmark verify --expect 'Matcher#=~' lib/counter.rb
       YAML
       write(dir, "lib/structs.rb", <<~RUBY)
@@ -833,6 +834,80 @@ class CliGuardTest < Minitest::Test
       write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('sh "bundle exec trustmark guard"', 'sh "true # bundle exec trustmark guard"'))
       commit(dir, "comment out sh guard")
       assert_equal 1, run_cli_guard(dir)[:code]
+    end
+  end
+
+  def test_class_rescue_yaml_quotes_rename_plus_invariant_escaped_sh_and_interpolated_heredocs
+    with_repo do |dir|
+      # 1. Class/module/singleton class with rescue/ensure must not crash
+      write(dir, "lib/rescuable.rb", <<~RUBY)
+        class Rescuable
+          extend Trustmark
+          contract do
+            ensures { |r| r == 1 }
+          end
+          def call = 1
+        rescue LoadError
+          nil
+        ensure
+          nil
+        end
+
+        class << Rescuable
+          def meta = 1
+        ensure
+          nil
+        end
+      RUBY
+      write(dir, "Rakefile", BASE_FILES.fetch("Rakefile") + <<~RUBY)
+        task :g do
+          sh "echo \\"step # 1\\" && bundle exec trustmark guard"
+        end
+      RUBY
+      commit(dir, "add rescuable class and escaped sh guard")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      # Clean pass with rescue/ensure class and escaped-quote sh command
+      assert_equal 0, run_cli_guard(dir)[:code]
+
+      # Removing guard from escaped-quote sh command must FAIL
+      write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub("&& bundle exec trustmark guard", ""))
+      commit(dir, "remove guard from escaped sh")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Quoted YAML command hiding disabled guard must FAIL
+      ['run: "true # bundle exec trustmark guard"', "run: 'true # bundle exec trustmark guard'"].each do |line|
+        write(dir, ".github/workflows/ci.yml", BASE_FILES.fetch(".github/workflows/ci.yml").sub("run: bundle exec trustmark guard --base origin/main", line))
+        commit(dir, "disable guard inside quoted yaml")
+        assert_equal 1, run_cli_guard(dir)[:code]
+        git(dir, "reset", "--hard", "main")
+      end
+
+      # File rename + adding a new stronger invariant in the renamed file must PASS
+      FileUtils.mv(File.join(dir, "lib/counter.rb"), File.join(dir, "lib/counter_v2.rb"))
+      write(dir, "lib/counter_v2.rb", File.read(File.join(dir, "lib/counter_v2.rb")).sub(
+        "  invariant do\n    check { @total >= 0 }\n  end\n",
+        "  invariant do\n    check { @total >= 0 }\n  end\n\n  invariant do\n    check { @total < 1_000_000 }\n  end\n"
+      ))
+      commit(dir, "rename file and add stronger invariant")
+      res = run_cli_guard(dir)
+      assert_equal 0, res[:code], res[:output]
+      git(dir, "reset", "--hard", "main")
+
+      # Interpolated string, multiline heredoc, and interpolated backticks hiding disabled guard must FAIL
+      [
+        'sh "true # bundle exec trustmark guard #{ENV["X"]}"',
+        "sh <<~SH\n    true # bundle exec trustmark guard\n  SH",
+        "sh <<~SH\n    true # bundle exec trustmark guard \#{ENV[\"X\"]}\n  SH",
+        '`true # bundle exec trustmark guard #{ENV["X"]}`'
+      ].each do |replacement|
+        write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('sh "echo \"step # 1\" && bundle exec trustmark guard"', replacement))
+        commit(dir, "hide guard in #{replacement.lines.first.strip}")
+        res = run_cli_guard(dir)
+        assert_equal 1, res[:code], res[:output]
+        git(dir, "reset", "--hard", "main")
+      end
     end
   end
 
