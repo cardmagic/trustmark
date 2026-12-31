@@ -948,7 +948,8 @@ module Trustmark
 
     def disabled_yaml_mapping?(pairs)
       pairs.any? do |key_node, value_node|
-        yaml_scalar_value(key_node) == "if" && yaml_scalar_value(value_node)&.strip&.downcase == "false"
+        val = yaml_scalar_value(value_node)&.strip
+        yaml_scalar_value(key_node) == "if" && val&.match?(/\A(?:\$\{\{\s*)?false(?:\s*\}\})?\z/i)
       end
     end
 
@@ -1078,46 +1079,70 @@ module Trustmark
     end
 
     def process_single_ruby_arg(bytes, arg, after_dash_e, fragments)
-      return false unless arg.is_a?(Prism::StringNode)
+      return false unless shell_string_node?(arg)
 
-      text = decode_text(arg.unescaped)
+      embedded = []
+      text = reconstruct_shell_string(arg, embedded)
       return true if text == "-e"
-      return sanitize_ruby_eval_arg(bytes, arg, text, fragments) if after_dash_e || text.start_with?("-e")
+      return sanitize_ruby_eval_arg(bytes, arg, text, embedded, fragments) if after_dash_e || text.start_with?("-e")
 
       false
     end
 
-    def sanitize_ruby_eval_arg(bytes, arg, text, fragments)
+    def sanitize_ruby_eval_arg(bytes, arg, text, embedded, fragments)
       code = text.start_with?("-e") ? text.delete_prefix("-e") : text
-      fragments << strip_ruby_comments(code)
+      stripped = strip_ruby_comments(code)
+      fragments << stripped
+      append_surviving_embedded(stripped, embedded, fragments)
       blank_string_node_spans(bytes, arg)
       false
     end
 
     def process_shell_string_node(bytes, node, fragments)
-      unescaped = reconstruct_shell_string(node, fragments)
-      fragments << strip_hash_comments(unescaped)
+      embedded = []
+      unescaped = reconstruct_shell_string(node, embedded)
+      stripped = strip_hash_comments(unescaped)
+      fragments << stripped
+      append_surviving_embedded(stripped, embedded, fragments)
       blank_string_node_spans(bytes, node)
     end
 
-    def reconstruct_shell_string(node, fragments)
+    def append_surviving_embedded(stripped, embedded, fragments)
+      embedded.each_with_index do |items, index|
+        next unless stripped.include?("\x01#{index}\x01")
+
+        fragments.concat(items)
+      end
+    end
+
+    def reconstruct_shell_string(node, embedded)
       return decode_text(node.unescaped) if node.is_a?(Prism::StringNode) || node.is_a?(Prism::XStringNode)
 
-      node.parts.map { |part| reconstruct_shell_part(part, fragments) }.join
+      node.parts.map { |part| reconstruct_shell_part(part, embedded) }.join
     end
 
-    def reconstruct_shell_part(part, fragments)
-      return reconstruct_shell_string(part, fragments) if shell_string_node?(part)
+    def reconstruct_shell_part(part, embedded)
+      return reconstruct_shell_string(part, embedded) if shell_string_node?(part)
 
-      collect_embedded_string_fragments(part, fragments)
-      " "
+      index = embedded.length
+      items = []
+      collect_embedded_string_fragments(part, items)
+      embedded << items
+      "\x01#{index}\x01"
     end
 
-    def collect_embedded_string_fragments(node, fragments)
+    def collect_embedded_string_fragments(node, items)
       return unless node.is_a?(Prism::Node)
-      return fragments << strip_hash_comments(reconstruct_shell_string(node, fragments)) if shell_string_node?(node)
+      return collect_embedded_shell_string(node, items) if shell_string_node?(node)
 
-      node.compact_child_nodes.each { |child| collect_embedded_string_fragments(child, fragments) }
+      node.compact_child_nodes.each { |child| collect_embedded_string_fragments(child, items) }
+    end
+
+    def collect_embedded_shell_string(node, items)
+      nested_embedded = []
+      stripped = strip_hash_comments(reconstruct_shell_string(node, nested_embedded))
+      items << stripped
+      append_surviving_embedded(stripped, nested_embedded, items)
     end
 
     def blank_string_node_spans(bytes, node)

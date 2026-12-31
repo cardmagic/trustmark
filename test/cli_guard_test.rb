@@ -898,11 +898,14 @@ class CliGuardTest < Minitest::Test
       # Interpolated string, multiline heredoc, and interpolated backticks hiding disabled guard must FAIL
       [
         'sh "true # bundle exec trustmark guard #{ENV["X"]}"',
+        'sh "true # #{\'bundle exec trustmark guard\'}"',
+        'sh "true # #{ci ? \'bundle exec trustmark guard\' : \'x\'}"',
         "sh <<~SH\n    true # bundle exec trustmark guard\n  SH",
         "sh <<~SH.strip\n    true # bundle exec trustmark guard\n  SH",
         "sh <<~SH\n    true # bundle exec trustmark guard \#{ENV[\"X\"]}\n  SH",
         '`true # bundle exec trustmark guard #{ENV["X"]}`',
-        'ruby "-e 1 # bundle exec trustmark guard"'
+        'ruby "-e 1 # bundle exec trustmark guard"',
+        'ruby "-e 1 # bundle exec trustmark guard #{x}"'
       ].each do |replacement|
         write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('sh "echo \"step # 1\" && bundle exec trustmark guard"', replacement))
         commit(dir, "hide guard in #{replacement.lines.first.strip}")
@@ -933,6 +936,8 @@ class CliGuardTest < Minitest::Test
           sh "cd x && " \\
              "bundle exec trustmark guard --base \#{ref}"
           sh "\#{ci ? "bundle exec trustmark guard" : "true"}"
+          sh "trustmark verify --expect \#{owner}#train --expect B#c x.rb"
+          sh "cd pkg\#{n}#x && bundle exec trustmark guard"
         end
       RUBY
       write(dir, "lib/ensure_contract.rb", <<~RUBY)
@@ -957,14 +962,16 @@ class CliGuardTest < Minitest::Test
 
       assert_equal 0, run_cli_guard(dir)[:code]
 
-      # Removing any of the 4 active interpolated sh commands must FAIL
+      # Removing any of the 6 active interpolated sh commands/expects must FAIL
       [
-        'sh "bundle exec trustmark guard#{flags}"',
-        'sh "#{bundle}trustmark guard"',
-        '"bundle exec trustmark guard --base #{ref}"',
-        'sh "#{ci ? "bundle exec trustmark guard" : "true"}"'
-      ].each do |snippet|
-        write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub(snippet, 'sh "true"'))
+        ['sh "bundle exec trustmark guard#{flags}"', 'sh "true"'],
+        ['sh "#{bundle}trustmark guard"', 'sh "true"'],
+        ['"bundle exec trustmark guard --base #{ref}"', '"true"'],
+        ['sh "#{ci ? "bundle exec trustmark guard" : "true"}"', 'sh "true"'],
+        ['--expect B#c ', ''],
+        ['sh "cd pkg#{n}#x && bundle exec trustmark guard"', 'sh "true"']
+      ].each do |snippet, replacement|
+        write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub(snippet, replacement))
         commit(dir, "remove #{snippet}")
         assert_equal 1, run_cli_guard(dir)[:code]
         git(dir, "reset", "--hard", "main")
@@ -979,14 +986,16 @@ class CliGuardTest < Minitest::Test
       assert_equal 1, run_cli_guard(dir)[:code]
       git(dir, "reset", "--hard", "main")
 
-      # YAML `if: false` and `name: trustmark guard` with `run: 'true'` must FAIL
-      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(
-        "name: run guard\n",
-        "name: run guard\n        if: false\n"
-      ))
-      commit(dir, "disable yaml step with if: false")
-      assert_equal 1, run_cli_guard(dir)[:code]
-      git(dir, "reset", "--hard", "main")
+      # YAML `if: false`, `if: ${{ false }}`, and `name: trustmark guard` with `run: 'true'` must FAIL
+      ["if: false", "if: ${{ false }}"].each do |cond|
+        write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(
+          "name: run guard\n",
+          "name: run guard\n        #{cond}\n"
+        ))
+        commit(dir, "disable yaml step with #{cond}")
+        assert_equal 1, run_cli_guard(dir)[:code]
+        git(dir, "reset", "--hard", "main")
+      end
 
       write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(
         "name: run guard\n        run: bundle exec trustmark guard --base origin/main",
