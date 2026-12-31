@@ -19,7 +19,6 @@ module OracleGuard
   ].freeze
   EXCLUDED_TEST_PATHS = [
     %r{\Atest/oracle_guard_test\.rb\z},
-    %r{\Atest/cli_guard_test\.rb\z},
     %r{\Atest/fixtures/oracle_guard/}
   ].freeze
   ADR_PATTERNS = [
@@ -582,7 +581,7 @@ module OracleGuard
         findings << Finding.new(kind: "property", detail: "removed, renamed, or skipped property test #{key.join(" ")} at #{info[:path]}:#{info[:line]}")
         next
       end
-      if current[:skipped] && !info[:skipped]
+      if current[:skipped]
         findings << Finding.new(kind: "property", detail: "skipped property test #{key.join(" ")}")
         next
       end
