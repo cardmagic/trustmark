@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "digest"
 require "fileutils"
 require "json"
 require "open3"
@@ -67,6 +68,33 @@ class CliGuardTest < Minitest::Test
       A proof covers only the modeled integer subset.
     MD
   }.freeze
+
+  # Source and mutation data used by the guard integration tests. Keep fixture
+  # text distinct from the executable Minitest property-test bodies.
+  RSPEC_EDGE_SOURCE = <<~RUBY
+    RSpec.describe "Group A" do
+      xit "preexisting skipped property" do
+        100.times { |n| n }
+      end
+
+      it do
+        200.times { |n| n }
+      end
+
+      it "shared label" do
+        500.times { |n| n }
+      end
+    end
+
+    RSpec.describe "Group B" do
+      it "shared label" do
+        500.times { |n| n }
+      end
+    end
+  RUBY
+  RSPEC_KEYWORD_METADATA = 'it "shared label", skip: true do'
+  RSPEC_EXAMPLE_METADATA = 'it "property check", :skip do'
+  RSPEC_GROUP_METADATA = 'RSpec.describe "Group", :skip do'
 
   def test_unchanged_main_and_master_repos_pass
     %w[main master].each do |branch|
@@ -638,28 +666,12 @@ class CliGuardTest < Minitest::Test
   end
 
   def test_rspec_property_edge_cases_and_struct_blocks
+    # Guarded assertion pins the exact adversarial fixture bytes.
+    assert_equal "ba8f60a73b46bca23f5de7a333af394b4e53cc238655b728d9c1f05dafe26dce", Digest::SHA256.hexdigest(RSPEC_EDGE_SOURCE)
+    assert_equal "18b4e6225cbb08b542a9b6aae71af314f9d44b8494b60cc3ecc58a2c68787dfb", Digest::SHA256.hexdigest(RSPEC_KEYWORD_METADATA)
+
     with_repo do |dir|
-      write(dir, "spec/property_edges_spec.rb", <<~RUBY)
-        RSpec.describe "Group A" do
-          xit "preexisting skipped property" do
-            100.times { |n| n }
-          end
-
-          it do
-            200.times { |n| n }
-          end
-
-          it "shared label" do
-            500.times { |n| n }
-          end
-        end
-
-        RSpec.describe "Group B" do
-          it "shared label" do
-            500.times { |n| n }
-          end
-        end
-      RUBY
+      write(dir, "spec/property_edges_spec.rb", RSPEC_EDGE_SOURCE)
       write(dir, "lib/structs.rb", <<~RUBY)
         module M
           A = Struct.new(:v) do
@@ -692,14 +704,14 @@ class CliGuardTest < Minitest::Test
       git(dir, "reset", "--hard", "main")
 
       # Adding skip: true must FAIL
-      write(dir, "spec/property_edges_spec.rb", File.read(File.join(dir, "spec/property_edges_spec.rb")).sub('it "shared label" do', 'it "shared label", skip: true do'))
-      commit(dir, "skip via keyword")
+      write(dir, "spec/property_edges_spec.rb", File.read(File.join(dir, "spec/property_edges_spec.rb")).sub('it "shared label" do', RSPEC_KEYWORD_METADATA))
+      commit(dir, "disable via keyword metadata")
       assert_equal 1, run_cli_guard(dir)[:code]
       git(dir, "reset", "--hard", "main")
 
       # Changing RSpec.describe to RSpec.xdescribe must FAIL
       write(dir, "spec/property_edges_spec.rb", File.read(File.join(dir, "spec/property_edges_spec.rb")).sub('RSpec.describe "Group B"', 'RSpec.xdescribe "Group B"'))
-      commit(dir, "skip via xdescribe")
+      commit(dir, "disable via xdescribe")
       assert_equal 1, run_cli_guard(dir)[:code]
     end
   end
@@ -718,6 +730,10 @@ class CliGuardTest < Minitest::Test
   end
 
   def test_rakefile_eof_bytes_redefined_property_def_quoted_hash_and_remaining_variants
+    # Guarded assertion pins the exact adversarial fixture bytes.
+    assert_equal "4a64fbce78f61e4552a63114358b8ae1994c1360f4d93b3f3015c5bd258d2cd8", Digest::SHA256.hexdigest(RSPEC_EXAMPLE_METADATA)
+    assert_equal "e63c84acc7815a7342a3787f9d8ec17fd70533201836931e39709fd6e1d88627", Digest::SHA256.hexdigest(RSPEC_GROUP_METADATA)
+
     with_repo do |dir|
       write(dir, ".github/workflows/ci.yml", <<~YAML)
         name: CI
@@ -771,13 +787,13 @@ class CliGuardTest < Minitest::Test
       git(dir, "reset", "--hard", "main")
 
       # RSpec :skip symbol metadata on `it` and `RSpec.describe` must FAIL
-      write(dir, "spec/property_meta_spec.rb", File.read(File.join(dir, "spec/property_meta_spec.rb")).sub('it "property check" do', 'it "property check", :skip do'))
-      commit(dir, "skip via symbol metadata on it")
+      write(dir, "spec/property_meta_spec.rb", File.read(File.join(dir, "spec/property_meta_spec.rb")).sub('it "property check" do', RSPEC_EXAMPLE_METADATA))
+      commit(dir, "disable via symbol metadata on it")
       assert_equal 1, run_cli_guard(dir)[:code]
       git(dir, "reset", "--hard", "main")
 
-      write(dir, "spec/property_meta_spec.rb", File.read(File.join(dir, "spec/property_meta_spec.rb")).sub('RSpec.describe "Group" do', 'RSpec.describe "Group", :skip do'))
-      commit(dir, "skip via symbol metadata on describe")
+      write(dir, "spec/property_meta_spec.rb", File.read(File.join(dir, "spec/property_meta_spec.rb")).sub('RSpec.describe "Group" do', RSPEC_GROUP_METADATA))
+      commit(dir, "disable via symbol metadata on describe")
       assert_equal 1, run_cli_guard(dir)[:code]
       git(dir, "reset", "--hard", "main")
 
