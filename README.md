@@ -272,6 +272,10 @@ Run the solver against a source file without loading or evaluating that file:
 
 ```sh
 bundle exec trustmark verify --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' examples/counts.rb
+# Mutate proved method bodies to verify ensures catches changes (rejects tautological postconditions):
+bundle exec trustmark verify --mutate --expect 'TrainingCounts#train' --expect 'TrainingCounts#untrain' examples/counts.rb
+# Guard a git branch against removed or weakened contracts, invariants, --expect entries, property tests, or verification docs:
+bundle exec trustmark guard --base origin/main
 # or, from a source checkout:
 ruby -Ilib exe/trustmark verify examples/counts.rb
 ```

@@ -225,3 +225,39 @@ single-shape restrictions noted in the historical section above) with:
   methods, cross-kind calls, and reopened-class calls fail closed. As with
   built-in Integer operators, helper composition assumes standard dispatch
   without subclass overrides or monkey-patching of the callee.
+
+## Mutation checking and oracle guard
+
+`trustmark verify --mutate` applies deterministic AST mutations to each
+`PROVED` method body (arithmetic, comparison, and boolean operators; branch
+condition negation; integer and boolean literals; unary helpers; and
+final-expression return-value perturbations) and re-verifies each mutant
+against the target method and its transitive same-file helpers. A proved method
+passes `--mutate` only when at least one mutant produces a postcondition
+(`ensures`) counterexample; side-obligation-only counterexamples (`divisor > 0`,
+`clamp` bounds, helper preconditions) and inconclusive/timeout solver verdicts
+never count as postcondition kills. Equivalent mutants may legitimately survive
+and are reported alongside the kill count. Mutation checking catches
+tautological or non-constraining postconditions; it does not prove that a
+specification is complete.
+
+`trustmark guard` (`Trustmark::OracleGuard`) compares `merge-base(base, head)..head`
+in git to detect removed or weakened contracts, added `guard` clauses on
+existing contracts or `invariant` blocks, removed or weakened `invariant`
+blocks, removed `--expect` entries (`Owner#method` / `Owner.method`), removed
+`--mutate` flags or `trustmark guard` invocations, newly added
+`Trustmark.disable!` calls, file-level early exits (`return`, `exit`, `exit!`,
+`abort`, `__END__`), weakened property tests, and deleted lines in guarded
+verification documents. It is a static diff check on git revisions and does not
+replace human review of contract intent or dynamic metaprogramming outside its
+scanned roots. Adding a new `requires` clause (such as `requires { false }`) is
+permitted under the additive-clause rule; use `trustmark verify` to catch
+vacuous preconditions on proved methods and human review for runtime-only
+contracts. Property-test tracking recognizes Minitest `def` methods (in
+`*property*` files or named `*property*`/`*exhaustive*`) and RSpec
+`it`/`specify`/`example` blocks with matching file or example names (it does
+not trace dynamic skip hooks such as `before { skip }`). Renaming or deleting a
+file that declares an `invariant` while simultaneously adding another
+`invariant` for the same owner in a second file fails closed to block
+decoy-file weakening; separate the rename or apply the override label when
+intentional.

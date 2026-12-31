@@ -1,50 +1,135 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
+
 require "optparse"
-require "trustmark/verifier"
 require "trustmark/version"
+
+USAGE = <<~TEXT
+  Usage:
+    trustmark verify [--expect OWNER#METHOD|OWNER.METHOD]... [--mutate] FILE...
+    trustmark guard [--base REF] [--head REF] [--repo DIR] [--override-label LABEL]
+    trustmark --version
+TEXT
+
+def run_verify(argv)
+  require "trustmark/verifier"
+
+  expected = []
+  mutate = false
+  options = OptionParser.new do |parser|
+    parser.banner = "Usage: trustmark verify [--expect OWNER#METHOD|OWNER.METHOD]... [--mutate] FILE..."
+    parser.on("--expect NAME", "Require exactly these proof names (repeatable)") { |name| expected << name }
+    parser.on("--mutate", "Mutate proved method bodies and fail if ensures kills 0 mutants") { mutate = true }
+  end
+  parse_verify_args!(options, argv, expected)
+
+  require "trustmark/verifier/mutator" if mutate
+  execute_verify(argv, expected, mutate)
+rescue OptionParser::ParseError => error
+  warn error.message, options
+  2
+end
+
+def parse_verify_args!(options, argv, expected)
+  options.parse!(argv)
+  raise OptionParser::MissingArgument, "FILE" if argv.empty?
+  raise OptionParser::InvalidArgument, "duplicate expected proof name" unless expected.uniq == expected
+end
+
+def execute_verify(paths, expected, mutate)
+  check = Trustmark::Verifier::Check.new
+  mutator = mutate ? Trustmark::Verifier::Mutator.new(check: check) : nil
+  results = []
+  success = true
+  paths.each do |path|
+    file_ok = verify_single_file(path, check, mutator, results)
+    success &&= file_ok
+  end
+  success &&= check_inventory(results, expected)
+  success ? 0 : 1
+end
+
+def verify_single_file(path, check, mutator, results)
+  source = File.read(path)
+  file_results = check.source(source)
+  success = print_verify_results(path, file_results, results)
+  return success unless mutator
+
+  mutation_ok = run_file_mutations(path, source, file_results, mutator)
+  success && mutation_ok
+rescue SystemCallError => error
+  warn error.message
+  false
+end
+
+def print_verify_results(path, file_results, results)
+  success = true
+  file_results.each do |result|
+    puts "#{path}:#{result.line}: #{result.status.to_s.upcase} #{result.name}: #{result.detail}"
+    results << result
+    success &&= result.status == :proved
+  end
+  success
+end
+
+def run_file_mutations(path, source, file_results, mutator)
+  success = true
+  mutator.source(source, file_results).each do |report|
+    label = report.status == :killed ? "MUTATED" : report.status.to_s.upcase
+    puts "#{path}:#{report.line}: #{label} #{report.name}: #{report.detail}"
+    success &&= report.status == :killed
+  end
+  success
+end
+
+def check_inventory(results, expected)
+  names = results.map(&:name)
+  return report_inventory_error("Duplicate proof names: refusing ambiguous results") if names.uniq.length != names.length
+  return true if expected.empty? || expected.sort == names.sort
+
+  report_inventory_error("Proof inventory mismatch: missing #{(expected - names).inspect}; unexpected #{(names - expected).inspect}")
+end
+
+def report_inventory_error(message)
+  warn message
+  false
+end
+
+def run_guard(argv)
+  require "trustmark/oracle_guard"
+
+  config = { repo: Dir.pwd }
+  options = OptionParser.new do |parser|
+    parser.banner = "Usage: trustmark guard [--base REF] [--head REF] [--repo DIR] [--override-label LABEL]"
+    parser.on("--base REF", "Base git revision to compare against") { |ref| config[:base] = ref }
+    parser.on("--head REF", "Head git revision to inspect (default: HEAD)") { |ref| config[:head] = ref }
+    parser.on("--repo DIR", "Git repository directory (default: current directory)") { |dir| config[:repo] = dir }
+    parser.on("--override-label LABEL", "PR label that permits flagged changes") { |label| config[:override_label] = label }
+  end
+  options.parse!(argv)
+  raise OptionParser::InvalidArgument, "unexpected arguments: #{argv.join(' ')}" unless argv.empty?
+
+  Trustmark::OracleGuard.run(**config)
+rescue OptionParser::ParseError => error
+  warn error.message, options
+  2
+end
 
 if ARGV == ["--version"]
   puts Trustmark::VERSION
   exit 0
 end
 
-expected = []
-options = OptionParser.new do |parser|
-  parser.banner = "Usage: trustmark verify [--expect OWNER#METHOD|OWNER.METHOD]... FILE..."
-  parser.on("--expect NAME", "Require exactly these proof names (repeatable)") { |name| expected << name }
-end
-begin
-  raise OptionParser::InvalidArgument, "expected verify" unless ARGV.shift == "verify"
-  options.parse!(ARGV)
-  raise OptionParser::MissingArgument, "FILE" if ARGV.empty?
-  raise OptionParser::InvalidArgument, "duplicate expected proof name" unless expected.uniq == expected
-rescue OptionParser::ParseError => error
-  warn error.message, options
+command = ARGV.shift
+case command
+when "verify"
+  exit run_verify(ARGV)
+when "guard"
+  exit run_guard(ARGV)
+when "-h", "--help"
+  puts USAGE
+  exit 0
+else
+  warn "invalid argument: expected verify or guard", USAGE
   exit 2
 end
-
-success = true
-results = []
-ARGV.each do |path|
-  begin
-    Trustmark::Verifier::Check.new.file(path).each do |result|
-      puts "#{path}:#{result.line}: #{result.status.to_s.upcase} #{result.name}: #{result.detail}"
-      results << result
-      success &&= result.status == :proved
-    end
-  rescue SystemCallError => error
-    warn error.message
-    success = false
-  end
-end
-names = results.map(&:name)
-if names.uniq.length != names.length
-  warn "Duplicate proof names: refusing ambiguous results"
-  success = false
-end
-unless expected.empty? || expected.sort == names.sort
-  warn "Proof inventory mismatch: missing #{(expected - names).inspect}; unexpected #{(names - expected).inspect}"
-  success = false
-end
-exit(success ? 0 : 1)
