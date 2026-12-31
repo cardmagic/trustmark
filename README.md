@@ -76,7 +76,7 @@ cd trustmark
 bundle install
 gem build trustmark-runtime.gemspec
 gem build trustmark.gemspec
-gem install --local trustmark-runtime-0.3.0.gem trustmark-0.3.0.gem
+gem install --local trustmark-runtime-0.4.0.gem trustmark-0.4.0.gem
 ```
 
 Ruby 3.3+ is required. The full gem depends on `trustmark-runtime` and Prism
