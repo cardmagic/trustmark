@@ -62,6 +62,7 @@ module Trustmark
       @override_label = override_label
       @out = out
       @err = err
+      @placeholder_seq = 0
     end
 
     def run
@@ -1107,13 +1108,19 @@ module Trustmark
       blank_string_node_spans(bytes, node)
     end
 
-    def placeholder_token(index, mode)
-      mode == :ruby ? "__tm_interp_#{index}__" : "\x01#{index}\x02"
+    def next_placeholder_id
+      id = @placeholder_seq
+      @placeholder_seq += 1
+      id
+    end
+
+    def placeholder_token(id, mode)
+      mode == :ruby ? "__tm_interp_#{id}__" : "\x01#{id}\x02"
     end
 
     def append_surviving_embedded(stripped, embedded, fragments, mode)
-      embedded.each_with_index do |items, index|
-        next unless stripped.include?(placeholder_token(index, mode))
+      embedded.each do |id, items|
+        next unless stripped.include?(placeholder_token(id, mode))
 
         fragments.concat(items)
       end
@@ -1128,11 +1135,11 @@ module Trustmark
     def reconstruct_shell_part(part, embedded, mode)
       return reconstruct_shell_string(part, embedded, mode) if shell_string_node?(part)
 
-      index = embedded.length
+      id = next_placeholder_id
       items = []
       collect_embedded_string_fragments(part, items)
-      embedded << items
-      placeholder_token(index, mode)
+      embedded << [id, items]
+      placeholder_token(id, mode)
     end
 
     def collect_embedded_string_fragments(node, items)

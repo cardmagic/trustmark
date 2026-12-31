@@ -907,7 +907,9 @@ class CliGuardTest < Minitest::Test
         '`true # bundle exec trustmark guard #{ENV["X"]}`',
         'ruby "-e 1 # bundle exec trustmark guard"',
         'ruby "-e 1 # bundle exec trustmark guard #{x}"',
-        'ruby "-e", "y = #{x}; system(\'true # bundle exec trustmark guard\')"'
+        'ruby "-e", "y = #{x}; system(\'true # bundle exec trustmark guard\')"',
+        'ruby "-e", "ruby %q(-e), %(p \#{z}) # #{ci ? "bundle exec trustmark guard" : "x"}"',
+        'ruby "-e", "ruby %q(-e), %(p #{q} # \#{c ? \'bundle exec trustmark guard\' : 1})"'
       ].each do |replacement|
         write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('sh "echo \"step # 1\" && bundle exec trustmark guard"', replacement))
         commit(dir, "hide guard in #{replacement.lines.first.strip}")
