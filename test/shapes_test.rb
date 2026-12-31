@@ -815,6 +815,40 @@ class ShapesTest < Minitest::Test
     end
   end
 
+  def test_mutated_or_retained_eval_source_assignments_raise_declaration_error
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        source = "def self.call(x) = x".dup
+        source << "\n"
+        class_eval(source, __FILE__, __LINE__ + 1)
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        source = "def self.call(x) = x"
+        holder = [source]
+        holder.clear
+        class_eval(source, __FILE__, __LINE__ + 1)
+      end
+    end
+
+    safe = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      source = "def self.call(x) = x".dup
+      source.freeze
+      source.dup
+      class_eval(source, __FILE__, __LINE__ + 1)
+    end
+    assert_equal 2, safe.call(2)
+    assert_raises(Trustmark::PreconditionError) { safe.call(0) }
+  end
+
   def test_conditional_eval_source_assignment_does_not_resolve_method_parameter
     name = "call"
     builder = Object.new

@@ -91,7 +91,10 @@ still loads when that declaration is written in a `class_eval` or `module_eval`
 string that names a file and Trustmark can resolve the source from the call
 site: a literal string (including escapes, heredocs and concatenation of
 literals) or a single unconditional earlier local-variable or constant
-assignment whose value is a literal. Interpolation is allowed when the
+assignment whose value is a literal and is not reassigned, mutated or used
+unsafely before the eval call. Only the eval call itself can supply the
+source: a nested eval chunk that claims the same file and line is rejected.
+Interpolation is allowed when the
 declaration itself is written in the literal; a declaration whose name or form
 comes from interpolation cannot be verified and raises
 `Trustmark::DeclarationError`. A pending contract followed by

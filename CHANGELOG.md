@@ -26,8 +26,11 @@
   the source from a literal string (with escapes, heredocs, concatenated
   literals, and interpolation when the declaration itself is written in the
   literal) or from a single unconditional earlier local-variable or constant
-  assignment whose value is a literal and not shadowed by a block or lambda
-  parameter. A pending contract followed by `define_singleton_method`,
+  assignment whose value is a literal, not reassigned, mutated or used
+  unsafely before the eval call, and not shadowed by a block or lambda
+  parameter. A nested eval chunk that claims the file and line of a named
+  eval call is rejected. A pending contract followed by
+  `define_singleton_method`,
   another generated singleton method, a singleton method not declared with
   `def self.x` or inside `class << self`, or a singleton declaration in a
   `class_eval` or `module_eval`

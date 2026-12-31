@@ -84,6 +84,10 @@ module Trustmark
         # creates. Reject it even when the string also declares a method with
         # the alias's name, such as a declaration in an unexecuted branch.
         return false if method.name != method.original_name
+        # An eval chunk can claim the file and line of a real class_eval call
+        # without running that call. Reject it when another eval frame is on
+        # the stack, so only the class_eval call itself can resolve.
+        return false if eval_chunk_context_outside?(frames, eval_frame)
         return true if eval_source_declares_singleton?(method, eval_frame, method.name)
 
         # A top-level script run without a source file (for example ruby -e)
@@ -93,7 +97,7 @@ module Trustmark
         if path && line && eval_frame.path == path && !File.file?(path) &&
             eval_block_definition?(method) &&
             !path.start_with?("(eval") &&
-            frames.none? { |location| eval_chunk_frame?(location) }
+            !eval_chunk_context_outside?(frames, eval_frame)
           return frames.any? do |location|
             location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
           end
@@ -115,6 +119,10 @@ module Trustmark
 
     def eval_chunk_frame?(location)
       EVAL_CHUNK_FRAME_LABELS.include?(location.base_label) || location.path.to_s.start_with?("(eval")
+    end
+
+    def eval_chunk_context_outside?(frames, eval_frame)
+      frames.any? { |location| !location.equal?(eval_frame) && eval_chunk_frame?(location) }
     end
 
     def generated_singleton_frame?(location)
@@ -165,7 +173,13 @@ module Trustmark
       if arguments
         args = eval_call_arguments(arguments)
         position = eval_first_position(args[0]) || [line, 0]
-        source = args.empty? ? nil : eval_source_value(args[0], context, position, parents)
+        previous_limit = context[:identifier_limit]
+        context[:identifier_limit] = position
+        begin
+          source = args.empty? ? nil : eval_source_value(args[0], context, position, parents)
+        ensure
+          context[:identifier_limit] = previous_limit
+        end
         calls << { source: source, file_argument: args[1] }
       end
 
@@ -239,10 +253,18 @@ module Trustmark
       rescue rescue_mod
     ].freeze
     EVAL_SCOPE_TAGS = %i[def defs class module sclass program].freeze
+    EVAL_BLOCK_TAGS = %i[do_block brace_block lambda].freeze
     EVAL_CONSTANT_SCOPE_TAGS = %i[class module sclass program].freeze
     EVAL_SOURCE_TOKEN_TYPES = %i[@ident @const @ivar @cvar @gvar].freeze
     EVAL_REFERENCE_TOKEN_TYPES = %i[@ident @const].freeze
     EVAL_STRING_METHODS = %w[freeze dup to_s].freeze
+    # Methods that read a resolved String without retaining an alias that
+    # could later be mutated.
+    EVAL_IDENTIFIER_SAFE_METHODS = %w[
+      freeze dup clone + length size bytesize empty? include? start_with?
+      end_with? match? eql? equal? frozen? encoding valid_encoding?
+      ascii_only? hash inspect
+    ].freeze
     # Interpolated spans are replaced with a non-identifier expression so they
     # cannot form a singleton method name or receiver in the reconstructed source.
     EVAL_PLACEHOLDER = "(nil)".freeze
@@ -299,7 +321,7 @@ module Trustmark
         end
 
       scopes.each do |scope|
-        candidates = eval_scope_assignments(scope, name, position)
+        candidates = eval_scope_assignments(scope, name, position, parents)
         candidates = eval_unshadowed_candidates(candidates, name, parents) if token[0] == :@ident
         next if candidates.empty?
 
@@ -308,6 +330,8 @@ module Trustmark
         candidate = candidates.first
         value = candidate[:value]
         return nil unless value
+        return nil if eval_identifier_mutated?(scope, name, token[0], candidate, position,
+                                               context[:identifier_limit] || position)
 
         key = [scope.object_id, candidate[:position], name]
         resolving = (context[:resolving] ||= {})
@@ -368,15 +392,21 @@ module Trustmark
       tokens
     end
 
-    def eval_scope_assignments(scope, name, position)
+    def eval_scope_assignments(scope, name, position, parents = [])
       found = []
-      collect_eval_assignments(scope, scope, name, found)
+      collect_eval_assignments(scope, scope, name, found, false, parents)
       found.select { |candidate| eval_position_before?(candidate[:position], position) }
     end
 
-    def collect_eval_assignments(node, root, name, found, conditional = false)
+    def collect_eval_assignments(node, root, name, found, conditional = false, parents = nil)
       return unless node.is_a?(Array)
       return if !node.equal?(root) && EVAL_SCOPE_TAGS.include?(node[0])
+      # Assignments inside a block that does not contain the reference are
+      # block-local and do not shadow the enclosing scope's binding.
+      if parents && !node.equal?(root) && EVAL_BLOCK_TAGS.include?(node[0]) &&
+          !parents.any? { |parent| parent.equal?(node) }
+        return
+      end
 
       conditional ||= EVAL_CONDITIONAL_TAGS.include?(node[0]) ||
         (node[0] == :binary && %w[&& || and or].include?(node[2]))
@@ -395,7 +425,7 @@ module Trustmark
       end
 
       node.each do |child|
-        collect_eval_assignments(child, root, name, found, conditional) if child.is_a?(Array)
+        collect_eval_assignments(child, root, name, found, conditional, parents) if child.is_a?(Array)
       end
     end
 
@@ -411,6 +441,82 @@ module Trustmark
       return true if eval_var_field_name(node) == name
 
       node.any? { |child| child.is_a?(Array) && eval_assignment_target_contains?(child, name) }
+    end
+
+    # A resolved binding only proves the evaluated source when the value stays
+    # the same literal until the eval call. Reject any other write, mutation,
+    # aliasing use, or method call that could change or retain the String.
+    def eval_identifier_mutated?(scope, name, token_type, candidate, use_position, limit)
+      limit = use_position if eval_position_before?(limit, use_position)
+      uses = []
+      collect_eval_identifier_uses(scope, scope, name, token_type, uses, [], false)
+      uses.any? do |entry|
+        position = entry[:token][2]
+        next false unless position.is_a?(Array)
+        next false unless eval_position_in_range?(position, candidate[:position], limit)
+        next false if entry[:node][0] == :var_field && position == candidate[:position]
+        next false if position == use_position
+
+        !eval_safe_identifier_use?(entry)
+      end
+    end
+
+    def collect_eval_identifier_uses(node, root, name, token_type, uses, parents, assignment_target)
+      return unless node.is_a?(Array)
+      return if !node.equal?(root) &&
+                (EVAL_SCOPE_TAGS.include?(node[0]) ||
+                 (EVAL_BLOCK_TAGS.include?(node[0]) && eval_block_binds_name?(node, name)))
+
+      tag = node[0]
+      if %i[var_ref top_const_ref var_field].include?(tag)
+        token = node[1]
+        if token.is_a?(Array) && token[0] == token_type && token[1] == name
+          uses << { node: node, token: token, parents: parents, assignment_target: assignment_target }
+        end
+      end
+
+      next_parents = parents + [node]
+      node.each_with_index do |child, index|
+        next unless child.is_a?(Array)
+
+        child_target =
+          case tag
+          when :assign, :opassign, :massign
+            index == 1
+          else
+            assignment_target
+          end
+        collect_eval_identifier_uses(child, root, name, token_type, uses, next_parents, child_target)
+      end
+    end
+
+    def eval_safe_identifier_use?(entry)
+      return false if entry[:assignment_target]
+
+      node = entry[:node]
+      parent = entry[:parents].last
+      return false unless parent
+
+      case parent[0]
+      when :call, :command_call
+        return false unless parent[1].equal?(node)
+
+        method = parent[3]
+        method.is_a?(Array) && method[0] == :@ident && EVAL_IDENTIFIER_SAFE_METHODS.include?(method[1])
+      when :binary
+        !(parent[1].equal?(node) && parent[2] == :<<)
+      when :aref, :string_embexpr, :paren
+        true
+      else
+        false
+      end
+    end
+
+    def eval_position_in_range?(position, earlier, later)
+      return false unless position.is_a?(Array) && earlier.is_a?(Array) && later.is_a?(Array)
+
+      (position[0] > earlier[0] || (position[0] == earlier[0] && position[1] >= earlier[1])) &&
+        (position[0] < later[0] || (position[0] == later[0] && position[1] <= later[1]))
     end
 
     def eval_enclosing_scope(parents)

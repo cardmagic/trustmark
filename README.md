@@ -189,7 +189,8 @@ or inside `class << self`, and to `module_function` methods, including signed
 method declared in a `class_eval` or `module_eval` string that names a file
 still loads when Trustmark can resolve the source at the call site: a literal
 string, including escapes, heredocs and concatenation of literals, or a single
-unconditional earlier local-variable or constant assignment. Interpolation is
+unconditional earlier local-variable or constant assignment that is not
+reassigned, mutated or used unsafely before the eval call. Interpolation is
 allowed when the `def self.x` or `class << self` declaration itself is
 written in the literal; a declaration whose name or form comes from
 interpolation cannot be verified and raises
