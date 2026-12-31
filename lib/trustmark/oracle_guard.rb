@@ -888,7 +888,7 @@ module Trustmark
     end
 
     def strip_comments(raw_path, source)
-      return strip_ruby_comments(source) if ruby_source_path?(raw_path)
+      return strip_ruby_comments(source).gsub(/__tm_interp_(\d+)__/, "\x01\\1\x02") if ruby_source_path?(raw_path)
       return strip_yaml_comments(source) if yaml_source_path?(raw_path)
 
       strip_hash_comments(source)
@@ -1092,7 +1092,7 @@ module Trustmark
     def sanitize_ruby_eval_arg(bytes, arg, text, embedded, fragments)
       code = text.start_with?("-e") ? text.delete_prefix("-e") : text
       stripped = strip_ruby_comments(code)
-      fragments << stripped.gsub(/__tm_interp_(\d+)__/, "\x01\\1\x02")
+      fragments << stripped
       append_surviving_embedded(stripped, embedded, fragments, :ruby)
       blank_string_node_spans(bytes, arg)
       false

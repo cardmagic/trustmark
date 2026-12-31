@@ -944,6 +944,7 @@ class CliGuardTest < Minitest::Test
           ruby "-e", "system('trustmark guard\#{flags}')"
           ruby "-e", "system('\#{bundle}trustmark guard')"
           ruby "-e", "system('trustmark verify --mutate\#{flags} --expect \#{ns}::Baz#qux x.rb')"
+          ruby "-e", "ruby %q(-e), %q(system(%q(\#{ci ? "trustmark guard" : "true"})))"
         end
       RUBY
       write(dir, "lib/ensure_contract.rb", <<~RUBY)
@@ -980,7 +981,8 @@ class CliGuardTest < Minitest::Test
         ['sh "cd pkg#{n}#x && bundle exec trustmark guard"', 'sh "true"'],
         ['ruby "-e", "system(\'trustmark guard#{flags}\')"', 'sh "true"'],
         ['ruby "-e", "system(\'#{bundle}trustmark guard\')"', 'sh "true"'],
-        ['--mutate#{flags} ', '']
+        ['--mutate#{flags} ', ''],
+        ['ruby "-e", "ruby %q(-e), %q(system(%q(#{ci ? "trustmark guard" : "true"})))"', 'sh "true"']
       ].each do |snippet, replacement|
         write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub(snippet, replacement))
         commit(dir, "remove #{snippet}")
