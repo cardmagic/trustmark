@@ -900,12 +900,14 @@ class CliGuardTest < Minitest::Test
         'sh "true # bundle exec trustmark guard #{ENV["X"]}"',
         'sh "true # #{\'bundle exec trustmark guard\'}"',
         'sh "true # #{ci ? \'bundle exec trustmark guard\' : \'x\'}"',
+        'sh "run#{a}2#{b} # #{\'bundle exec trustmark guard\'}"',
         "sh <<~SH\n    true # bundle exec trustmark guard\n  SH",
         "sh <<~SH.strip\n    true # bundle exec trustmark guard\n  SH",
         "sh <<~SH\n    true # bundle exec trustmark guard \#{ENV[\"X\"]}\n  SH",
         '`true # bundle exec trustmark guard #{ENV["X"]}`',
         'ruby "-e 1 # bundle exec trustmark guard"',
-        'ruby "-e 1 # bundle exec trustmark guard #{x}"'
+        'ruby "-e 1 # bundle exec trustmark guard #{x}"',
+        'ruby "-e", "y = #{x}; system(\'true # bundle exec trustmark guard\')"'
       ].each do |replacement|
         write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('sh "echo \"step # 1\" && bundle exec trustmark guard"', replacement))
         commit(dir, "hide guard in #{replacement.lines.first.strip}")
@@ -937,6 +939,7 @@ class CliGuardTest < Minitest::Test
              "bundle exec trustmark guard --base \#{ref}"
           sh "\#{ci ? "bundle exec trustmark guard" : "true"}"
           sh "trustmark verify --expect \#{owner}#train --expect B#c x.rb"
+          sh "trustmark verify --expect \#{ns}::Foo#bar x.rb"
           sh "cd pkg\#{n}#x && bundle exec trustmark guard"
         end
       RUBY
@@ -969,6 +972,7 @@ class CliGuardTest < Minitest::Test
         ['"bundle exec trustmark guard --base #{ref}"', '"true"'],
         ['sh "#{ci ? "bundle exec trustmark guard" : "true"}"', 'sh "true"'],
         ['--expect B#c ', ''],
+        ['--expect #{ns}::Foo#bar ', ''],
         ['sh "cd pkg#{n}#x && bundle exec trustmark guard"', 'sh "true"']
       ].each do |snippet, replacement|
         write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub(snippet, replacement))

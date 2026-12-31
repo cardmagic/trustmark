@@ -45,7 +45,7 @@ module Trustmark
     YAML_NON_COMMAND_KEYS = %w[name id description].freeze
     RUBY_EOF_BYTES = [0x00, 0x04, 0x1A].freeze
     IGNORED_AST_KEYS = %i[node_id location opening closing if_keyword then_keyword end_keyword].freeze
-    EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|=~|!~|<=|>=|<<|>>|\*\*|\[\]=?|[-+!~]@|[+\-*\/%<>&|^~]))["']?/
+    EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?(?:\x01\d+\x02)?([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|=~|!~|<=|>=|<<|>>|\*\*|\[\]=?|[-+!~]@|[+\-*\/%<>&|^~]))["']?/
     GUARD_INVOCATION_PATTERN = /\btrustmark(?:["']\s*,\s*["']|\s+)guard\b/
 
     Finding = Data.define(:kind, :detail)
@@ -1082,7 +1082,7 @@ module Trustmark
       return false unless shell_string_node?(arg)
 
       embedded = []
-      text = reconstruct_shell_string(arg, embedded)
+      text = reconstruct_shell_string(arg, embedded, :ruby)
       return true if text == "-e"
       return sanitize_ruby_eval_arg(bytes, arg, text, embedded, fragments) if after_dash_e || text.start_with?("-e")
 
@@ -1093,42 +1093,46 @@ module Trustmark
       code = text.start_with?("-e") ? text.delete_prefix("-e") : text
       stripped = strip_ruby_comments(code)
       fragments << stripped
-      append_surviving_embedded(stripped, embedded, fragments)
+      append_surviving_embedded(stripped, embedded, fragments, :ruby)
       blank_string_node_spans(bytes, arg)
       false
     end
 
     def process_shell_string_node(bytes, node, fragments)
       embedded = []
-      unescaped = reconstruct_shell_string(node, embedded)
+      unescaped = reconstruct_shell_string(node, embedded, :shell)
       stripped = strip_hash_comments(unescaped)
       fragments << stripped
-      append_surviving_embedded(stripped, embedded, fragments)
+      append_surviving_embedded(stripped, embedded, fragments, :shell)
       blank_string_node_spans(bytes, node)
     end
 
-    def append_surviving_embedded(stripped, embedded, fragments)
+    def placeholder_token(index, mode)
+      mode == :ruby ? "__tm_interp_#{index}__" : "\x01#{index}\x02"
+    end
+
+    def append_surviving_embedded(stripped, embedded, fragments, mode)
       embedded.each_with_index do |items, index|
-        next unless stripped.include?("\x01#{index}\x01")
+        next unless stripped.include?(placeholder_token(index, mode))
 
         fragments.concat(items)
       end
     end
 
-    def reconstruct_shell_string(node, embedded)
+    def reconstruct_shell_string(node, embedded, mode)
       return decode_text(node.unescaped) if node.is_a?(Prism::StringNode) || node.is_a?(Prism::XStringNode)
 
-      node.parts.map { |part| reconstruct_shell_part(part, embedded) }.join
+      node.parts.map { |part| reconstruct_shell_part(part, embedded, mode) }.join
     end
 
-    def reconstruct_shell_part(part, embedded)
-      return reconstruct_shell_string(part, embedded) if shell_string_node?(part)
+    def reconstruct_shell_part(part, embedded, mode)
+      return reconstruct_shell_string(part, embedded, mode) if shell_string_node?(part)
 
       index = embedded.length
       items = []
       collect_embedded_string_fragments(part, items)
       embedded << items
-      "\x01#{index}\x01"
+      placeholder_token(index, mode)
     end
 
     def collect_embedded_string_fragments(node, items)
@@ -1140,9 +1144,9 @@ module Trustmark
 
     def collect_embedded_shell_string(node, items)
       nested_embedded = []
-      stripped = strip_hash_comments(reconstruct_shell_string(node, nested_embedded))
+      stripped = strip_hash_comments(reconstruct_shell_string(node, nested_embedded, :shell))
       items << stripped
-      append_surviving_embedded(stripped, nested_embedded, items)
+      append_surviving_embedded(stripped, nested_embedded, items, :shell)
     end
 
     def blank_string_node_spans(bytes, node)
