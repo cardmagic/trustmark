@@ -40,8 +40,10 @@ module Trustmark
     RSPEC_SKIPPED_NAMES = %i[xit xspecify xexample].freeze
     RSPEC_GROUP_NAMES = %i[describe context].freeze
     RSPEC_SKIPPED_GROUP_NAMES = %i[xdescribe xcontext].freeze
+    SHELL_EXEC_NAMES = %i[sh system exec].freeze
+    RUBY_EOF_BYTES = [0x00, 0x04, 0x1A].freeze
     IGNORED_AST_KEYS = %i[node_id location opening closing if_keyword then_keyword end_keyword].freeze
-    EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|<=|>=|<<|>>|\*\*|\[\]=?|[-+!~]@|[+\-*\/%<>&|^~]))["']?/
+    EXPECT_PATTERN = /--expect(?:\s*=\s*|\s+|["']\s*,\s*["'])["']?([A-Za-z0-9_:]+[#.](?:[A-Za-z0-9_]+[?!=]?|<=>|===|==|!=|=~|!~|<=|>=|<<|>>|\*\*|\[\]=?|[-+!~]@|[+\-*\/%<>&|^~]))["']?/
     GUARD_INVOCATION_PATTERN = /\btrustmark(?:["']\s*,\s*["']|\s+)guard\b/
 
     Finding = Data.define(:kind, :detail)
@@ -275,11 +277,27 @@ module Trustmark
     def named_invariant_findings(before_invariants, after_invariants, reverse_renames)
       findings = []
       before_invariants.each do |key, before_list|
-        after_pool = Array(after_invariants[key]).dup
+        after_all = Array(after_invariants[key])
+        after_pool = after_all.dup
         moved = match_same_path_invariants(findings, key, before_list, after_pool, reverse_renames)
         match_moved_invariants(findings, key, moved, after_pool)
+        append_split_invariant_findings(findings, key, before_list, after_all)
       end
       findings
+    end
+
+    def append_split_invariant_findings(findings, key, before_list, after_all)
+      return unless after_all.length > before_list.length
+
+      after_paths = after_all.map { |rec| rec[:path] }
+      return if before_list.all? { |rec| after_paths.include?(rec[:path]) }
+
+      after_all.each do |after_rec|
+        preserved = before_list.any? { |before_rec| clauses_preserved?(before_rec[:clauses], after_rec[:clauses]) }
+        next if preserved
+
+        append_invariant_finding(findings, key, after_rec)
+      end
     end
 
     def match_same_path_invariants(findings, key, before_list, after_pool, reverse_renames)
@@ -374,6 +392,10 @@ module Trustmark
         collect_statement_list(node.body&.body, raw_path, shown_path, area, next_owner, false, records, source)
       when Prism::SingletonClassNode
         collect_statement_list(node.body&.body, raw_path, shown_path, area, owner, true, records, source)
+      when Prism::ConstantWriteNode
+        collect_const_assigned_declarations(node.name.to_s, node.value, raw_path, shown_path, area, owner, singleton, records, source)
+      when Prism::ConstantPathWriteNode
+        collect_const_assigned_declarations(constant_path_name(node.target), node.value, raw_path, shown_path, area, owner, singleton, records, source)
       when Prism::CallNode
         collect_call_declarations(node, raw_path, shown_path, area, owner, singleton, records, source)
       else
@@ -381,6 +403,18 @@ module Trustmark
           collect_node_declarations(child, raw_path, shown_path, area, owner, singleton, records, source)
         end
       end
+    end
+
+    def collect_const_assigned_declarations(const_name, value_node, raw_path, shown_path, area, owner, singleton, records, source)
+      return collect_named_constructor_block(value_node, raw_path, shown_path, area, owner + [const_name], records, source) if constructor_class_block?(value_node)
+
+      collect_node_declarations(value_node, raw_path, shown_path, area, owner, singleton, records, source)
+    end
+
+    def collect_named_constructor_block(node, raw_path, shown_path, area, next_owner, records, source)
+      body = node.block&.body
+      statements = body.is_a?(Prism::StatementsNode) ? body.body : Array(body)
+      collect_statement_list(statements, raw_path, shown_path, area, next_owner, false, records, source)
     end
 
     def collect_call_declarations(node, raw_path, shown_path, area, owner, singleton, records, source)
@@ -596,6 +630,12 @@ module Trustmark
     def anonymous_class_block?(node)
       return false unless node.is_a?(Prism::CallNode) && node.block.is_a?(Prism::BlockNode)
       return true if EVAL_BLOCK_NAMES.include?(node.name)
+
+      constructor_class_block?(node)
+    end
+
+    def constructor_class_block?(node)
+      return false unless node.is_a?(Prism::CallNode) && node.block.is_a?(Prism::BlockNode)
       return true if node.name == :new && const_receiver_named?(node.receiver, CLASS_CONSTRUCTORS)
 
       node.name == :define && const_receiver_named?(node.receiver, ["Data"])
@@ -686,8 +726,8 @@ module Trustmark
     end
 
     def append_end_marker_finding(findings, before_bytes, after_bytes, shown_path)
-      before_line = before_bytes ? end_marker_line(decode_text(before_bytes)) : nil
-      after_line = end_marker_line(decode_text(after_bytes))
+      before_line = before_bytes ? end_marker_line(before_bytes) : nil
+      after_line = end_marker_line(after_bytes)
       return unless after_line
       return if before_line && after_line >= before_line
 
@@ -751,8 +791,19 @@ module Trustmark
       %i[exit exit! abort].include?(node.name)
     end
 
-    def end_marker_line(source)
-      source.lines.index { |line| line.match?(/\A__END__\r?\n?\z/) }&.+(1)
+    def end_marker_line(bytes)
+      ruby_eof_marker(bytes)&.first
+    end
+
+    def ruby_eof_marker(bytes)
+      raw = bytes.b
+      lex = Prism.lex(raw)
+      return [lex.data_loc.start_line, lex.data_loc.start_offset] if lex.data_loc
+
+      eof_token = lex.value.last&.first
+      return nil unless eof_token && RUBY_EOF_BYTES.include?(raw.getbyte(eof_token.location.start_offset))
+
+      [eof_token.location.start_line, eof_token.location.start_offset]
     end
 
     def expect_findings(base_rev, head_rev)
@@ -816,7 +867,40 @@ module Trustmark
     end
 
     def strip_hash_comments(source)
-      source.each_line.map { |line| line.sub(/(?:\A|\s)#[^\r\n]*/, "") }.join
+      source.each_line.map { |line| strip_shell_comment_line(line) }.join
+    end
+
+    def strip_shell_comment_line(line)
+      quote = nil
+      escaped = false
+      prev = nil
+      line.each_char.with_index do |ch, index|
+        return line[0, index] + line_ending(line) if shell_comment_start?(ch, quote, escaped, prev)
+
+        quote, escaped = advance_shell_quote(ch, quote, escaped)
+        prev = ch
+      end
+      line
+    end
+
+    def shell_comment_start?(ch, quote, escaped, prev)
+      ch == "#" && quote.nil? && !escaped && (prev.nil? || prev.match?(/[\s;|&(`]/))
+    end
+
+    def advance_shell_quote(ch, quote, escaped)
+      return [quote, false] if escaped
+      return [quote, true] if ch == "\\" && quote != "'"
+      return [ch, false] if quote.nil? && (ch == "'" || ch == '"')
+      return [nil, false] if quote == ch
+
+      [quote, false]
+    end
+
+    def line_ending(line)
+      return "\r\n" if line.end_with?("\r\n")
+      return "\n" if line.end_with?("\n")
+
+      ""
     end
 
     def ruby_source_path?(raw_path)
@@ -825,15 +909,63 @@ module Trustmark
     end
 
     def strip_ruby_comments(source)
-      parsed = Prism.parse(source.b)
-      return strip_hash_comments(source) unless parsed.success?
+      bytes = truncate_at_ruby_eof(source.b)
+      parsed = Prism.parse(bytes)
+      return strip_hash_comments(decode_text(bytes)) unless parsed.success?
 
-      bytes = source.b
-      parsed.comments.each do |comment|
+      blank_ruby_comments(bytes, parsed.comments)
+      blank_shell_string_comments(bytes, parsed.value)
+      decode_text(bytes)
+    end
+
+    def truncate_at_ruby_eof(bytes)
+      marker = ruby_eof_marker(bytes)
+      return bytes unless marker
+
+      bytes.byteslice(0, marker.last)
+    end
+
+    def blank_ruby_comments(bytes, comments)
+      comments.each do |comment|
         loc = comment.location
         bytes[loc.start_offset, loc.length] = " " * loc.length
       end
-      decode_text(bytes)
+    end
+
+    def blank_shell_string_comments(bytes, node)
+      return unless node.is_a?(Prism::Node)
+
+      blank_xstring_comment(bytes, node) if node.is_a?(Prism::XStringNode)
+      blank_shell_call_args(bytes, node) if shell_exec_call?(node)
+      node.compact_child_nodes.each { |child| blank_shell_string_comments(bytes, child) }
+    end
+
+    def shell_exec_call?(node)
+      node.is_a?(Prism::CallNode) && node.receiver.nil? && SHELL_EXEC_NAMES.include?(node.name)
+    end
+
+    def blank_shell_call_args(bytes, node)
+      args = node.arguments&.arguments || []
+      args.each do |arg|
+        blank_string_literal_comment(bytes, arg) if arg.is_a?(Prism::StringNode)
+      end
+    end
+
+    def blank_xstring_comment(bytes, node)
+      blank_loc_shell_comment(bytes, node.content_loc) if node.content_loc
+    end
+
+    def blank_string_literal_comment(bytes, node)
+      blank_loc_shell_comment(bytes, node.content_loc) if node.content_loc
+    end
+
+    def blank_loc_shell_comment(bytes, loc)
+      content = decode_text(bytes.byteslice(loc.start_offset, loc.length))
+      stripped = strip_hash_comments(content)
+      return if stripped == content
+
+      padded = stripped.b.ljust(loc.length, " ".b).byteslice(0, loc.length)
+      bytes[loc.start_offset, loc.length] = padded
     end
 
     def workflow_or_rake_path?(raw_path)
@@ -965,7 +1097,7 @@ module Trustmark
 
       label = rspec_example_label(node)
       next_owner = label ? owner + [label] : owner
-      skipped = group_skipped || RSPEC_SKIPPED_GROUP_NAMES.include?(node.name) || has_skip_keyword?(node)
+      skipped = group_skipped || RSPEC_SKIPPED_GROUP_NAMES.include?(node.name) || has_skip_metadata?(node)
       [next_owner, skipped]
     end
 
@@ -981,7 +1113,7 @@ module Trustmark
       return unless property_test?(shown_path, label)
 
       body_node = node.block.body
-      skipped = group_skipped || RSPEC_SKIPPED_NAMES.include?(node.name) || has_skip_keyword?(node) || contains_skip_call?(body_node)
+      skipped = group_skipped || RSPEC_SKIPPED_NAMES.include?(node.name) || has_skip_metadata?(node) || contains_skip_call?(body_node)
       entries[[shown_path, owner.join("::"), label]] << {
         path: shown_path,
         line: node.location.start_line,
@@ -991,12 +1123,18 @@ module Trustmark
       }
     end
 
-    def has_skip_keyword?(node)
+    def has_skip_metadata?(node)
       args = node.arguments&.arguments || []
+      return true if args.any? { |arg| skip_symbol_arg?(arg) }
+
       kw = args.last
       return false unless kw.is_a?(Prism::KeywordHashNode)
 
       kw.elements.any? { |elem| skip_assoc?(elem) }
+    end
+
+    def skip_symbol_arg?(arg)
+      arg.is_a?(Prism::SymbolNode) && %i[skip pending].include?(arg.unescaped.to_sym)
     end
 
     def skip_assoc?(elem)
@@ -1008,7 +1146,7 @@ module Trustmark
 
     def rspec_example_label(node)
       first = node.arguments&.arguments&.first
-      return nil if first.nil? || first.is_a?(Prism::KeywordHashNode)
+      return nil if first.nil? || first.is_a?(Prism::KeywordHashNode) || skip_symbol_arg?(first)
       return decode_text(first.unescaped) if first.is_a?(Prism::StringNode)
 
       decode_text(first.location.slice)
@@ -1019,13 +1157,13 @@ module Trustmark
       return unless property_test?(shown_path, method_name)
 
       body_ast = normalize_ast(def_node.body).inspect
-      entries[[shown_path, owner.join("::"), method_name]] << {
+      entries[[shown_path, owner.join("::"), method_name]] = [{
         path: shown_path,
         line: def_node.location.start_line,
         body: body_ast,
         samples: collect_sample_counts(def_node.body),
         skipped: contains_skip_call?(def_node.body)
-      }
+      }]
     end
 
     def property_test?(path, method_name)

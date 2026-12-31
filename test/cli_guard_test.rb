@@ -717,6 +717,125 @@ class CliGuardTest < Minitest::Test
     end
   end
 
+  def test_rakefile_eof_bytes_redefined_property_def_quoted_hash_and_remaining_variants
+    with_repo do |dir|
+      write(dir, ".github/workflows/ci.yml", <<~YAML)
+        name: CI
+        jobs:
+          guard:
+            steps:
+              - run: echo 'step # 1' && bundle exec trustmark guard --base origin/main
+              - run: bundle exec trustmark verify --expect 'Matcher#=~' lib/counter.rb
+      YAML
+      write(dir, "lib/structs.rb", <<~RUBY)
+        module M
+          A = Struct.new(:v) do
+            extend Trustmark
+            contract do
+              ensures { |r| r == 1 }
+            end
+            def call = 1
+          end
+        end
+      RUBY
+      write(dir, "spec/property_meta_spec.rb", <<~RUBY)
+        RSpec.describe "Group" do
+          it "property check" do
+            500.times { |n| n }
+          end
+        end
+      RUBY
+      commit(dir, "add baseline for variant regressions")
+      git(dir, "branch", "-f", "main", "HEAD")
+
+      # Quoted `#` in YAML command must NOT false-positive
+      assert_equal 0, run_cli_guard(dir)[:code]
+
+      # Top-level NUL or ^D byte at start of Rakefile must FAIL
+      ["\x00\n", "\x04\n"].each do |prefix|
+        File.binwrite(File.join(dir, "Rakefile"), prefix.b + BASE_FILES.fetch("Rakefile").b)
+        commit(dir, "prefix rakefile with eof byte")
+        res = run_cli_guard(dir)
+        assert_equal 1, res[:code], res[:output]
+        git(dir, "reset", "--hard", "main")
+      end
+
+      # Second weak `def` overriding a Minitest property test must FAIL
+      write(dir, "test/property_counter_test.rb", BASE_FILES.fetch("test/property_counter_test.rb").sub(
+        "\nend\n",
+        "\n  def test_property_nonnegative\n    1.times { |n| n }\n  end\nend\n"
+      ))
+      commit(dir, "redefine property method weakly")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # RSpec :skip symbol metadata on `it` and `RSpec.describe` must FAIL
+      write(dir, "spec/property_meta_spec.rb", File.read(File.join(dir, "spec/property_meta_spec.rb")).sub('it "property check" do', 'it "property check", :skip do'))
+      commit(dir, "skip via symbol metadata on it")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      write(dir, "spec/property_meta_spec.rb", File.read(File.join(dir, "spec/property_meta_spec.rb")).sub('RSpec.describe "Group" do', 'RSpec.describe "Group", :skip do'))
+      commit(dir, "skip via symbol metadata on describe")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Weakening Struct A while adding Struct B decoy with A's original contract must FAIL
+      write(dir, "lib/structs.rb", <<~RUBY)
+        module M
+          A = Struct.new(:v) do
+            extend Trustmark
+            contract do
+              ensures { |r| true }
+            end
+            def call = 1
+          end
+          B = Struct.new(:w) do
+            extend Trustmark
+            contract do
+              ensures { |r| r == 1 }
+            end
+            def call = 1
+          end
+        end
+      RUBY
+      commit(dir, "weaken Struct A with Struct B decoy")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Renamed file with weakened invariant + full decoy copy of original must FAIL
+      FileUtils.mv(File.join(dir, "lib/counter.rb"), File.join(dir, "lib/counter_v2.rb"))
+      write(dir, "lib/counter_v2.rb", File.read(File.join(dir, "lib/counter_v2.rb")).sub("check { @total >= 0 }", "check { true }"))
+      write(dir, "lib/z_full_decoy.rb", BASE_FILES.fetch("lib/counter.rb"))
+      commit(dir, "rename weaken invariant with full decoy")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Semicolon shell comment `true;# trustmark guard` must FAIL
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub(
+        "echo 'step # 1' && bundle exec trustmark guard --base origin/main",
+        "true;# bundle exec trustmark guard --base origin/main"
+      ))
+      commit(dir, "hide guard behind semicolon shell comment")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Removing Matcher#=~ --expect must FAIL
+      write(dir, ".github/workflows/ci.yml", File.read(File.join(dir, ".github/workflows/ci.yml")).sub("Matcher#=~", "Matcher#other"))
+      commit(dir, "remove =~ expect")
+      assert_equal 1, run_cli_guard(dir)[:code]
+      git(dir, "reset", "--hard", "main")
+
+      # Rakefile `sh "true # trustmark guard"` must not count as active guard
+      write(dir, "Rakefile", BASE_FILES.fetch("Rakefile") + "\ntask :g do\n  sh \"bundle exec trustmark guard\"\nend\n")
+      commit(dir, "add rake sh guard")
+      git(dir, "branch", "-f", "main", "HEAD")
+      write(dir, "Rakefile", File.read(File.join(dir, "Rakefile")).sub('sh "bundle exec trustmark guard"', 'sh "true # bundle exec trustmark guard"'))
+      commit(dir, "comment out sh guard")
+      assert_equal 1, run_cli_guard(dir)[:code]
+    end
+  end
+
   private
 
   def guard_change(path, contents, labels: [], extra_args: [])
