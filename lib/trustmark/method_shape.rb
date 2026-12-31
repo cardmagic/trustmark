@@ -235,7 +235,8 @@ module Trustmark
     end
 
     EVAL_CONDITIONAL_TAGS = %i[
-      if if_mod unless unless_mod case when in while while_mod until until_mod for rescue rescue_mod
+      if if_mod unless unless_mod case when in while while_mod until until_mod for
+      rescue rescue_mod
     ].freeze
     EVAL_SCOPE_TAGS = %i[def defs class module sclass program].freeze
     EVAL_CONSTANT_SCOPE_TAGS = %i[class module sclass program].freeze
@@ -336,7 +337,9 @@ module Trustmark
       return nil unless block
 
       tokens = eval_parameter_tokens(block[1])
-      tokens.select { |token| token[1] == name }.map { |token| token[2] }.compact.min_by { |position| position }
+      tokens.select { |token| token[1] == name }
+            .filter_map { |token| token[2] }
+            .min_by { |position| position }
     end
 
     def eval_block_binds_name?(node, name)
