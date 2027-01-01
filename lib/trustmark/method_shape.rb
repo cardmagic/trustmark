@@ -1065,9 +1065,10 @@ module Trustmark
         end
       end
       return false unless matched_frame
+      return true if eval_active_helper_defines?(method, frames, index, matched_sequences)
       return :eval_string_source if eval_string_literal_declares?(matched_sequences, method)
 
-      eval_active_helper_defines?(method, frames, index, matched_sequences)
+      false
     rescue StandardError
       false
     end
@@ -1136,12 +1137,16 @@ module Trustmark
 
     def sexp_declares_self_singleton?(node, name, singleton)
       return false unless node.is_a?(Array)
+      return false if %i[class module].include?(node[0])
 
       if node[0] == :sclass
-        inner = singleton || ripper_self_ref?(node[1])
+        return false if singleton
+
+        inner = ripper_self_ref?(node[1])
         return true if sexp_declares_self_singleton?(node[2], name, inner)
       elsif node[0] == :defs
-        return true if node[3].is_a?(Array) && node[3][1] == name && ripper_self_ref?(node[1])
+        return true if !singleton && node[3].is_a?(Array) && node[3][1] == name &&
+          ripper_self_ref?(node[1])
       elsif node[0] == :def
         return true if singleton && node[1].is_a?(Array) && node[1][1] == name
       end
@@ -1177,6 +1182,7 @@ module Trustmark
       return false unless name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
 
       ObjectSpace.each_object(Module) do |mod|
+        next if mod.singleton_class?
         next unless helper_method_defined_on?(mod, name)
 
         unbound = begin
@@ -1227,6 +1233,7 @@ module Trustmark
 
     def eval_frame_method_calls?(frame, name, symbol)
       ObjectSpace.each_object(Module) do |mod|
+        next if mod.singleton_class?
         next unless helper_method_defined_on?(mod, name)
 
         unbound = begin
@@ -1280,10 +1287,17 @@ module Trustmark
         next false unless callinfo.is_a?(Hash)
 
         mid = callinfo[:mid]
-        break true if mid == symbol
-        break true if %i[send public_send __send__].include?(mid) &&
-          recent.any? { |value| value.to_s == symbol.to_s }
-
+        if mid == symbol
+          recent.clear
+          break true
+        end
+        if %i[send public_send __send__].include?(mid)
+          sent = recent.first
+          recent.clear
+          break true if sent && sent.to_s == symbol.to_s
+        else
+          recent.clear
+        end
         false
       end
       found || sequence.each_child.any? { |child| iseq_calls_method?(child, symbol, line) }
