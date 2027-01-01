@@ -689,6 +689,30 @@ class ShapesTest < Minitest::Test
     assert_raises(Trustmark::PreconditionError) { klass.call(-1) }
   end
 
+  def test_named_eval_string_inside_module_eval_block_loads_and_enforces
+    plain_class = Module.new
+    class_string = plain_class.module_eval do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    end
+    assert_equal 2, class_string.call(2)
+    assert_raises(Trustmark::PreconditionError) { class_string.call(-1) }
+
+    plain_module = Module.new
+    module_string = plain_module.module_eval do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        module_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    end
+    assert_equal 3, module_string.call(3)
+    assert_raises(Trustmark::PreconditionError) { module_string.call(-1) }
+  end
+
   def test_plain_class_eval_block_allows_named_eval_string_but_string_spoof_rejects
     plain = Module.new
     klass = plain.class_eval do

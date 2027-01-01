@@ -163,13 +163,14 @@ module Trustmark
     ].freeze
 
     def eval_chunk_frame?(location)
-      return false if eval_block_class_eval_frame?(location)
+      return false if eval_block_eval_frame?(location)
 
       EVAL_CHUNK_FRAME_LABELS.include?(location.base_label) || location.path.to_s.start_with?("(eval")
     end
 
-    def eval_block_class_eval_frame?(location)
-      return false unless location.base_label == "class_eval"
+    def eval_block_eval_frame?(location)
+      label = location.base_label
+      return false unless EVAL_FRAME_LABELS.include?(label)
 
       path = location.path
       line = location.lineno
@@ -181,9 +182,9 @@ module Trustmark
 
       sexp = Ripper.sexp(source)
       return false unless sexp
-      return false unless eval_ident_occurrences_at(sexp, line, "class_eval") == 1
+      return false unless eval_ident_occurrences_at(sexp, line, label) == 1
 
-      eval_block_class_eval_call_at?(sexp, line)
+      eval_block_eval_call_at?(sexp, line, label)
     rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError, SystemStackError
       false
     end
@@ -201,28 +202,28 @@ module Trustmark
       count
     end
 
-    def eval_block_class_eval_call_at?(node, line)
+    def eval_block_eval_call_at?(node, line, label)
       return false unless node.is_a?(Array)
 
       case node[0]
       when :method_add_block
-        return true if eval_plain_block_call_at?(node[1], line, "class_eval")
+        return true if eval_plain_block_call_at?(node[1], line, label)
       when :method_add_arg
-        if eval_call_name_token_at_line?(node[1], line, "class_eval") && eval_block_pass_only_arguments?(node[2])
+        if eval_call_name_token_at_line?(node[1], line, label) && eval_block_pass_only_arguments?(node[2])
           return true
         end
       when :command
-        if eval_ident_token_at_line?(node[1], line, "class_eval") && eval_block_pass_only_arguments?(node[2])
+        if eval_ident_token_at_line?(node[1], line, label) && eval_block_pass_only_arguments?(node[2])
           return true
         end
       when :command_call
-        if eval_ident_token_at_line?(node[3], line, "class_eval") && eval_block_pass_only_arguments?(node[4])
+        if eval_ident_token_at_line?(node[3], line, label) && eval_block_pass_only_arguments?(node[4])
           return true
         end
       end
 
       node.each do |child|
-        return true if child.is_a?(Array) && eval_block_class_eval_call_at?(child, line)
+        return true if child.is_a?(Array) && eval_block_eval_call_at?(child, line, label)
       end
       false
     end
