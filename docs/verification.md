@@ -100,7 +100,10 @@ assignment whose value is a literal and is not reassigned, mutated or used
 unsafely before the eval call. The same limit applies to `module_eval`. A
 declaration assembled by interpolation is not guaranteed to be detected. Only
 the eval call itself can supply the source: a nested eval chunk that claims the
-same file and line is rejected. A pending contract is also rejected when
+same file and line is rejected. That rejection is a fail-closed check rather
+than a security boundary: deliberate spoofs, such as a chunk that captures the
+real source string or builds it from a constant, can still load. A pending
+contract is also rejected when
 followed by a singleton declaration in a `class_eval` or `module_eval` string
 that does not name a file or whose source Trustmark cannot resolve; that raises
 `Trustmark::DeclarationError` at load.

@@ -13,7 +13,10 @@
   used unsafely before the eval call, and not shadowed by a block or lambda
   parameter. A declaration assembled by interpolation is not guaranteed to be
   detected. A nested eval chunk that claims the file and line of a named eval
-  call is rejected. A pending contract followed by `define_singleton_method`,
+  call is rejected. That rejection is a fail-closed check rather than a
+  security boundary: deliberate spoofs, such as a chunk that captures the real
+  source string or builds it from a constant, can still load. A pending
+  contract followed by `define_singleton_method`,
   another generated singleton method, a singleton method not declared with
   `def self.x` or inside `class << self`, or a singleton declaration in a
   `class_eval` or `module_eval` string that does not name a file or whose
