@@ -840,14 +840,13 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(dir) if dir && File.directory?(dir)
   end
 
-  def test_eval_call_tracking_cleans_up_after_errors_and_isolates_threads_and_fibers
+  def test_named_eval_strings_work_after_errors_and_isolate_threads_and_fibers
     assert_raises(RuntimeError) do
       Class.new do
         extend Trustmark
         class_eval("raise 'eval boom'")
       end
     end
-    assert_nil Trustmark::MethodShape.active_eval_call
 
     assert_raises(RuntimeError) do
       Class.new do
@@ -855,7 +854,6 @@ class ShapesTest < Minitest::Test
         class_eval { raise "block boom" }
       end
     end
-    assert_nil Trustmark::MethodShape.active_eval_call
 
     klass = Class.new do
       extend Trustmark
@@ -885,7 +883,6 @@ class ShapesTest < Minitest::Test
       class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
     end
     assert_equal 3, other_thread_klass.call(3)
-    assert_nil Trustmark::MethodShape.active_eval_call
     release << true
     assert_equal :ok, thread.value
 
@@ -906,7 +903,6 @@ class ShapesTest < Minitest::Test
       class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
     end
     assert_equal 4, other_fiber_klass.call(4)
-    assert_nil Trustmark::MethodShape.active_eval_call
     assert_equal :ok, fiber.resume
   ensure
     $trustmark_eval_test_release << true if $trustmark_eval_test_release
@@ -1018,6 +1014,70 @@ class ShapesTest < Minitest::Test
       end
     RUBY
     assert indented_status.success?, indented_output
+  end
+
+  def test_stdin_script_class_eval_and_module_eval_blocks_load_but_strings_raise
+    lib = File.expand_path("../lib", __dir__)
+    script = <<~'RUBY'
+      require "trustmark"
+
+      def reject(label)
+        yield
+        warn "#{label}: loaded"
+        exit 1
+      rescue Trustmark::DeclarationError
+      end
+
+      block_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval { def self.inc(x) = x }
+      end
+      module_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        module_eval { def self.inc(x) = x }
+      end
+      proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(&proc { def self.inc(x) = x })
+      end
+      eval_proc = eval("proc { def self.inc(x) = x }", binding, __FILE__, __LINE__)
+      eval_proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+      end
+      eval_proc_klass.class_eval(&eval_proc)
+
+      reject("class_eval string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+        end
+      end
+      reject("module_eval string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          module_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+        end
+      end
+
+      [block_klass, module_klass, proc_klass, eval_proc_klass].each do |klass|
+        raise "wrong return" unless klass.inc(2) == 2
+        begin
+          klass.inc(-1)
+          raise "missing precondition"
+        rescue Trustmark::PreconditionError
+        end
+      end
+      puts "OK"
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
+    assert status.success?, output
+    assert_includes output, "OK"
   end
 
   def test_one_line_file_less_script_rejects_eval_strings_but_keeps_class_eval_block

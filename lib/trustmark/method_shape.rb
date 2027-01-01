@@ -69,11 +69,7 @@ module Trustmark
     end
 
     def declared_singleton_method?(method)
-      raw_frames = caller_locations(1, 64) || []
-      active_call = active_eval_call
-      frames = raw_frames
-      frames = frames.reject { |location| wrapper_eval_frame?(location) } if active_call
-      return false if active_call && active_call[:caller].nil?
+      frames = caller_locations(1, 64) || []
       return false if frames.any? { |location| generated_singleton_frame?(location) }
 
       name = method.original_name
@@ -82,11 +78,7 @@ module Trustmark
         return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
       end
 
-      eval_frame = if active_call
-        active_call[:caller]
-      else
-        frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
-      end
+      eval_frame = frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
       if eval_frame
         # An eval-string alias names its original method, not the method it
         # creates. Reject it even when the string also declares a method with
@@ -95,7 +87,7 @@ module Trustmark
         # An eval chunk can claim the file and line of a real class_eval call
         # without running that call. Reject it when another eval frame is on
         # the stack, so only the class_eval call itself can resolve.
-        return false if eval_chunk_context_outside?(frames, eval_frame, raw_frames)
+        return false if eval_chunk_context_outside?(frames, eval_frame)
         return true if eval_source_declares_singleton?(method, eval_frame, method.name)
 
         # A top-level script run without a source file (for example ruby -e)
@@ -116,46 +108,9 @@ module Trustmark
       frames.none? { |location| File.file?(location.path) && !location.path.include?("/lib/trustmark/") }
     end
 
-    RUNTIME_PATH = File.expand_path("runtime.rb", __dir__).freeze
     EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
     EVAL_BLOCK_FRAME_LABELS = %w[class_eval module_eval instance_eval].freeze
     EVAL_CHUNK_FRAME_LABELS = %w[eval instance_eval class_eval module_eval].freeze
-    EVAL_CALL_KEY = :__trustmark_eval_calls
-
-    def begin_eval_call(kind, string, caller_location)
-      stack = (Thread.current[EVAL_CALL_KEY] ||= [])
-      stack.push({ kind: kind, string: string, caller: caller_location })
-      nil
-    end
-
-    def end_eval_call
-      stack = Thread.current[EVAL_CALL_KEY]
-      return unless stack
-
-      stack.pop
-      Thread.current[EVAL_CALL_KEY] = nil if stack.empty?
-      nil
-    end
-
-    def active_eval_call
-      stack = Thread.current[EVAL_CALL_KEY]
-      stack && stack.last
-    end
-
-    def eval_string_active?
-      stack = Thread.current[EVAL_CALL_KEY] || []
-      stack.any? { |call| call[:string] }
-    end
-
-    def tracked_eval_chunk_outside?
-      stack = Thread.current[EVAL_CALL_KEY] || []
-      stack[0...-1].any? { |call| call[:string] }
-    end
-
-    def wrapper_eval_frame?(location)
-      EVAL_FRAME_LABELS.include?(location.base_label) &&
-        (location.path == RUNTIME_PATH || location.label.start_with?("Trustmark::CheckedDSL#"))
-    end
 
     GENERATED_SINGLETON_FRAME_LABELS = %w[
       define_singleton_method define_method attr attr_reader attr_writer attr_accessor alias_method
@@ -275,26 +230,7 @@ module Trustmark
       arguments[1].is_a?(Array) && arguments[1].empty? && arguments[2].is_a?(Array)
     end
 
-    def eval_chunk_context_outside?(frames, eval_frame, raw_frames = frames)
-      return true if tracked_eval_chunk_outside?
-
-      if active_eval_call && !raw_frames.equal?(frames)
-        wrapper_index = raw_frames.index { |location| wrapper_eval_frame?(location) }
-        if wrapper_index
-          # Frames above the first wrapper are the active call's own compiled
-          # frames, except nested raw eval chunks executed inside its source.
-          # The own frames' labels differ across Ruby versions, so ignore only
-          # those matching the active call kind instead of all frames above.
-          kind = active_eval_call[:kind].to_s
-          top = raw_frames[0...wrapper_index].reject do |location|
-            wrapper_eval_frame?(location) || location.base_label == kind
-          end
-          bottom = raw_frames[(wrapper_index + 1)..] || []
-          bottom = bottom.reject { |location| wrapper_eval_frame?(location) }
-          frames = top + bottom
-        end
-      end
-
+    def eval_chunk_context_outside?(frames, eval_frame)
       frames.any? { |location| !location.equal?(eval_frame) && eval_chunk_frame?(location) }
     end
 
@@ -1034,8 +970,10 @@ module Trustmark
 
     # Methods defined inside an eval string run in an :eval iseq frame; block
     # definitions run in :block frames. Ruby 3.3 cannot turn caller locations
-    # into iseqs, so there we accept only a block method whose AST node matches
-    # its compiled code location.
+    # into iseqs, so there we inspect the method's AST when Ruby provides one.
+    # Ruby 3.3 cannot build ASTs for some eval-defined methods, such as block
+    # forms run from stdin, so fall back to distinguishing a block's nested
+    # frame label from the caller label an eval string reuses.
     def eval_compiled_in_chunk?(method, frames)
       if defined?(RubyVM::InstructionSequence)
         sequences = frames.filter_map do |location|
@@ -1049,15 +987,34 @@ module Trustmark
       end
       return true unless defined?(RubyVM::AbstractSyntaxTree) && defined?(RubyVM::InstructionSequence)
 
-      sequence = RubyVM::InstructionSequence.of(method)
+      sequence = begin
+        RubyVM::InstructionSequence.of(method)
+      rescue StandardError
+        nil
+      end
       code_location = sequence&.to_a&.dig(4, :code_location)
-      return true unless code_location
+      return eval_block_frame_shape?(frames) unless code_location
 
-      tree = RubyVM::AbstractSyntaxTree.of(method)
-      !(tree.type == :SCOPE &&
-        [tree.first_lineno, tree.first_column, tree.last_lineno, tree.last_column] == code_location)
+      tree = begin
+        RubyVM::AbstractSyntaxTree.of(method)
+      rescue StandardError
+        nil
+      end
+      if tree && tree.type == :SCOPE &&
+          [tree.first_lineno, tree.first_column, tree.last_lineno, tree.last_column] == code_location
+        return false
+      end
+
+      eval_block_frame_shape?(frames)
     rescue StandardError
       true
+    end
+
+    def eval_block_frame_shape?(frames)
+      index = frames.index { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      return true unless index && index.positive? && index + 1 < frames.length
+
+      frames[index - 1].label == frames[index + 1].label
     end
 
     def eval_compiled_method?(method)
