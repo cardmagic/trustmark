@@ -87,7 +87,7 @@ Expected: `examples/best_label.rb:13: UNSUPPORTED BestLabel#best_label: exactly 
 TRUSTMARK_DEPENDENCY_GEM_PATH="$(bundle exec ruby -rprism -e 'print Gem.loaded_specs.fetch("prism").base_dir')" bash script/package-smoke.sh
 ```
 
-The script builds both gems, verifies the artifacts, installs them into an isolated gem home and checks the installed runtime and full gem. `TRUSTMARK_DEPENDENCY_GEM_PATH` lets the isolated install resolve Prism; set it as CI does. Expected: `Verified trustmark-0.3.0.gem, trustmark-runtime-0.3.0.gem`, passing isolated smoke checks, the two `counts.rb` proofs, intentional failures for `best_label.rb` and for verification without Z3, two `SHA256` lines, and exit 0.
+The script builds both gems, verifies the artifacts, installs them into an isolated gem home and checks the installed runtime and full gem. `TRUSTMARK_DEPENDENCY_GEM_PATH` lets the isolated install resolve Prism; set it as CI does. Expected: `Verified trustmark-0.4.0.gem, trustmark-runtime-0.4.0.gem`, passing isolated smoke checks, the two `counts.rb` proofs, intentional failures for `best_label.rb` and for verification without Z3, two `SHA256` lines, and exit 0.
 
 ## When Z3 is missing
 
