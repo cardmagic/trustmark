@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Both gems
+
+- A pending contract on a singleton method declared in a `class_eval` or
+  `module_eval` string that names a file still loads and enforces its contract
+  when Trustmark can resolve the source from a named literal, escaped literal,
+  interpolated string or heredoc whose declaration is written literally,
+  concatenated literals, or a single unconditional earlier local-variable or
+  constant assignment whose value is a literal, not reassigned, mutated or
+  used unsafely before the eval call, and not shadowed by a block or lambda
+  parameter. A declaration assembled by interpolation is not guaranteed to be
+  detected. A nested eval chunk that claims the file and line of a named eval
+  call is rejected. That rejection is a fail-closed check rather than a
+  security boundary: deliberate spoofs, such as a chunk that captures the real
+  source string or builds it from a constant, can still load. A pending
+  contract followed by `define_singleton_method`,
+  another generated singleton method, a singleton method not declared with
+  `def self.x` or inside `class << self`, or a singleton declaration in a
+  `class_eval` or `module_eval` string that does not name a file or whose
+  source cannot be resolved now raises `Trustmark::DeclarationError` at load.
+- On Ruby 3.3, a block-form `class_eval` or `module_eval` declaration whose
+  block is defined in a file-less script or compiled while a contract is
+  pending keeps its contract, including an `eval`-created block passed after
+  the contract. Detection uses a `TracePoint` scoped to the pending contract
+  and current thread. Tracking stops when the contract resolves, the
+  surrounding block returns (including during exception unwind), or an
+  eval-string exception unwinds through an eval call.
+
 ## 0.4.0 (2026-12-31)
 
 Applies to both `trustmark-runtime` and `trustmark`, which are released

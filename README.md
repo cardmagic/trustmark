@@ -186,12 +186,22 @@ verification, not a runtime security sandbox. Contract predicates should be
 pure. Runtime contracts also apply to class methods declared with `def self.x`
 or inside `class << self`, and to `module_function` methods, including signed
 `module_function` methods with literal defaults. A pending contract on a class
-method declared in a `class_eval` string still loads. A pending contract
-followed by `define_singleton_method` raises `Trustmark::DeclarationError`.
-String defaults keep the source file's encoding. For `pure` methods, the
-verifier also proves literal `Integer`/`Boolean` defaults, keyword parameters,
-and class methods (`Owner.method`); rest, keyword-rest, post-required, block,
-and non-literal defaults remain runtime-only.
+method declared in a `class_eval` or `module_eval` string that names a file
+still loads and enforces its contract when Trustmark can resolve the source at
+the call site: a named literal, escaped literal, interpolated string or heredoc
+whose `def self.x` or `class << self` declaration is written literally,
+concatenated literals, or a single unconditional earlier local-variable or
+constant assignment that is not reassigned, mutated or used unsafely before
+the eval call. A declaration assembled by interpolation is not guaranteed to
+be detected. A pending contract followed by `define_singleton_method`, by any
+other generated singleton method, by a singleton method that was not declared
+with `def self.x` or inside `class << self`, or by a singleton declaration in a
+`class_eval` or `module_eval` string that does not name a file or whose source
+Trustmark cannot resolve, raises `Trustmark::DeclarationError`. String defaults
+keep the source file's encoding. For `pure` methods, the verifier also proves
+literal `Integer`/`Boolean` defaults, keyword parameters, and class methods
+(`Owner.method`); rest, keyword-rest, post-required, block, and non-literal
+defaults remain runtime-only.
 
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 

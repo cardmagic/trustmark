@@ -68,14 +68,39 @@ module Trustmark
       false
     end
 
-    def declared_singleton_method?(method)
-      frames = caller_locations(1, 64)
-      return false if frames.any? { |location| location.base_label == "define_singleton_method" }
+    def declared_singleton_method?(method, owner = nil)
+      frames = caller_locations(1, 64) || []
+      return false if frames.any? { |location| generated_singleton_frame?(location) }
 
       name = method.original_name
-      return true if singleton_def_at?(method.source_location, name)
-      return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
-      return true if frames.any? { |location| %w[class_eval module_eval].include?(location.base_label) }
+      unless eval_compiled_method?(method)
+        return true if singleton_def_at?(method.source_location, name)
+        return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
+      end
+
+      eval_frame = frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      if eval_frame
+        # An eval-string alias names its original method, not the method it
+        # creates. Reject it even when the string also declares a method with
+        # the alias's name, such as a declaration in an unexecuted branch.
+        return false if method.name != method.original_name
+        # An eval chunk can claim the file and line of a real class_eval call
+        # without running that call. Reject it when another eval frame is on
+        # the stack, so only the class_eval call itself can resolve.
+        return false if eval_chunk_context_outside?(frames, eval_frame)
+        return true if eval_source_declares_singleton?(method, eval_frame, method.name)
+
+        # A top-level script run without a source file (for example ruby -e)
+        # can still declare singleton methods inside a class_eval block.
+        path, line = method.source_location
+        if path && line && eval_frame.path == path && !File.file?(path) &&
+            !path.start_with?("(eval") &&
+            !eval_chunk_context_outside?(frames, eval_frame) &&
+            !eval_compiled_in_chunk?(method, frames, owner)
+          return true
+        end
+        return false
+      end
 
       path = method.source_location&.first
       return false if path && File.file?(path)
@@ -83,17 +108,1108 @@ module Trustmark
       frames.none? { |location| File.file?(location.path) && !location.path.include?("/lib/trustmark/") }
     end
 
+    EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
+    EVAL_BLOCK_FRAME_LABELS = %w[class_eval module_eval instance_eval].freeze
+    EVAL_CHUNK_FRAME_LABELS = %w[eval instance_eval class_eval module_eval].freeze
+
+    GENERATED_SINGLETON_FRAME_LABELS = %w[
+      define_singleton_method define_method attr attr_reader attr_writer attr_accessor alias_method
+    ].freeze
+
+    def eval_chunk_frame?(location)
+      return false if eval_block_eval_frame?(location)
+
+      EVAL_CHUNK_FRAME_LABELS.include?(location.base_label) || location.path.to_s.start_with?("(eval")
+    end
+
+    def eval_block_eval_frame?(location)
+      label = location.base_label
+      return false unless EVAL_BLOCK_FRAME_LABELS.include?(label)
+
+      path = location.path
+      line = location.lineno
+      return false unless path && line && File.file?(path)
+
+      require "ripper"
+      source = read_source(path)
+      return false unless source
+
+      sexp = Ripper.sexp(source)
+      return false unless sexp
+      return false unless eval_ident_occurrences_at(sexp, line, label) == 1
+
+      eval_block_eval_call_at?(sexp, line, label)
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError, SystemStackError
+      false
+    end
+
+    def eval_ident_occurrences_at(node, line, label)
+      return 0 unless node.is_a?(Array)
+
+      count = if node[0] == :@ident && node[1] == label &&
+          node[2].is_a?(Array) && node[2][0] == line
+        1
+      else
+        0
+      end
+      node.each { |child| count += eval_ident_occurrences_at(child, line, label) if child.is_a?(Array) }
+      count
+    end
+
+    def eval_block_eval_call_at?(node, line, label)
+      return false unless node.is_a?(Array)
+
+      case node[0]
+      when :method_add_block
+        return true if eval_plain_block_call_at?(node[1], line, label)
+      when :method_add_arg
+        if eval_call_name_token_at_line?(node[1], line, label) && eval_block_pass_only_arguments?(node[2])
+          return true
+        end
+      when :command
+        if eval_ident_token_at_line?(node[1], line, label) && eval_block_pass_only_arguments?(node[2])
+          return true
+        end
+      when :command_call
+        if eval_ident_token_at_line?(node[3], line, label) && eval_block_pass_only_arguments?(node[4])
+          return true
+        end
+      end
+
+      node.each do |child|
+        return true if child.is_a?(Array) && eval_block_eval_call_at?(child, line, label)
+      end
+      false
+    end
+
+    def eval_plain_block_call_at?(call, line, label)
+      return false unless call.is_a?(Array)
+
+      case call[0]
+      when :call, :vcall, :fcall
+        eval_call_name_token_at_line?(call, line, label)
+      when :method_add_arg
+        eval_plain_block_call_at?(call[1], line, label) && eval_empty_arguments?(call[2])
+      else
+        false
+      end
+    end
+
+    def eval_call_name_token_at_line?(call, line, label)
+      case call[0]
+      when :call
+        eval_ident_token_at_line?(call[3], line, label)
+      when :vcall, :fcall
+        eval_ident_token_at_line?(call[1], line, label)
+      else
+        false
+      end
+    end
+
+    def eval_ident_token_at_line?(token, line, label)
+      token.is_a?(Array) && token[0] == :@ident && token[1] == label &&
+        token[2].is_a?(Array) && token[2][0] == line
+    end
+
+    def eval_empty_arguments?(arguments)
+      return true if arguments.nil? || arguments == []
+      return false unless arguments.is_a?(Array)
+      return true if arguments[0] == :arg_paren && (arguments[1].nil? || arguments[1] == [])
+      return false unless arguments[0] == :arg_paren || arguments[0] == :args_add_block
+
+      inner = arguments[0] == :arg_paren ? arguments[1] : arguments
+      return false unless inner.is_a?(Array) && inner[0] == :args_add_block
+
+      inner[1].is_a?(Array) && inner[1].empty? && (inner[2] == false || inner[2].nil?)
+    end
+
+    def eval_block_pass_only_arguments?(arguments)
+      arguments = arguments[1] if arguments.is_a?(Array) && arguments[0] == :arg_paren
+      return false unless arguments.is_a?(Array) && arguments[0] == :args_add_block
+
+      arguments[1].is_a?(Array) && arguments[1].empty? && arguments[2].is_a?(Array)
+    end
+
+    def eval_chunk_context_outside?(frames, eval_frame)
+      eval_index = frames.index { |location| location.equal?(eval_frame) }
+      return true unless eval_index
+      return true if frames[0...eval_index].any? { |location| eval_chunk_frame?(location) }
+
+      frames[(eval_index + 1)..].each do |location|
+        break if eval_load_boundary_frame?(location)
+        return true if eval_chunk_frame?(location)
+      end
+      false
+    end
+
+    def eval_load_boundary_frame?(location)
+      label = location.base_label
+      label == "load" || label == "require" || label == "<top (required)>"
+    end
+
+    def generated_singleton_frame?(location)
+      return false unless GENERATED_SINGLETON_FRAME_LABELS.include?(location.base_label)
+
+      wrapper_path = sorbet_wrapper_path
+      !(wrapper_path && location.path == wrapper_path)
+    end
+
+    def sorbet_wrapper_path
+      return nil unless defined?(T::Private::ClassUtils)
+
+      T::Private::ClassUtils.method(:def_with_visibility).source_location&.first
+    rescue NameError, NoMethodError, TypeError
+      nil
+    end
+
+    def eval_source_declares_singleton?(method, eval_frame, name)
+      path = eval_frame.path
+      line = eval_frame.lineno
+      return false unless path && line && File.file?(path)
+
+      require "ripper"
+      source = read_source(path)
+      return false unless source
+
+      sexp = Ripper.sexp(source)
+      return false unless sexp
+
+      context = { source: source, records: nil }
+      calls = eval_call_sources(sexp, line, context)
+      return false if calls.empty?
+
+      calls.all? do |call|
+        target = eval_target_path(method, eval_frame, call)
+        next false unless target && File.file?(target) && read_source(target)
+
+        eval_content_declares_singleton?(call[:source], name)
+      end
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError, SystemStackError
+      false
+    end
+
+    def eval_call_sources(node, line, context, calls = [], parents = [])
+      return calls unless node.is_a?(Array)
+
+      arguments = eval_call_arguments_at(node, line)
+      if arguments
+        args = eval_call_arguments(arguments)
+        position = eval_first_position(args[0]) || [line, 0]
+        previous_limit = context[:identifier_limit]
+        context[:identifier_limit] = position
+        begin
+          source = args.empty? ? nil : eval_source_value(args[0], context, position, parents)
+        ensure
+          context[:identifier_limit] = previous_limit
+        end
+        calls << { source: source, file_argument: args[1] }
+      end
+
+      parents.push(node)
+      node.each do |child|
+        eval_call_sources(child, line, context, calls, parents) if child.is_a?(Array)
+      end
+      parents.pop
+      calls
+    end
+
+    def eval_call_arguments_at(node, line)
+      case node[0]
+      when :method_add_arg
+        node[2] if eval_call_target_at?(node[1], line)
+      when :command
+        node[2] if eval_token_at_line?(node[1], line)
+      when :command_call
+        node[4] if eval_token_at_line?(node[3], line)
+      end
+    end
+
+    def eval_call_target_at?(call, line)
+      return false unless call.is_a?(Array)
+
+      case call[0]
+      when :fcall
+        eval_token_at_line?(call[1], line)
+      when :call
+        eval_token_at_line?(call[3], line)
+      else
+        false
+      end
+    end
+
+    def eval_token_at_line?(token, line)
+      token.is_a?(Array) && token[0] == :@ident && EVAL_FRAME_LABELS.include?(token[1]) &&
+        token[2].is_a?(Array) && token[2][0] == line
+    end
+
+    def eval_call_arguments(node)
+      return [] unless node.is_a?(Array)
+
+      case node[0]
+      when :arg_paren
+        eval_call_arguments(node[1])
+      when :args_add_block
+        node[1].is_a?(Array) ? node[1] : []
+      else
+        []
+      end
+    end
+
+    def static_string_value(node)
+      return nil unless node.is_a?(Array) && node[0] == :string_literal
+
+      content = node[1]
+      return nil unless content.is_a?(Array) && content[0] == :string_content
+
+      value = +""
+      content.drop(1).each do |part|
+        return nil unless part.is_a?(Array) && part[0] == :@tstring_content
+
+        value << part[1]
+      end
+      value
+    end
+
+    EVAL_CONDITIONAL_TAGS = %i[
+      if if_mod unless unless_mod case when in while while_mod until until_mod for
+      rescue rescue_mod
+    ].freeze
+    EVAL_SCOPE_TAGS = %i[def defs class module sclass program].freeze
+    EVAL_BLOCK_TAGS = %i[do_block brace_block lambda].freeze
+    EVAL_CONSTANT_SCOPE_TAGS = %i[class module sclass program].freeze
+    EVAL_SOURCE_TOKEN_TYPES = %i[@ident @const @ivar @cvar @gvar].freeze
+    EVAL_REFERENCE_TOKEN_TYPES = %i[@ident @const].freeze
+    EVAL_STRING_METHODS = %w[freeze dup to_s].freeze
+    # Methods that read a resolved String without retaining an alias that
+    # could later be mutated.
+    EVAL_IDENTIFIER_SAFE_METHODS = %w[
+      freeze dup clone + length size bytesize empty? include? start_with?
+      end_with? match? eql? equal? frozen? encoding valid_encoding?
+      ascii_only? hash inspect
+    ].freeze
+    # Interpolated spans are replaced with a non-identifier expression so they
+    # cannot form a singleton method name or receiver in the reconstructed source.
+    EVAL_PLACEHOLDER = "(nil)".freeze
+
+    def eval_source_value(node, context, position, parents = [])
+      return nil unless node.is_a?(Array)
+
+      case node[0]
+      when :string_literal
+        eval_string_template(node, context)
+      when :string_concat
+        parts = node.drop(1).map do |part|
+          eval_source_value(part, context, eval_first_position(part) || position, parents)
+        end
+        parts.empty? || parts.any?(&:nil?) ? nil : parts.join
+      when :binary
+        return nil unless node.length == 4 && node[2] == :+
+
+        left = eval_source_value(node[1], context, eval_first_position(node[1]) || position, parents)
+        right = eval_source_value(node[3], context, eval_first_position(node[3]) || position, parents)
+        left && right ? left + right : nil
+      when :paren
+        statement = eval_parenthesized_statement(node)
+        statement && eval_source_value(statement, context, position, parents)
+      when :var_ref
+        token = node[1]
+        return nil unless token.is_a?(Array) && EVAL_REFERENCE_TOKEN_TYPES.include?(token[0])
+
+        eval_identifier_template(token, context, token[2] || position, parents)
+      when :top_const_ref
+        token = node[1]
+        return nil unless token.is_a?(Array) && token[0] == :@const
+
+        eval_identifier_template(token, context, token[2] || position, parents, top_level: true)
+      when :call
+        method = node[3]
+        return nil unless node.length == 4 && method.is_a?(Array) && method[0] == :@ident &&
+          EVAL_STRING_METHODS.include?(method[1])
+
+        eval_source_value(node[1], context, eval_first_position(node[1]) || position, parents)
+      end
+    end
+
+    def eval_identifier_template(token, context, position, parents, top_level: false)
+      name = token[1]
+      return nil unless name.is_a?(String) && !name.empty? && position.is_a?(Array)
+
+      scopes =
+        if top_level
+          [parents.reverse.find { |node| node[0] == :program }].compact
+        elsif token[0] == :@const
+          eval_constant_scopes(parents)
+        else
+          [eval_enclosing_scope(parents)].compact
+        end
+
+      scopes.each do |scope|
+        candidates = eval_scope_assignments(scope, name, position, parents)
+        candidates = eval_unshadowed_candidates(candidates, name, parents) if token[0] == :@ident
+        next if candidates.empty?
+
+        return nil unless candidates.length == 1
+
+        candidate = candidates.first
+        value = candidate[:value]
+        return nil unless value
+        return nil if eval_identifier_mutated?(scope, name, token[0], candidate, position,
+                                               context[:identifier_limit] || position, parents)
+
+        key = [scope.object_id, candidate[:position], name]
+        resolving = (context[:resolving] ||= {})
+        return nil if resolving.key?(key)
+
+        resolving[key] = true
+        begin
+          value_position = eval_first_position(value) || candidate[:position]
+          value_source = eval_source_value(value, context, value_position, parents)
+        ensure
+          resolving.delete(key)
+        end
+        return value_source
+      end
+      nil
+    end
+
+    def eval_unshadowed_candidates(candidates, name, parents)
+      shadow_position = eval_block_param_position(name, parents)
+      return candidates unless shadow_position
+
+      candidates.select { |candidate| !eval_position_before?(candidate[:position], shadow_position) }
+    end
+
+    def eval_block_param_position(name, parents)
+      block = parents.reverse.find { |node| eval_block_binds_name?(node, name) }
+      return nil unless block
+
+      tokens = eval_parameter_tokens(block[1])
+      tokens.select { |token| token[1] == name }
+            .filter_map { |token| token[2] }
+            .min_by { |position| position }
+    end
+
+    def eval_block_binds_name?(node, name)
+      return false unless node.is_a?(Array)
+
+      params =
+        case node[0]
+        when :do_block, :brace_block
+          block_var = node[1]
+          return false unless block_var.is_a?(Array) && block_var[0] == :block_var
+
+          block_var[1]
+        when :lambda
+          node[1]
+        end
+      return false unless params.is_a?(Array)
+
+      eval_parameter_tokens(params).any? { |token| token[1] == name }
+    end
+
+    def eval_parameter_tokens(node, tokens = [])
+      return tokens unless node.is_a?(Array)
+
+      tokens << node if node[0] == :@ident
+      node.each { |child| eval_parameter_tokens(child, tokens) if child.is_a?(Array) }
+      tokens
+    end
+
+    def eval_scope_assignments(scope, name, position, parents = [])
+      found = []
+      collect_eval_assignments(scope, scope, name, found, false, parents)
+      found.select { |candidate| eval_position_before?(candidate[:position], position) }
+    end
+
+    def collect_eval_assignments(node, root, name, found, conditional = false, parents = nil)
+      return unless node.is_a?(Array)
+      return if !node.equal?(root) && EVAL_SCOPE_TAGS.include?(node[0])
+      # Assignments inside a block that does not contain the reference are
+      # block-local and do not shadow the enclosing scope's binding.
+      if parents && !node.equal?(root) && EVAL_BLOCK_TAGS.include?(node[0]) &&
+          !parents.any? { |parent| parent.equal?(node) }
+        return
+      end
+
+      conditional ||= EVAL_CONDITIONAL_TAGS.include?(node[0]) ||
+        (node[0] == :binary && %w[&& || and or].include?(node[2]))
+      case node[0]
+      when :assign
+        if eval_var_field_name(node[1]) == name
+          found << {
+            value: conditional ? nil : node[2],
+            position: eval_first_position(node[1])
+          }
+        end
+      when :opassign, :massign
+        if eval_assignment_target_contains?(node[1], name)
+          found << { value: nil, position: eval_first_position(node[1]) }
+        end
+      end
+
+      node.each do |child|
+        collect_eval_assignments(child, root, name, found, conditional, parents) if child.is_a?(Array)
+      end
+    end
+
+    def eval_var_field_name(node)
+      return nil unless node.is_a?(Array) && node[0] == :var_field
+
+      token = node[1]
+      token[1] if token.is_a?(Array) && EVAL_SOURCE_TOKEN_TYPES.include?(token[0])
+    end
+
+    def eval_assignment_target_contains?(node, name)
+      return false unless node.is_a?(Array)
+      return true if eval_var_field_name(node) == name
+
+      node.any? { |child| child.is_a?(Array) && eval_assignment_target_contains?(child, name) }
+    end
+
+    EVAL_REPEAT_TAGS = %i[while while_mod until until_mod for do_block brace_block lambda].freeze
+
+    # A resolved binding only proves the evaluated source when the value stays
+    # the same literal until the eval call. Reject any other write, mutation,
+    # aliasing use, or method call that could change or retain the String.
+    # Constants can be mutated by helper methods defined anywhere in the scope,
+    # and locals can be overwritten after a call site that runs in a repeating
+    # context before the next iteration reaches the call.
+    def eval_identifier_mutated?(scope, name, token_type, candidate, use_position, limit, parents = [])
+      limit = use_position if eval_position_before?(limit, use_position)
+      constant = token_type == :@const
+      repeated = !constant && parents.any? { |node| EVAL_REPEAT_TAGS.include?(node[0]) }
+      uses = []
+      collect_eval_identifier_uses(scope, scope, name, token_type, uses, [], false, constant)
+      uses.any? do |entry|
+        position = entry[:token][2]
+        next false unless position.is_a?(Array)
+        next false if entry[:node][0] == :var_field && position == candidate[:position]
+        next false if position == use_position
+
+        relevant =
+          if constant
+            true
+          elsif eval_position_before?(position, candidate[:position])
+            false
+          elsif repeated
+            true
+          else
+            eval_position_in_range?(position, candidate[:position], limit)
+          end
+        next false unless relevant
+
+        !eval_safe_identifier_use?(entry)
+      end
+    end
+
+    def collect_eval_identifier_uses(node, root, name, token_type, uses, parents, assignment_target,
+                                     include_nested_scopes = false)
+      return unless node.is_a?(Array)
+      return if !node.equal?(root) &&
+                ((EVAL_SCOPE_TAGS.include?(node[0]) && !include_nested_scopes) ||
+                 (!EVAL_SCOPE_TAGS.include?(node[0]) && EVAL_BLOCK_TAGS.include?(node[0]) &&
+                  eval_block_binds_name?(node, name)))
+
+      tag = node[0]
+      if %i[var_ref top_const_ref var_field].include?(tag)
+        token = node[1]
+        if token.is_a?(Array) && token[0] == token_type && token[1] == name
+          uses << { node: node, token: token, parents: parents, assignment_target: assignment_target }
+        end
+      end
+
+      next_parents = parents + [node]
+      node.each_with_index do |child, index|
+        next unless child.is_a?(Array)
+
+        child_target =
+          case tag
+          when :assign, :opassign, :massign
+            index == 1
+          else
+            assignment_target
+          end
+        collect_eval_identifier_uses(child, root, name, token_type, uses, next_parents, child_target,
+                                     include_nested_scopes)
+      end
+    end
+
+    def eval_safe_identifier_use?(entry)
+      return false if entry[:assignment_target]
+
+      node = entry[:node]
+      parent = entry[:parents].last
+      return false unless parent
+
+      case parent[0]
+      when :call, :command_call
+        return false unless parent[1].equal?(node)
+
+        method = parent[3]
+        method.is_a?(Array) && method[0] == :@ident && EVAL_IDENTIFIER_SAFE_METHODS.include?(method[1])
+      when :binary
+        !(parent[1].equal?(node) && parent[2] == :<<)
+      when :aref, :string_embexpr, :paren
+        true
+      else
+        false
+      end
+    end
+
+    def eval_position_in_range?(position, earlier, later)
+      return false unless position.is_a?(Array) && earlier.is_a?(Array) && later.is_a?(Array)
+
+      (position[0] > earlier[0] || (position[0] == earlier[0] && position[1] >= earlier[1])) &&
+        (position[0] < later[0] || (position[0] == later[0] && position[1] <= later[1]))
+    end
+
+    def eval_enclosing_scope(parents)
+      parents.reverse.find { |node| EVAL_SCOPE_TAGS.include?(node[0]) }
+    end
+
+    def eval_constant_scopes(parents)
+      parents.reverse.select { |node| EVAL_CONSTANT_SCOPE_TAGS.include?(node[0]) }
+    end
+
+    def eval_position_before?(earlier, later)
+      return false unless earlier.is_a?(Array) && later.is_a?(Array)
+
+      earlier[0] < later[0] || (earlier[0] == later[0] && earlier[1] < later[1])
+    end
+
+    def eval_first_position(node)
+      return nil unless node.is_a?(Array)
+
+      if node[0].is_a?(Symbol) && node[0].to_s.start_with?("@") &&
+         node[2].is_a?(Array) && node[2][0].is_a?(Integer) && node[2][1].is_a?(Integer)
+        return node[2]
+      end
+
+      node.each do |child|
+        found = eval_first_position(child)
+        return found if found
+      end
+      nil
+    end
+
+    def eval_string_template(node, context)
+      content = node[1]
+      return nil unless content.is_a?(Array) && content[0] == :string_content
+      return String.new(encoding: context[:source].encoding) if content.length == 1
+
+      build_eval_string_records(context)
+      record = eval_string_record(content, context)
+      return nil unless record
+
+      eval_record_template(record, context)
+    end
+
+    def build_eval_string_records(context)
+      return if context[:records]
+
+      source = context[:source]
+      raw = source.b
+      offsets = eval_line_offsets(raw)
+      tokens = []
+      Ripper.lex(source).each do |(position, event, text)|
+        start = eval_offset(offsets, position)
+        next unless start
+
+        tokens << {
+          index: tokens.length, position: position, event: event, text: text,
+          start: start, finish: start + text.bytesize
+        }
+      end
+
+      records = []
+      content_map = {}
+      strings = []
+      heredocs = []
+
+      tokens.each do |token|
+        case token[:event]
+        when :on_tstring_beg
+          record = {
+            kind: :string, beg_text: token[:text], begin_offset: token[:start], open_offset: token[:start],
+            spans: [], depth: 0
+          }
+          strings << record
+          records << record
+        when :on_tstring_end
+          record = strings.pop
+          record[:end_offset] = token[:finish] if record.is_a?(Hash)
+        when :on_symbeg
+          # Quoted symbols such as :"foo" and %s(foo) close with on_tstring_end
+          # without a matching on_tstring_beg.
+          strings << :nested_literal if token[:text].bytesize > 1
+        when :on_backtick, :on_qwords_beg, :on_words_beg, :on_qsymbols_beg, :on_symbols_beg
+          strings << :nested_literal
+        when :on_heredoc_beg
+          record = {
+            kind: :heredoc, beg_text: token[:text], beg_position: token[:position],
+            marker: eval_heredoc_marker(token[:text]), open_offset: token[:start],
+            spans: [], depth: 0
+          }
+          heredocs << record
+          records << record
+        when :on_heredoc_end
+          marker = token[:text].strip
+          index = heredocs.index { |candidate| candidate[:marker] == marker }
+          record = index ? heredocs.delete_at(index) : heredocs.shift
+          if record
+            record[:heredoc_end_start] = token[:start]
+            record[:end_offset] = token[:finish]
+          end
+        when :on_tstring_content
+          record = eval_active_record(strings, heredocs)
+          content_map[token[:start]] = record if record
+        when :on_embexpr_beg
+          record = eval_active_record(strings, heredocs)
+          if record
+            record[:span_start] = token[:start] if record[:depth].zero?
+            record[:depth] += 1
+          end
+        when :on_embexpr_end
+          record = eval_active_record(strings, heredocs)
+          next unless record && record[:depth].positive?
+
+          record[:depth] -= 1
+          if record[:depth].zero? && record[:span_start]
+            record[:spans] << [record[:span_start], token[:finish]]
+            record[:span_start] = nil
+          end
+        when :on_embvar
+          record = eval_active_record(strings, heredocs)
+          following = tokens[token[:index] + 1]
+          record[:spans] << [token[:start], following[:finish]] if record && following
+        end
+      end
+
+      records.select { |record| record[:kind] == :heredoc }
+        .group_by { |record| record[:beg_position][0] }
+        .each_value do |group|
+          # Heredoc bodies opened on the same line appear in opener order.
+          body_start = offsets[group.first[:beg_position][0]]
+          group.sort_by { |record| record[:beg_position][1] }.each do |record|
+            body_end = record[:heredoc_end_start]
+            break unless body_start && body_end && body_end >= body_start
+
+            record[:body_start] = body_start
+            record[:body_end] = body_end
+            body_start = record[:end_offset]
+          end
+        end
+
+      context[:raw] = raw
+      context[:offsets] = offsets
+      context[:records] = records
+      context[:content_map] = content_map
+    end
+
+    def eval_active_record(strings, heredocs)
+      string = strings.reverse_each.find { |entry| entry.is_a?(Hash) }
+      heredoc = eval_active_heredoc(heredocs)
+      return string if heredoc.nil?
+      return heredoc if string.nil?
+
+      string[:open_offset] > heredoc[:open_offset] ? string : heredoc
+    end
+
+    def eval_active_heredoc(heredocs)
+      return nil if heredocs.empty?
+
+      latest = heredocs.map { |record| record[:beg_position][0] }.max
+      heredocs.find { |record| record[:beg_position][0] == latest }
+    end
+
+    def eval_heredoc_marker(beg_text)
+      modifier = beg_text[/\A<<([~-]?)/, 1]
+      return nil unless modifier
+
+      beg_text[(2 + modifier.length)..].delete_prefix("'").delete_prefix('"').delete_suffix("'").delete_suffix('"')
+    end
+
+    def eval_line_offsets(raw)
+      offsets = [0]
+      index = 0
+      while (newline = raw.index("\n".b, index))
+        offsets << newline + 1
+        index = newline + 1
+      end
+      offsets
+    end
+
+    def eval_offset(offsets, position)
+      line, column = position
+      return nil unless line.is_a?(Integer) && column.is_a?(Integer) && line >= 1
+
+      start = offsets[line - 1]
+      start && start + column
+    end
+
+    def eval_string_record(parts, context)
+      first_chunk = parts.drop(1).find { |part| part.is_a?(Array) && part[0] == :@tstring_content }
+      if first_chunk
+        offset = eval_offset(context[:offsets], first_chunk[2])
+        record = context[:content_map][offset] if offset
+        return record if record
+      end
+
+      position = eval_first_position(parts)
+      return nil unless position
+
+      offset = eval_offset(context[:offsets], position)
+      return nil unless offset
+
+      candidates = context[:records].select do |record|
+        start_offset = record[:begin_offset] || record[:body_start]
+        end_offset = record[:end_offset] || record[:body_end]
+        start_offset && end_offset && offset >= start_offset && offset <= end_offset
+      end
+      candidates.min_by { |record| record[:begin_offset] || record[:body_start] }
+    end
+
+    def eval_record_template(record, context)
+      source_encoding = context[:source].encoding
+      placeholder = EVAL_PLACEHOLDER.b
+      if record[:kind] == :string
+        return nil unless record[:end_offset]
+        return nil if record[:beg_text].start_with?("`", "%x", "%X")
+
+        bytes = context[:raw].byteslice(record[:begin_offset]...record[:end_offset])
+        modified = eval_replace_spans(bytes, record[:begin_offset], record[:spans], placeholder)
+      else
+        return nil unless record[:body_start] && record[:body_end]
+
+        beg = record[:beg_text]
+        return nil if beg.include?("`")
+
+        modifier = beg[/\A<<([~-]?)/, 1]
+        return nil unless modifier
+
+        rest = beg[(2 + modifier.length)..]
+        single = rest.start_with?("'")
+        marker = rest.delete_prefix("'").delete_prefix('"').delete_suffix("'").delete_suffix('"')
+        return nil if marker.empty?
+
+        bytes = context[:raw].byteslice(record[:body_start]...record[:body_end])
+        body = eval_replace_spans(bytes, record[:body_start], record[:spans], placeholder)
+        synthetic = "TRUSTMARK_EVAL_HEREDOC"
+        synthetic += "_" while body.split("\n").any? { |line| line.strip == synthetic }
+        quoted = single ? "'#{synthetic}'" : synthetic
+        modified = +"<<#{modifier}#{quoted}\n".b
+        modified << body
+        modified << "#{synthetic}\n".b
+      end
+      modified = modified.force_encoding(source_encoding)
+
+      sexp = Ripper.sexp(modified)
+      return nil unless sexp
+      return nil if eval_active_interpolation?(sexp)
+
+      value = eval(modified)
+      value.is_a?(String) ? value : nil
+    rescue SyntaxError, ArgumentError, EncodingError
+      nil
+    end
+
+    def eval_replace_spans(bytes, origin, spans, placeholder)
+      out = +"".b
+      finish = origin + bytes.bytesize
+      cursor = origin
+      spans.select { |start_offset, end_offset| start_offset >= origin && start_offset < finish && end_offset > origin }
+           .sort_by(&:first).each do |start_offset, end_offset|
+        end_offset = [end_offset, finish].min
+        next if end_offset <= cursor
+
+        out << bytes.byteslice(cursor - origin, start_offset - cursor) if start_offset > cursor
+        out << placeholder
+        cursor = end_offset
+      end
+      out << bytes.byteslice(cursor - origin, finish - cursor) if cursor < finish
+      out
+    end
+
+    def eval_active_interpolation?(node)
+      return false unless node.is_a?(Array)
+      return true if %i[string_embexpr string_dvar xstring_literal].include?(node[0])
+
+      node.any? { |child| child.is_a?(Array) && eval_active_interpolation?(child) }
+    end
+
+    def eval_target_path(method, eval_frame, call)
+      return method.source_location&.first if eval_compiled_method?(method)
+
+      resolve_eval_file_argument(call[:file_argument], eval_frame.path)
+    end
+
+    def resolve_eval_file_argument(node, caller_path)
+      return nil unless node.is_a?(Array)
+
+      case node[0]
+      when :var_ref
+        token = node[1]
+        return caller_path if token.is_a?(Array) && token[0] == :@kw && token[1] == "__FILE__"
+      when :string_literal
+        return static_string_value(node)
+      when :paren
+        statement = eval_parenthesized_statement(node)
+        statement && resolve_eval_file_argument(statement, caller_path)
+      end
+      nil
+    end
+
+    def eval_parenthesized_statement(node)
+      statements = node[1]
+      return nil unless statements.is_a?(Array) && statements.length == 1
+
+      statement = statements.first
+      statement.is_a?(Array) ? statement : nil
+    end
+
+    def eval_content_declares_singleton?(content, name)
+      return false unless content.is_a?(String)
+
+      sexp = Ripper.sexp(content)
+      return false unless sexp
+
+      candidates = []
+      collect_ripper_callables(sexp, name.to_s, nil, { singleton: false, owner: nil }, candidates, true)
+      declarations = candidates.select { |candidate| candidate[:singleton] }
+      !declarations.empty? && candidates.length == declarations.length
+    rescue SyntaxError, ArgumentError, EncodingError, SystemStackError
+      false
+    end
+
+    # Methods defined inside an eval string run in an :eval iseq frame; block
+    # definitions run in :block frames. Ruby 3.3 cannot turn caller locations
+    # into iseqs, so while a contract is pending we capture compiled eval
+    # chunks for that contract and look for the declared method's iseq inside
+    # each chunk's tree. A method with no block ancestor was declared by the
+    # string itself and is rejected; a method whose block ancestor comes
+    # directly from a block argument with at most one user frame above the eval
+    # call is accepted, and other shapes stay fail-closed. Trackers are owned
+    # per contract, scoped to the current thread with block depth tracked per
+    # fiber, and stopped when the pending contract resolves, the surrounding
+    # block returns (including during exception unwind), or an eval-string
+    # exception unwinds through an eval call.
+    def start_eval_chunk_tracking(owner)
+      return unless RUBY_VERSION.start_with?("3.3.")
+
+      trackers = eval_chunk_trackers
+      return if trackers.key?(owner)
+
+      tracker = {
+        owner: owner,
+        fiber: Fiber.current,
+        chunks: [],
+        block_depths: {}.compare_by_identity,
+        trace: nil
+      }
+      trace = TracePoint.new(:script_compiled, :end, :b_call, :b_return, :raise) do |tp|
+        begin
+          case tp.event
+          when :script_compiled
+            sequence = tp.instruction_sequence
+            path = sequence&.path
+            next if path && File.file?(path)
+
+            script = tp.eval_script
+            next if script.nil? || !script.include?("def")
+
+            chunks = tracker[:chunks]
+            chunks << sequence
+            chunks.shift while chunks.length > 64
+          when :b_call
+            fiber = Fiber.current
+            tracker[:block_depths][fiber] = tracker[:block_depths][fiber].to_i + 1
+          when :b_return
+            fiber = Fiber.current
+            depth = tracker[:block_depths][fiber].to_i
+            if depth.positive?
+              tracker[:block_depths][fiber] = depth - 1
+            elsif fiber.equal?(tracker[:fiber])
+              stop_eval_chunk_tracker(tracker)
+            end
+          when :end
+            stop_eval_chunk_tracker(tracker) if tp.self.equal?(owner)
+          when :raise
+            if tracker[:block_depths][Fiber.current].to_i.zero? && eval_call_active?
+              stop_eval_chunk_tracker(tracker)
+            end
+          end
+        rescue StandardError
+          nil
+        end
+      end
+      tracker[:trace] = trace
+      trackers[owner] = tracker
+      trace.enable(target_thread: Thread.current)
+    rescue StandardError
+      stop_eval_chunk_tracker(tracker) if tracker
+    end
+
+    def eval_call_active?
+      labels = %w[class_eval module_eval eval]
+      (caller_locations(1, 16) || []).any? { |location| labels.include?(location.base_label) }
+    rescue StandardError
+      false
+    end
+
+    def stop_eval_chunk_tracking(owner)
+      return if owner.nil?
+
+      tracker = eval_chunk_trackers[owner]
+      stop_eval_chunk_tracker(tracker) if tracker
+    rescue StandardError
+      nil
+    end
+
+    def stop_eval_chunk_tracker(tracker)
+      return unless tracker
+
+      trace = tracker[:trace]
+      tracker[:trace] = nil
+      trackers = eval_chunk_trackers
+      owner = tracker[:owner]
+      trackers.delete(owner) if trackers[owner].equal?(tracker)
+      trace.disable if trace && trace.enabled?
+    rescue StandardError
+      nil
+    end
+
+    def eval_chunk_trackers
+      trackers = Thread.current.thread_variable_get(:trustmark_eval_chunk_trackers)
+      return trackers if trackers
+
+      trackers = {}
+      Thread.current.thread_variable_set(:trustmark_eval_chunk_trackers, trackers)
+      trackers
+    end
+
+    def eval_compiled_in_chunk?(method, frames, owner = nil)
+      if defined?(RubyVM::InstructionSequence)
+        sequences = frames.filter_map do |location|
+          RubyVM::InstructionSequence.of(location)
+        rescue StandardError
+          nil
+        end
+        unless sequences.empty?
+          return sequences.any? { |sequence| sequence.to_a[9] == :eval }
+        end
+      end
+      verdict = eval_chunk_verdict(method, frames, owner)
+      return verdict unless verdict.nil?
+      return true unless defined?(RubyVM::AbstractSyntaxTree) && defined?(RubyVM::InstructionSequence)
+
+      sequence = begin
+        RubyVM::InstructionSequence.of(method)
+      rescue StandardError
+        nil
+      end
+      code_location = sequence&.to_a&.dig(4, :code_location)
+      return eval_block_frame_shape?(frames) unless code_location
+
+      tree = begin
+        RubyVM::AbstractSyntaxTree.of(method)
+      rescue StandardError
+        nil
+      end
+      if tree && tree.type == :SCOPE &&
+          [tree.first_lineno, tree.first_column, tree.last_lineno, tree.last_column] == code_location
+        return false
+      end
+
+      eval_block_frame_shape?(frames)
+    rescue StandardError
+      true
+    end
+
+    def eval_chunk_verdict(method, frames, owner)
+      return nil unless owner && defined?(RubyVM::InstructionSequence)
+
+      trackers = eval_chunk_trackers
+      tracker = trackers[owner]
+      if tracker.nil? && owner.respond_to?(:singleton_class)
+        tracker = trackers[owner.singleton_class]
+      end
+      return nil unless tracker
+
+      sequence = begin
+        RubyVM::InstructionSequence.of(method)
+      rescue StandardError
+        nil
+      end
+      return nil unless sequence
+
+      path = nil
+      tracker[:chunks].reverse_each do |chunk|
+        found = eval_chunk_path(chunk, sequence)
+        if found
+          path = found
+          break
+        end
+      end
+      return false unless path
+
+      has_block = path[0...-1].any? { |entry| entry[1] == :block }
+      return true unless has_block
+
+      index = frames.index { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      return true unless index
+
+      intervening = frames[0...index].count do |location|
+        !location.path.to_s.include?("/lib/trustmark/")
+      end
+      intervening <= 1 ? false : true
+    rescue StandardError
+      nil
+    end
+
+    def eval_chunk_path(sequence, target)
+      return [] if sequence.equal?(target)
+
+      sequence.each_child do |child|
+        path = eval_chunk_path(child, target)
+        return [[child.label, child.to_a[9], child.first_lineno]] + path if path
+      end
+      nil
+    rescue StandardError
+      nil
+    end
+
+    def eval_block_frame_shape?(frames)
+      index = frames.index { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      return true unless index && index.positive? && index + 1 < frames.length
+
+      frames[index - 1].label == frames[index + 1].label
+    end
+
+    def eval_compiled_method?(method)
+      return false unless defined?(RubyVM::InstructionSequence)
+
+      sequence = RubyVM::InstructionSequence.of(method)
+      !sequence.nil? && sequence.absolute_path.nil?
+    rescue ArgumentError, TypeError
+      false
+    end
+
     def singleton_def_at?(location, name)
       path, line = location
       return false unless path && line && File.file?(path)
 
       require "ripper"
-      sexp = Ripper.sexp(read_source(path))
+      source = read_source(path)
+      return false unless source
+
+      sexp = Ripper.sexp(source)
       return false unless sexp
 
       candidates = []
       collect_ripper_callables(sexp, name.to_s, line, { singleton: false, owner: nil }, candidates)
       candidates.any? { |candidate| candidate[:singleton] }
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError
+      false
     end
 
     def module_function_owner?(method)
@@ -106,7 +1222,16 @@ module Trustmark
     end
 
     def read_source(path)
-      File.read(path, encoding: source_encoding(path))
+      encoding = source_encoding(path)
+      return nil unless encoding && encoding.ascii_compatible?
+
+      source = File.read(path, encoding: encoding)
+      return nil unless source.valid_encoding?
+      return nil if source.include?("\0")
+
+      source
+    rescue ArgumentError, EncodingError, Errno::ENOENT
+      nil
     end
 
     def source_encoding(path)
@@ -128,12 +1253,14 @@ module Trustmark
 
       Encoding.find(name)
     rescue ArgumentError, Errno::ENOENT
-      Encoding.default_external
+      nil
     end
 
     def ripper_defaults(path, method)
       require "ripper"
       source = read_source(path)
+      return unless source
+
       sexp = Ripper.sexp(source)
       callable = find_ripper_callable(sexp, method)
       return unless callable
@@ -170,30 +1297,48 @@ module Trustmark
       matches.first[:params] if matches.length == 1
     end
 
-    def collect_ripper_callables(node, name, line, scope, candidates)
+    def collect_ripper_callables(node, name, line, scope, candidates, self_receiver_only = false)
       return unless node.is_a?(Array)
 
       if node[0] == :sclass
-        collect_ripper_callables(node[1], name, line, scope, candidates)
-        collect_ripper_callables(node[2], name, line, scope.merge(singleton: true), candidates)
+        collect_ripper_callables(node[1], name, line, scope, candidates) unless self_receiver_only
+        if !self_receiver_only || ripper_self_ref?(node[1])
+          collect_ripper_callables(node[2], name, line, scope.merge(singleton: true), candidates, self_receiver_only)
+        end
         return
       end
 
       if node[0] == :class || node[0] == :module
+        return if self_receiver_only
+
         nested = scope.merge(owner: nested_owner_name(scope[:owner], ripper_const_name(node[1])), singleton: false)
-        node.drop(1).each { |child| collect_ripper_callables(child, name, line, nested, candidates) }
+        node.drop(1).each do |child|
+          collect_ripper_callables(child, name, line, nested, candidates, self_receiver_only)
+        end
         return
       end
 
-      if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && node[1][2]&.first == line
+      if node[0] == :def && node[1].is_a?(Array) && node[1][1] == name && (line.nil? || node[1][2]&.first == line)
         params = ripper_params(node[2])
-        candidates << { singleton: scope[:singleton], owner: scope[:owner], params: params } if params
-      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && node[3][2]&.first == line
+        if params || self_receiver_only
+          candidates << { singleton: scope[:singleton], owner: scope[:owner], params: params }
+        end
+      elsif node[0] == :defs && node[3].is_a?(Array) && node[3][1] == name && (line.nil? || node[3][2]&.first == line)
         params = ripper_params(node[4])
-        candidates << { singleton: true, owner: scope[:owner], params: params } if params
+        singleton = !self_receiver_only || ripper_self_ref?(node[1])
+        if params || self_receiver_only
+          candidates << { singleton: singleton, owner: scope[:owner], params: params }
+        end
       end
 
-      node.each { |child| collect_ripper_callables(child, name, line, scope, candidates) }
+      return if self_receiver_only && (node[0] == :def || node[0] == :defs)
+
+      node.each { |child| collect_ripper_callables(child, name, line, scope, candidates, self_receiver_only) }
+    end
+
+    def ripper_self_ref?(node)
+      node.is_a?(Array) && node[0] == :var_ref && node[1].is_a?(Array) &&
+        node[1][0] == :@kw && node[1][1] == "self"
     end
 
     def nested_owner_name(parent, local)

@@ -92,6 +92,21 @@ names a file. A pending contract followed by `define_singleton_method`, or
 by any other singleton method that was not declared with `def self.x` or
 inside `class << self`, raises `Trustmark::DeclarationError` at load. Contracts preserve normal return
 values and pass the caller's block through unchanged.
+This named-eval support is limited to source Trustmark can resolve at the call
+site: a named literal, escaped literal, interpolated string or heredoc whose
+`def self.x` or `class << self` declaration is written literally, concatenated
+literals, or a single unconditional earlier local-variable or constant
+assignment whose value is a literal and is not reassigned, mutated or used
+unsafely before the eval call. The same limit applies to `module_eval`. A
+declaration assembled by interpolation is not guaranteed to be detected. Only
+the eval call itself can supply the source: a nested eval chunk that claims the
+same file and line is rejected. That rejection is a fail-closed check rather
+than a security boundary: deliberate spoofs, such as a chunk that captures the
+real source string or builds it from a constant, can still load. A pending
+contract is also rejected when
+followed by a singleton declaration in a `class_eval` or `module_eval` string
+that does not name a file or whose source Trustmark cannot resolve; that raises
+`Trustmark::DeclarationError` at load.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
 subtyping, no automatic instrumentation of subclass overrides, no runtime
