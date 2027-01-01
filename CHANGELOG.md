@@ -5,20 +5,19 @@
 ### Both gems
 
 - A pending contract on a singleton method declared in a `class_eval` or
-  `module_eval` string that names a file still loads when Trustmark can resolve
-  the source from a literal string (with escapes, heredocs, concatenated
-  literals, and interpolation when the declaration itself is written in the
-  literal) or from a single unconditional earlier local-variable or constant
-  assignment whose value is a literal, not reassigned, mutated or used
-  unsafely before the eval call, and not shadowed by a block or lambda
-  parameter. A nested eval chunk that claims the file and line of a named
-  eval call is rejected. A pending contract followed by
-  `define_singleton_method`,
+  `module_eval` string that names a file still loads and enforces its contract
+  when Trustmark can resolve the source from a named literal, escaped literal,
+  interpolated string or heredoc whose declaration is written literally,
+  concatenated literals, or a single unconditional earlier local-variable or
+  constant assignment whose value is a literal, not reassigned, mutated or
+  used unsafely before the eval call, and not shadowed by a block or lambda
+  parameter. A declaration assembled by interpolation is not guaranteed to be
+  detected. A nested eval chunk that claims the file and line of a named eval
+  call is rejected. A pending contract followed by `define_singleton_method`,
   another generated singleton method, a singleton method not declared with
   `def self.x` or inside `class << self`, or a singleton declaration in a
-  `class_eval` or `module_eval`
-  string that does not name a file or whose source cannot be resolved now
-  raises `Trustmark::DeclarationError` at load.
+  `class_eval` or `module_eval` string that does not name a file or whose
+  source cannot be resolved now raises `Trustmark::DeclarationError` at load.
 
 ## 0.4.0 (2026-12-31)
 
