@@ -43,7 +43,7 @@ module Trustmark
         pending = owner.instance_variable_get(:@trustmark_pending)
         definition = pending || contracts[name]
         owner.instance_variable_set(:@trustmark_pending, nil) if pending
-        MethodShape.stop_eval_chunk_tracking if pending
+        MethodShape.stop_eval_chunk_tracking(owner) if pending
         if definition
           remember_user_method(owner, name)
           install(owner, name, definition)
@@ -54,7 +54,7 @@ module Trustmark
       pending = owner.instance_variable_get(:@trustmark_pending)
       definition = pending || contracts[name]
       owner.instance_variable_set(:@trustmark_pending, nil) if pending
-      MethodShape.stop_eval_chunk_tracking if pending
+      MethodShape.stop_eval_chunk_tracking(owner) if pending
       if definition
         remember_user_method(owner, name)
         install(owner, name, definition)
@@ -226,7 +226,7 @@ module Trustmark
       return unless definition
 
       begin
-        if pending && !MethodShape.declared_singleton_method?(singleton.instance_method(name))
+        if pending && !MethodShape.declared_singleton_method?(singleton.instance_method(name), owner)
           raise DeclarationError, "Trustmark does not support singleton methods"
         end
 
@@ -236,7 +236,10 @@ module Trustmark
           owner.instance_variable_set(:@trustmark_pending, nil)
         end
       ensure
-        MethodShape.stop_eval_chunk_tracking if pending
+        if pending
+          MethodShape.stop_eval_chunk_tracking(owner)
+          MethodShape.stop_eval_chunk_tracking(singleton)
+        end
       end
       attach(singleton)
       remember_user_method(singleton, name)

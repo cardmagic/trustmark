@@ -1069,6 +1069,27 @@ class ShapesTest < Minitest::Test
         class_eval(&flat_eval_proc)
       end
 
+      pending_eval_proc = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        captured = eval("proc { def self.inc(x) = x }", binding, __FILE__, __LINE__)
+        class_eval(&captured)
+      end
+
+      nested_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 5 } }
+        begin
+          Class.new do
+            extend Trustmark
+            contract { requires { |x| x > 0 } }
+            class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+          end
+        rescue Trustmark::DeclarationError
+        end
+        class_eval { def self.call(x) = x }
+      end
+
       reject("class_eval string") do
         Class.new do
           extend Trustmark
@@ -1084,7 +1105,7 @@ class ShapesTest < Minitest::Test
         end
       end
 
-      [block_klass, module_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass].each do |klass|
+      [block_klass, module_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass, pending_eval_proc].each do |klass|
         raise "wrong return" unless klass.inc(2) == 2
         begin
           klass.inc(-1)
@@ -1092,6 +1113,13 @@ class ShapesTest < Minitest::Test
         rescue Trustmark::PreconditionError
         end
       end
+      raise "wrong nested return" unless nested_klass.call(6) == 6
+      begin
+        nested_klass.call(1)
+        raise "missing nested precondition"
+      rescue Trustmark::PreconditionError
+      end
+      raise "tracepoint leak" unless ObjectSpace.each_object(TracePoint).none?(&:enabled?)
       puts "OK"
     RUBY
     output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)

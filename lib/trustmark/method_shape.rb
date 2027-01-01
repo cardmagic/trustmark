@@ -68,7 +68,7 @@ module Trustmark
       false
     end
 
-    def declared_singleton_method?(method)
+    def declared_singleton_method?(method, owner = nil)
       frames = caller_locations(1, 64) || []
       return false if frames.any? { |location| generated_singleton_frame?(location) }
 
@@ -96,7 +96,7 @@ module Trustmark
         if path && line && eval_frame.path == path && !File.file?(path) &&
             !path.start_with?("(eval") &&
             !eval_chunk_context_outside?(frames, eval_frame) &&
-            !eval_compiled_in_chunk?(method, frames)
+            !eval_compiled_in_chunk?(method, frames, owner)
           return true
         end
         return false
@@ -968,55 +968,93 @@ module Trustmark
       false
     end
 
-    def start_eval_chunk_tracking
-      return if @eval_chunk_tracking
+    # Methods defined inside an eval string run in an :eval iseq frame; block
+    # definitions run in :block frames. Ruby 3.3 cannot turn caller locations
+    # into iseqs, so while a contract is pending we capture compiled eval
+    # chunks for that contract and look for the declared method's iseq inside
+    # each chunk's tree. A method with no block ancestor was declared by the
+    # string itself and is rejected; a method whose block ancestor comes
+    # directly from a block argument with at most one user frame above the eval
+    # call is accepted, and other shapes stay fail-closed. Trackers are owned
+    # per contract, scoped to the current thread, and stopped when the pending
+    # contract resolves, its class body ends, or an exception leaves it.
+    def start_eval_chunk_tracking(owner)
       return unless RUBY_VERSION.start_with?("3.3.")
 
-      @eval_chunk_tracking = true
-      @eval_chunks = []
-      @eval_chunk_trace = TracePoint.new(:script_compiled) do |tp|
+      trackers = eval_chunk_trackers
+      return if trackers.key?(owner)
+
+      tracker = { owner: owner, chunks: [], block_depth: 0, trace: nil }
+      trace = TracePoint.new(:script_compiled, :end, :b_call, :b_return, :raise) do |tp|
         begin
-          sequence = tp.instruction_sequence
-          path = sequence&.path
-          next if path && File.file?(path)
+          case tp.event
+          when :script_compiled
+            sequence = tp.instruction_sequence
+            path = sequence&.path
+            next if path && File.file?(path)
 
-          script = tp.eval_script
-          next unless script&.include?("def")
+            script = tp.eval_script
+            next if script.nil? || !script.include?("def")
 
-          @eval_chunks << sequence
-          @eval_chunks.shift while @eval_chunks.length > 64
+            chunks = tracker[:chunks]
+            chunks << sequence
+            chunks.shift while chunks.length > 64
+          when :b_call
+            tracker[:block_depth] += 1
+          when :b_return
+            if tracker[:block_depth].positive?
+              tracker[:block_depth] -= 1
+            else
+              stop_eval_chunk_tracker(tracker)
+            end
+          when :end
+            stop_eval_chunk_tracker(tracker) if tp.self.equal?(owner)
+          when :raise
+            stop_eval_chunk_tracker(tracker)
+          end
         rescue StandardError
           nil
         end
       end
-      @eval_chunk_trace.enable
+      tracker[:trace] = trace
+      trackers[owner] = tracker
+      trace.enable(target_thread: Thread.current)
     rescue StandardError
-      @eval_chunk_tracking = false
+      stop_eval_chunk_tracker(tracker) if tracker
     end
 
-    def eval_chunk_tracking?
-      @eval_chunk_tracking == true
-    end
+    def stop_eval_chunk_tracking(owner)
+      return if owner.nil?
 
-    def stop_eval_chunk_tracking
-      trace = @eval_chunk_trace
-      return unless trace
-
-      @eval_chunk_trace = nil
-      @eval_chunk_tracking = false
-      @eval_chunks = nil
-      trace.disable
+      tracker = eval_chunk_trackers[owner]
+      stop_eval_chunk_tracker(tracker) if tracker
     rescue StandardError
       nil
     end
 
-    # Methods defined inside an eval string run in an :eval iseq frame; block
-    # definitions run in :block frames. Ruby 3.3 cannot turn caller locations
-    # into iseqs, so there we capture file-less compiled eval chunks and look
-    # for the method iseq inside each chunk's tree. A method with no block
-    # ancestor was declared by the string itself and is rejected; a method
-    # whose block ancestor comes directly from a block argument is accepted.
-    def eval_compiled_in_chunk?(method, frames)
+    def stop_eval_chunk_tracker(tracker)
+      return unless tracker
+
+      trace = tracker[:trace]
+      tracker[:trace] = nil
+      trackers = eval_chunk_trackers
+      owner = tracker[:owner]
+      trackers.delete(owner) if trackers[owner].equal?(tracker)
+      trace.disable if trace && trace.enabled?
+    rescue StandardError
+      nil
+    end
+
+    def eval_chunk_trackers
+      trackers = Thread.current.thread_variable_get(:trustmark_eval_chunk_trackers)
+      return trackers if trackers
+
+      trackers = {}
+      Thread.current.thread_variable_set(:trustmark_eval_chunk_trackers, trackers)
+      trackers
+    end
+
+    def eval_compiled_in_chunk?(method, frames, owner = nil)
       if defined?(RubyVM::InstructionSequence)
         sequences = frames.filter_map do |location|
           RubyVM::InstructionSequence.of(location)
@@ -1027,7 +1065,7 @@ module Trustmark
           return sequences.any? { |sequence| sequence.to_a[9] == :eval }
         end
       end
-      verdict = eval_chunk_verdict(method, frames)
+      verdict = eval_chunk_verdict(method, frames, owner)
       return verdict unless verdict.nil?
       return true unless defined?(RubyVM::AbstractSyntaxTree) && defined?(RubyVM::InstructionSequence)
 
@@ -1054,19 +1092,25 @@ module Trustmark
       true
     end
 
-    def eval_chunk_verdict(method, frames)
-      return nil unless eval_chunk_tracking?
-      return nil unless defined?(RubyVM::InstructionSequence)
+    def eval_chunk_verdict(method, frames, owner)
+      return nil unless owner && defined?(RubyVM::InstructionSequence)
+
+      trackers = eval_chunk_trackers
+      tracker = trackers[owner]
+      if tracker.nil? && owner.respond_to?(:singleton_class)
+        tracker = trackers[owner.singleton_class]
+      end
+      return nil unless tracker
 
       sequence = begin
         RubyVM::InstructionSequence.of(method)
       rescue StandardError
         nil
       end
-      return nil unless sequence && @eval_chunks
+      return nil unless sequence
 
       path = nil
-      @eval_chunks.reverse_each do |chunk|
+      tracker[:chunks].reverse_each do |chunk|
         found = eval_chunk_path(chunk, sequence)
         if found
           path = found

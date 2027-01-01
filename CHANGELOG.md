@@ -21,6 +21,12 @@
   `def self.x` or inside `class << self`, or a singleton declaration in a
   `class_eval` or `module_eval` string that does not name a file or whose
   source cannot be resolved now raises `Trustmark::DeclarationError` at load.
+- On Ruby 3.3, a block-form `class_eval` or `module_eval` declaration whose
+  block is defined in a file-less script or compiled while a contract is
+  pending keeps its contract, including an `eval`-created block passed after
+  the contract. Detection uses a `TracePoint` scoped to the pending contract
+  and current thread and is released when the contract resolves, the
+  surrounding class body exits, or an exception is raised.
 
 ## 0.4.0 (2026-12-31)
 
