@@ -1,0 +1,10 @@
+# Trustmark
+
+> Trustmark is an experimental Ruby library for executable contracts with optional formal verification. A `contract` block above a method declares preconditions, postconditions and purity; the same declaration can be enforced at runtime and, for a deliberately restricted subset, proved with Z3 without running the program. Proofs are conditional and cover only small, pure Integer and Boolean functions in the supported model, not general Ruby, floating-point behavior or whole programs.
+
+## Docs
+
+- [README](README.md): Overview, installation, runtime examples, and the verification model and its limits.
+- [Verification model](docs/verification.md): Supported expressions, solver assumptions, and fail-closed behavior.
+- [Prior art](docs/prior-art.md): Related projects and reuse decisions.
+- [Agent quickstart](docs/agent-quickstart.md): When to reach for Trustmark, a minimal working contract, and how to run `trustmark verify` with `--expect` in CI.
