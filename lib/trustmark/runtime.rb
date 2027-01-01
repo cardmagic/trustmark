@@ -581,6 +581,7 @@ module Trustmark
       raise DeclarationError, "previous contract has no method" if @trustmark_pending
 
       @trustmark_pending = Contract.new(&definition)
+      MethodShape.start_eval_chunk_tracking
       nil
     end
 

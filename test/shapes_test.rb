@@ -1050,6 +1050,25 @@ class ShapesTest < Minitest::Test
       end
       eval_proc_klass.class_eval(&eval_proc)
 
+      flat_proc = proc { def self.inc(x) = x }
+      flat_proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(&flat_proc)
+      end
+      flat_module_proc = proc { def self.inc(x) = x }
+      flat_module_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        module_eval(&flat_module_proc)
+      end
+      flat_eval_proc = eval("proc { def self.inc(x) = x }", binding, __FILE__, __LINE__)
+      flat_eval_proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(&flat_eval_proc)
+      end
+
       reject("class_eval string") do
         Class.new do
           extend Trustmark
@@ -1065,7 +1084,7 @@ class ShapesTest < Minitest::Test
         end
       end
 
-      [block_klass, module_klass, proc_klass, eval_proc_klass].each do |klass|
+      [block_klass, module_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass].each do |klass|
         raise "wrong return" unless klass.inc(2) == 2
         begin
           klass.inc(-1)

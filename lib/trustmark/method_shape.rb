@@ -968,12 +968,54 @@ module Trustmark
       false
     end
 
+    def start_eval_chunk_tracking
+      return if @eval_chunk_tracking
+      return unless RUBY_VERSION.start_with?("3.3.")
+
+      @eval_chunk_tracking = true
+      @eval_chunks = []
+      @eval_chunk_trace = TracePoint.new(:script_compiled) do |tp|
+        begin
+          sequence = tp.instruction_sequence
+          path = sequence&.path
+          next if path && File.file?(path)
+
+          script = tp.eval_script
+          next unless script&.include?("def")
+
+          @eval_chunks << sequence
+          @eval_chunks.shift while @eval_chunks.length > 64
+        rescue StandardError
+          nil
+        end
+      end
+      @eval_chunk_trace.enable
+    rescue StandardError
+      @eval_chunk_tracking = false
+    end
+
+    def eval_chunk_tracking?
+      @eval_chunk_tracking == true
+    end
+
+    def stop_eval_chunk_tracking
+      trace = @eval_chunk_trace
+      return unless trace
+
+      @eval_chunk_trace = nil
+      @eval_chunk_tracking = false
+      @eval_chunks = nil
+      trace.disable
+    rescue StandardError
+      nil
+    end
+
     # Methods defined inside an eval string run in an :eval iseq frame; block
     # definitions run in :block frames. Ruby 3.3 cannot turn caller locations
-    # into iseqs, so there we inspect the method's AST when Ruby provides one.
-    # Ruby 3.3 cannot build ASTs for some eval-defined methods, such as block
-    # forms run from stdin, so fall back to distinguishing a block's nested
-    # frame label from the caller label an eval string reuses.
+    # into iseqs, so there we capture file-less compiled eval chunks and look
+    # for the method iseq inside each chunk's tree. A method with no block
+    # ancestor was declared by the string itself and is rejected; a method
+    # whose block ancestor comes directly from a block argument is accepted.
     def eval_compiled_in_chunk?(method, frames)
       if defined?(RubyVM::InstructionSequence)
         sequences = frames.filter_map do |location|
@@ -985,6 +1027,8 @@ module Trustmark
           return sequences.any? { |sequence| sequence.to_a[9] == :eval }
         end
       end
+      verdict = eval_chunk_verdict(method, frames)
+      return verdict unless verdict.nil?
       return true unless defined?(RubyVM::AbstractSyntaxTree) && defined?(RubyVM::InstructionSequence)
 
       sequence = begin
@@ -1008,6 +1052,53 @@ module Trustmark
       eval_block_frame_shape?(frames)
     rescue StandardError
       true
+    end
+
+    def eval_chunk_verdict(method, frames)
+      return nil unless eval_chunk_tracking?
+      return nil unless defined?(RubyVM::InstructionSequence)
+
+      sequence = begin
+        RubyVM::InstructionSequence.of(method)
+      rescue StandardError
+        nil
+      end
+      return nil unless sequence && @eval_chunks
+
+      path = nil
+      @eval_chunks.reverse_each do |chunk|
+        found = eval_chunk_path(chunk, sequence)
+        if found
+          path = found
+          break
+        end
+      end
+      return false unless path
+
+      has_block = path[0...-1].any? { |entry| entry[1] == :block }
+      return true unless has_block
+
+      index = frames.index { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      return true unless index
+
+      intervening = frames[0...index].count do |location|
+        !location.path.to_s.include?("/lib/trustmark/")
+      end
+      intervening <= 1 ? false : true
+    rescue StandardError
+      nil
+    end
+
+    def eval_chunk_path(sequence, target)
+      return [] if sequence.equal?(target)
+
+      sequence.each_child do |child|
+        path = eval_chunk_path(child, target)
+        return [[child.label, child.to_a[9], child.first_lineno]] + path if path
+      end
+      nil
+    rescue StandardError
+      nil
     end
 
     def eval_block_frame_shape?(frames)
