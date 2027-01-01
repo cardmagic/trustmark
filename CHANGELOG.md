@@ -2,8 +2,39 @@
 
 ## Unreleased
 
+## 0.4.0 (2027-01-01)
+
+Applies to both `trustmark-runtime` and `trustmark`, which are released
+together. `trustmark` 0.4.0 requires `trustmark-runtime` 0.4.0.
+
 ### Both gems
 
+- Added `Trustmark::Boolean` (`true` or `false` via `===`) for typing Boolean
+  inputs and returns at runtime and in static verification
+  ([#22](https://github.com/cardmagic/trustmark/pull/22)).
+- Named runtime scopes (`Trustmark.scope(:name)`) isolate a library's runtime
+  checks from global `Trustmark.enable!` / `require "trustmark"`. Scopes are
+  inert by default and toggled independently via `Trustmark.enable!(:name)`,
+  `Trustmark.disable!(:name)`, and `Trustmark.enabled?(:name)`
+  ([#19](https://github.com/cardmagic/trustmark/pull/19)).
+- Stateful runtime contract clauses inside `contract do ... end`
+  ([#19](https://github.com/cardmagic/trustmark/pull/19)):
+  - `guard { ... }` skips contract and invariant checks for a call when falsy
+    (useful for legacy state or subclass-override guards).
+  - `snapshot { ... }` captures before-state prior to invoking the method body
+    and passes it as the trailing argument (`before` / `before:`) to `ensures`.
+  - `runtime_only` explicitly marks a contract as runtime-checked only (mutually
+    exclusive with `pure`).
+- Class-level `invariant do ... end` declarations with `check { ... }` blocks
+  and an optional `guard { ... }` block, raising `Trustmark::InvariantError` on
+  violation after any contracted method on the owner returns normally. In
+  disabled mode, `invariant` is a no-op and evaluates nothing
+  ([#19](https://github.com/cardmagic/trustmark/pull/19)).
+- `extend Trustmark` and `extend Trustmark.scope(...)` now forward `included`,
+  `prepended`, and `extended` to `super`, so `ActiveSupport::Concern` block
+  hooks still run. Invariant lookup also sees later `include`, `prepend`, and
+  `extend` of modules that declare invariants
+  ([#20](https://github.com/cardmagic/trustmark/pull/20)).
 - A pending contract on a singleton method declared in a `class_eval` or
   `module_eval` string that names a file still loads and enforces its contract
   when Trustmark can resolve the source from a named literal, escaped literal,
@@ -43,40 +74,6 @@
   helper, a helper defined with `define_method`, an aliased helper,
   `method(:name).call`, and a helper called from a nested block. Load the code
   from a real file or use Ruby 3.4 or later as a workaround.
-
-## 0.4.0 (2026-12-31)
-
-Applies to both `trustmark-runtime` and `trustmark`, which are released
-together. `trustmark` 0.4.0 requires `trustmark-runtime` 0.4.0.
-
-### Both gems
-
-- Added `Trustmark::Boolean` (`true` or `false` via `===`) for typing Boolean
-  inputs and returns at runtime and in static verification
-  ([#22](https://github.com/cardmagic/trustmark/pull/22)).
-- Named runtime scopes (`Trustmark.scope(:name)`) isolate a library's runtime
-  checks from global `Trustmark.enable!` / `require "trustmark"`. Scopes are
-  inert by default and toggled independently via `Trustmark.enable!(:name)`,
-  `Trustmark.disable!(:name)`, and `Trustmark.enabled?(:name)`
-  ([#19](https://github.com/cardmagic/trustmark/pull/19)).
-- Stateful runtime contract clauses inside `contract do ... end`
-  ([#19](https://github.com/cardmagic/trustmark/pull/19)):
-  - `guard { ... }` skips contract and invariant checks for a call when falsy
-    (useful for legacy state or subclass-override guards).
-  - `snapshot { ... }` captures before-state prior to invoking the method body
-    and passes it as the trailing argument (`before` / `before:`) to `ensures`.
-  - `runtime_only` explicitly marks a contract as runtime-checked only (mutually
-    exclusive with `pure`).
-- Class-level `invariant do ... end` declarations with `check { ... }` blocks
-  and an optional `guard { ... }` block, raising `Trustmark::InvariantError` on
-  violation after any contracted method on the owner returns normally. In
-  disabled mode, `invariant` is a no-op and evaluates nothing
-  ([#19](https://github.com/cardmagic/trustmark/pull/19)).
-- `extend Trustmark` and `extend Trustmark.scope(...)` now forward `included`,
-  `prepended`, and `extended` to `super`, so `ActiveSupport::Concern` block
-  hooks still run. Invariant lookup also sees later `include`, `prepend`, and
-  `extend` of modules that declare invariants
-  ([#20](https://github.com/cardmagic/trustmark/pull/20)).
 
 ### trustmark
 
