@@ -716,6 +716,34 @@ class ShapesTest < Minitest::Test
       end
     RUBY
     assert string_status.success?, string_output
+
+    indented_output, indented_status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", <<~'RUBY')
+      require "trustmark"
+      def reject(label)
+        yield
+        raise "#{label}: loaded"
+      rescue Trustmark::DeclarationError
+      end
+      reject("indented string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          class_eval(<<-EVAL, __FILE__, __LINE__ + 1)
+            def self.call(x) = x
+          EVAL
+        end
+      end
+      reject("indented singleton string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          singleton_class.class_eval(<<-EVAL, __FILE__, __LINE__ + 1)
+            def call(x) = x
+          EVAL
+        end
+      end
+    RUBY
+    assert indented_status.success?, indented_output
   end
 
   def test_named_eval_string_with_singleton_decoys_and_plain_singleton_def_raises_declaration_error
@@ -847,6 +875,57 @@ class ShapesTest < Minitest::Test
     end
     assert_equal 2, safe.call(2)
     assert_raises(Trustmark::PreconditionError) { safe.call(0) }
+  end
+
+  def test_loop_reassigned_or_mutated_eval_source_raises_declaration_error
+    assert_raises(Trustmark::DeclarationError) do
+      source = "def self.call(x) = x"
+      index = 0
+      while index < 2
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          singleton_class.class_eval(source, __FILE__, __LINE__ + 1)
+        end
+        source = "def call(x) = x"
+        index += 1
+      end
+    end
+
+    assert_raises(Trustmark::DeclarationError) do
+      source = "def self.call(x) = x".dup
+      index = 0
+      while index < 2
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          singleton_class.class_eval(source, __FILE__, __LINE__ + 1)
+        end
+        source.replace("def call(x) = x")
+        index += 1
+      end
+    end
+  end
+
+  def test_constant_eval_source_mutated_by_helper_method_raises_declaration_error
+    previous_verbose = $VERBOSE
+    path = File.join(Dir.mktmpdir("trustmark"), "trustmark_helper_mutation_eval_constant.rb")
+    File.write(path, <<~RUBY)
+      class TrustmarkHelperMutationEvalContract
+        extend Trustmark
+        SOURCE = "def self.call(x) = x".dup
+        def self.mutate = SOURCE.replace("def call(x) = x")
+        contract { requires { |x| x > 0 } }
+        mutate
+        singleton_class.class_eval(SOURCE, __FILE__, __LINE__ + 1)
+      end
+    RUBY
+    $VERBOSE = nil
+    assert_raises(Trustmark::DeclarationError) { load path }
+  ensure
+    $VERBOSE = previous_verbose
+    Object.send(:remove_const, :TrustmarkHelperMutationEvalContract) if Object.const_defined?(:TrustmarkHelperMutationEvalContract)
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
   def test_conditional_eval_source_assignment_does_not_resolve_method_parameter

@@ -95,12 +95,10 @@ module Trustmark
         # chunk is not a script and must not use this fallback.
         path, line = method.source_location
         if path && line && eval_frame.path == path && !File.file?(path) &&
-            eval_block_definition?(method) &&
             !path.start_with?("(eval") &&
-            !eval_chunk_context_outside?(frames, eval_frame)
-          return frames.any? do |location|
-            location.path == path && location.lineno == line && !EVAL_FRAME_LABELS.include?(location.base_label)
-          end
+            !eval_chunk_context_outside?(frames, eval_frame) &&
+            eval_block_definition?(method, frames, eval_frame)
+          return true
         end
         return false
       end
@@ -331,7 +329,7 @@ module Trustmark
         value = candidate[:value]
         return nil unless value
         return nil if eval_identifier_mutated?(scope, name, token[0], candidate, position,
-                                               context[:identifier_limit] || position)
+                                               context[:identifier_limit] || position, parents)
 
         key = [scope.object_id, candidate[:position], name]
         resolving = (context[:resolving] ||= {})
@@ -443,29 +441,49 @@ module Trustmark
       node.any? { |child| child.is_a?(Array) && eval_assignment_target_contains?(child, name) }
     end
 
+    EVAL_REPEAT_TAGS = %i[while while_mod until until_mod for do_block brace_block lambda].freeze
+
     # A resolved binding only proves the evaluated source when the value stays
     # the same literal until the eval call. Reject any other write, mutation,
     # aliasing use, or method call that could change or retain the String.
-    def eval_identifier_mutated?(scope, name, token_type, candidate, use_position, limit)
+    # Constants can be mutated by helper methods defined anywhere in the scope,
+    # and locals can be overwritten after a call site that runs in a repeating
+    # context before the next iteration reaches the call.
+    def eval_identifier_mutated?(scope, name, token_type, candidate, use_position, limit, parents = [])
       limit = use_position if eval_position_before?(limit, use_position)
+      constant = token_type == :@const
+      repeated = !constant && parents.any? { |node| EVAL_REPEAT_TAGS.include?(node[0]) }
       uses = []
-      collect_eval_identifier_uses(scope, scope, name, token_type, uses, [], false)
+      collect_eval_identifier_uses(scope, scope, name, token_type, uses, [], false, constant)
       uses.any? do |entry|
         position = entry[:token][2]
         next false unless position.is_a?(Array)
-        next false unless eval_position_in_range?(position, candidate[:position], limit)
         next false if entry[:node][0] == :var_field && position == candidate[:position]
         next false if position == use_position
+
+        relevant =
+          if constant
+            true
+          elsif eval_position_before?(position, candidate[:position])
+            false
+          elsif repeated
+            true
+          else
+            eval_position_in_range?(position, candidate[:position], limit)
+          end
+        next false unless relevant
 
         !eval_safe_identifier_use?(entry)
       end
     end
 
-    def collect_eval_identifier_uses(node, root, name, token_type, uses, parents, assignment_target)
+    def collect_eval_identifier_uses(node, root, name, token_type, uses, parents, assignment_target,
+                                     include_nested_scopes = false)
       return unless node.is_a?(Array)
       return if !node.equal?(root) &&
-                (EVAL_SCOPE_TAGS.include?(node[0]) ||
-                 (EVAL_BLOCK_TAGS.include?(node[0]) && eval_block_binds_name?(node, name)))
+                ((EVAL_SCOPE_TAGS.include?(node[0]) && !include_nested_scopes) ||
+                 (!EVAL_SCOPE_TAGS.include?(node[0]) && EVAL_BLOCK_TAGS.include?(node[0]) &&
+                  eval_block_binds_name?(node, name)))
 
       tag = node[0]
       if %i[var_ref top_const_ref var_field].include?(tag)
@@ -486,7 +504,8 @@ module Trustmark
           else
             assignment_target
           end
-        collect_eval_identifier_uses(child, root, name, token_type, uses, next_parents, child_target)
+        collect_eval_identifier_uses(child, root, name, token_type, uses, next_parents, child_target,
+                                     include_nested_scopes)
       end
     end
 
@@ -828,19 +847,23 @@ module Trustmark
       false
     end
 
-    # A method compiled from an eval string starts at column zero of its own
-    # source, while a block definition keeps the column in the script.
-    def eval_block_definition?(method)
-      return false unless defined?(RubyVM::InstructionSequence)
+    # A method declared in an eval string inherits the class_eval caller's
+    # frame label, while a block passed to class_eval keeps its own block label.
+    def eval_block_definition?(method, frames, eval_frame)
+      path, line = method.source_location
+      return false unless path && line
 
-      sequence = RubyVM::InstructionSequence.of(method)
-      return false unless sequence
+      eval_index = frames.index { |location| location.equal?(eval_frame) }
+      return false unless eval_index
 
-      details = sequence.to_a[4]
-      code_location = details.is_a?(Hash) ? details[:code_location] : nil
-      code_location.is_a?(Array) && code_location[1].to_i.positive?
-    rescue ArgumentError, TypeError
-      false
+      caller_location = frames[eval_index + 1]
+      return false unless caller_location
+
+      frames.any? do |location|
+        location.path == path && location.lineno == line &&
+          !EVAL_FRAME_LABELS.include?(location.base_label) &&
+          location.label != caller_location.label
+      end
     end
 
     def eval_compiled_method?(method)
