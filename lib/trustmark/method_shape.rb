@@ -120,6 +120,7 @@ module Trustmark
 
     RUNTIME_PATH = File.expand_path("runtime.rb", __dir__).freeze
     EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
+    EVAL_BLOCK_FRAME_LABELS = %w[class_eval module_eval instance_eval].freeze
     EVAL_CHUNK_FRAME_LABELS = %w[eval instance_eval class_eval module_eval].freeze
     EVAL_CALL_KEY = :__trustmark_eval_calls
 
@@ -170,7 +171,7 @@ module Trustmark
 
     def eval_block_eval_frame?(location)
       label = location.base_label
-      return false unless EVAL_FRAME_LABELS.include?(label)
+      return false unless EVAL_BLOCK_FRAME_LABELS.include?(label)
 
       path = location.path
       line = location.lineno
@@ -461,7 +462,8 @@ module Trustmark
         right = eval_source_value(node[3], context, eval_first_position(node[3]) || position, parents)
         left && right ? left + right : nil
       when :paren
-        eval_source_value(node[1], context, position, parents)
+        statement = eval_parenthesized_statement(node)
+        statement && eval_source_value(statement, context, position, parents)
       when :var_ref
         token = node[1]
         return nil unless token.is_a?(Array) && EVAL_REFERENCE_TOKEN_TYPES.include?(token[0])
@@ -1004,9 +1006,18 @@ module Trustmark
       when :string_literal
         return static_string_value(node)
       when :paren
-        return resolve_eval_file_argument(node[1], caller_path)
+        statement = eval_parenthesized_statement(node)
+        statement && resolve_eval_file_argument(statement, caller_path)
       end
       nil
+    end
+
+    def eval_parenthesized_statement(node)
+      statements = node[1]
+      return nil unless statements.is_a?(Array) && statements.length == 1
+
+      statement = statements.first
+      statement.is_a?(Array) ? statement : nil
     end
 
     def eval_content_declares_singleton?(content, name)
