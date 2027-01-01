@@ -96,7 +96,7 @@ module Trustmark
         if path && line && eval_frame.path == path && !File.file?(path) &&
             !path.start_with?("(eval") &&
             !eval_chunk_context_outside?(frames, eval_frame) &&
-            !eval_compiled_in_chunk?(method, frames, owner)
+            !eval_compiled_in_chunk?(method, frames)
           return true
         end
         return false
@@ -983,111 +983,16 @@ module Trustmark
 
     # Methods defined inside an eval string run in an :eval iseq frame; block
     # definitions run in :block frames. Ruby 3.3 cannot turn caller locations
-    # into iseqs, so while a contract is pending we capture compiled eval
-    # chunks for that contract and look for the declared method's iseq inside
-    # each chunk's tree. A method with no block ancestor was declared by the
-    # string itself and is rejected; a method whose block ancestor comes
-    # directly from a block argument with at most one user frame above the eval
-    # call is accepted, and other shapes stay fail-closed. Trackers are owned
-    # per contract, scoped to the current thread with block depth tracked per
-    # fiber, and stopped when the pending contract resolves, the surrounding
-    # block returns (including during exception unwind), or an eval-string
-    # exception unwinds through an eval call.
-    def start_eval_chunk_tracking(owner)
-      return unless RUBY_VERSION.start_with?("3.3.")
-
-      trackers = eval_chunk_trackers
-      return if trackers.key?(owner)
-
-      tracker = {
-        owner: owner,
-        fiber: Fiber.current,
-        chunks: [],
-        block_depths: {}.compare_by_identity,
-        trace: nil
-      }
-      trace = TracePoint.new(:script_compiled, :end, :b_call, :b_return, :raise) do |tp|
-        begin
-          case tp.event
-          when :script_compiled
-            sequence = tp.instruction_sequence
-            path = sequence&.path
-            next if path && File.file?(path)
-
-            script = tp.eval_script
-            next if script.nil? || !script.include?("def")
-
-            chunks = tracker[:chunks]
-            chunks << sequence
-            chunks.shift while chunks.length > 64
-          when :b_call
-            fiber = Fiber.current
-            tracker[:block_depths][fiber] = tracker[:block_depths][fiber].to_i + 1
-          when :b_return
-            fiber = Fiber.current
-            depth = tracker[:block_depths][fiber].to_i
-            if depth.positive?
-              tracker[:block_depths][fiber] = depth - 1
-            elsif fiber.equal?(tracker[:fiber])
-              stop_eval_chunk_tracker(tracker)
-            end
-          when :end
-            stop_eval_chunk_tracker(tracker) if tp.self.equal?(owner)
-          when :raise
-            if tracker[:block_depths][Fiber.current].to_i.zero? && eval_call_active?
-              stop_eval_chunk_tracker(tracker)
-            end
-          end
-        rescue StandardError
-          nil
-        end
-      end
-      tracker[:trace] = trace
-      trackers[owner] = tracker
-      trace.enable(target_thread: Thread.current)
-    rescue StandardError
-      stop_eval_chunk_tracker(tracker) if tracker
-    end
-
-    def eval_call_active?
-      labels = %w[class_eval module_eval eval]
-      (caller_locations(1, 16) || []).any? { |location| labels.include?(location.base_label) }
-    rescue StandardError
-      false
-    end
-
-    def stop_eval_chunk_tracking(owner)
-      return if owner.nil?
-
-      tracker = eval_chunk_trackers[owner]
-      stop_eval_chunk_tracker(tracker) if tracker
-    rescue StandardError
-      nil
-    end
-
-    def stop_eval_chunk_tracker(tracker)
-      return unless tracker
-
-      trace = tracker[:trace]
-      tracker[:trace] = nil
-      trackers = eval_chunk_trackers
-      owner = tracker[:owner]
-      trackers.delete(owner) if trackers[owner].equal?(tracker)
-      trace.disable if trace && trace.enabled?
-    rescue StandardError
-      nil
-    end
-
-    def eval_chunk_trackers
-      trackers = Thread.current.thread_variable_get(:trustmark_eval_chunk_trackers)
-      return trackers if trackers
-
-      trackers = {}
-      Thread.current.thread_variable_set(:trustmark_eval_chunk_trackers, trackers)
-      trackers
-    end
-
-    def eval_compiled_in_chunk?(method, frames, owner = nil)
+    # into iseqs, so for a file-less script we look for the eval-string frame's
+    # label beyond the eval call. That frame can sit past dispatch wrappers
+    # such as public_send; a block argument is nested one level deeper and has
+    # no matching label further out. A block passed to class_eval/module_eval
+    # or an eval-created block passed later is accepted when a live Proc with
+    # the immediate caller frame's position contains the declared method's
+    # iseq, or when the block delegates the definition to an active helper
+    # whose current source line matches the declared method. Anything else
+    # stays fail-closed. No TracePoint instrumentation is needed.
+    def eval_compiled_in_chunk?(method, frames)
       if defined?(RubyVM::InstructionSequence)
         sequences = frames.filter_map do |location|
           RubyVM::InstructionSequence.of(location)
@@ -1098,8 +1003,6 @@ module Trustmark
           return sequences.any? { |sequence| sequence.to_a[9] == :eval }
         end
       end
-      verdict = eval_chunk_verdict(method, frames, owner)
-      return verdict unless verdict.nil?
       return true unless defined?(RubyVM::AbstractSyntaxTree) && defined?(RubyVM::InstructionSequence)
 
       sequence = begin
@@ -1108,6 +1011,7 @@ module Trustmark
         nil
       end
       code_location = sequence&.to_a&.dig(4, :code_location)
+      return false if eval_live_proc_declares?(method, frames)
       return eval_block_frame_shape?(frames) unless code_location
 
       tree = begin
@@ -1117,7 +1021,8 @@ module Trustmark
       end
       if tree && tree.type == :SCOPE &&
           [tree.first_lineno, tree.first_column, tree.last_lineno, tree.last_column] == code_location
-        return false
+        return false unless eval_block_frame_shape?(frames)
+        return !eval_live_proc_declares?(method, frames)
       end
 
       eval_block_frame_shape?(frames)
@@ -1125,45 +1030,56 @@ module Trustmark
       true
     end
 
-    def eval_chunk_verdict(method, frames, owner)
-      return nil unless owner && defined?(RubyVM::InstructionSequence)
+    def eval_live_proc_declares?(method, frames)
+      return false unless defined?(RubyVM::InstructionSequence)
 
-      trackers = eval_chunk_trackers
-      tracker = trackers[owner]
-      if tracker.nil? && owner.respond_to?(:singleton_class)
-        tracker = trackers[owner.singleton_class]
-      end
-      return nil unless tracker
+      index = frames.index { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      return false unless index && index.positive?
 
-      sequence = begin
+      frame = frames[index - 1]
+      target = begin
         RubyVM::InstructionSequence.of(method)
       rescue StandardError
         nil
       end
-      return nil unless sequence
+      return false unless target
 
-      path = nil
-      tracker[:chunks].reverse_each do |chunk|
-        found = eval_chunk_path(chunk, sequence)
-        if found
-          path = found
-          break
+      matched_frame = false
+      ObjectSpace.each_object(Proc) do |proc|
+        begin
+          sequence = RubyVM::InstructionSequence.of(proc)
+          next unless sequence
+          next unless sequence.label == frame.label && sequence.path == frame.path
+          code_location = sequence.to_a.dig(4, :code_location)
+          next unless code_location && frame.lineno.between?(code_location[0], code_location[2])
+
+          matched_frame = true
+          return true if eval_chunk_path(sequence, target)
+        rescue StandardError
+          next
         end
       end
-      return false unless path
-
-      has_block = path[0...-1].any? { |entry| entry[1] == :block }
-      return true unless has_block
-
-      index = frames.index { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
-      return true unless index
-
-      intervening = frames[0...index].count do |location|
-        !location.path.to_s.include?("/lib/trustmark/")
-      end
-      intervening <= 1 ? false : true
+      matched_frame && eval_active_helper_defines?(method, frames, index)
     rescue StandardError
-      nil
+      false
+    end
+
+    def eval_active_helper_defines?(method, frames, eval_index)
+      path, line = method.source_location
+      return false unless path && line
+
+      target = begin
+        RubyVM::InstructionSequence.of(method)
+      rescue StandardError
+        nil
+      end
+      code_location = target&.to_a&.dig(4, :code_location)
+      first, last = code_location ? [code_location[0], code_location[2]] : [line, line]
+      frames[0...(eval_index - 1)].any? do |location|
+        location.path == path && location.lineno.between?(first, last)
+      end
+    rescue StandardError
+      false
     end
 
     def eval_chunk_path(sequence, target)
@@ -1182,7 +1098,8 @@ module Trustmark
       index = frames.index { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
       return true unless index && index.positive? && index + 1 < frames.length
 
-      frames[index - 1].label == frames[index + 1].label
+      label = frames[index - 1].label
+      frames[(index + 1)..].any? { |location| location.label == label }
     end
 
     def eval_compiled_method?(method)

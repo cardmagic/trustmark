@@ -1060,6 +1060,14 @@ class ShapesTest < Minitest::Test
       rescue Trustmark::DeclarationError
       end
 
+      def define_inc
+        def self.inc(x) = x
+      end
+
+      def eval_via_public_send(klass, eval_method, source)
+        klass.public_send(eval_method, source, __FILE__, __LINE__)
+      end
+
       block_klass = Class.new do
         extend Trustmark
         contract { requires { |x| x > 0 } }
@@ -1069,6 +1077,26 @@ class ShapesTest < Minitest::Test
         extend Trustmark
         contract { requires { |x| x > 0 } }
         module_eval { def self.inc(x) = x }
+      end
+      helper_block_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval { define_inc }
+      end
+      helper_proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(&proc { define_inc })
+      end
+      helper_module_proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        module_eval(&proc { define_inc })
+      end
+      wrapped_block_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        public_send(:class_eval) { def self.inc(x) = x }
       end
       proc_klass = Class.new do
         extend Trustmark
@@ -1099,6 +1127,27 @@ class ShapesTest < Minitest::Test
         extend Trustmark
         contract { requires { |x| x > 0 } }
         class_eval(&flat_eval_proc)
+      end
+      multiline_block_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval do
+          def self.inc(x) = x
+        end
+      end
+      multiline_proc = proc do
+        def self.inc(x) = x
+      end
+      multiline_proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(&multiline_proc)
+      end
+      multiline_eval_proc = eval("proc do\n  def self.inc(x) = x\nend", binding, __FILE__, __LINE__)
+      multiline_eval_proc_klass = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(&multiline_eval_proc)
       end
 
       pending_eval_proc = Class.new do
@@ -1179,8 +1228,36 @@ class ShapesTest < Minitest::Test
           module_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
         end
       end
+      reject("public_send class_eval string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          public_send(:class_eval, "def self.call(x) = x", __FILE__, __LINE__)
+        end
+      end
+      reject("send module_eval string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          send(:module_eval, "def self.call(x) = x", __FILE__, __LINE__)
+        end
+      end
+      reject("helper public_send class_eval string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          eval_via_public_send(self, :class_eval, "def self.call(x) = x")
+        end
+      end
+      reject("helper public_send module_eval string") do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          eval_via_public_send(self, :module_eval, "def self.call(x) = x")
+        end
+      end
 
-      [block_klass, module_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass, pending_eval_proc, rescue_then_pending_eval_proc, thread_klass, fiber_klass].each do |klass|
+      [block_klass, module_klass, helper_block_klass, helper_proc_klass, helper_module_proc_klass, wrapped_block_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass, multiline_block_klass, multiline_proc_klass, multiline_eval_proc_klass, pending_eval_proc, rescue_then_pending_eval_proc, thread_klass, fiber_klass].each do |klass|
         raise "wrong return" unless klass.inc(2) == 2
         begin
           klass.inc(-1)
@@ -1228,6 +1305,37 @@ class ShapesTest < Minitest::Test
     output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", script)
     assert status.success?, output
     assert_includes output, "OK"
+  end
+
+  def test_file_less_scripts_reject_strings_that_carry_their_own_contract_and_singleton_declaration
+    lib = File.expand_path("../lib", __dir__)
+    %w[trustmark trustmark-runtime].each do |library|
+      enable = library == "trustmark-runtime" ? "Trustmark.enable!\n" : ""
+      %w[class_eval module_eval].each do |eval_method|
+        script = <<~RUBY
+          require "#{library}"
+          #{enable}begin
+            Class.new do
+              extend Trustmark
+              #{eval_method}("contract { requires { |x| x > 0 } }; def self.call(x) = x", __FILE__, __LINE__)
+            end
+          rescue Trustmark::DeclarationError
+            puts "OK"
+          else
+            abort "loaded"
+          end
+        RUBY
+        output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
+        assert status.success?, output
+        assert_includes output, "OK"
+
+        enable_one_line = library == "trustmark-runtime" ? " Trustmark.enable!;" : ""
+        one_line = "require \"#{library}\";#{enable_one_line} begin; Class.new do extend Trustmark; #{eval_method}(\"contract { requires { |x| x > 0 } }; def self.call(x) = x\", __FILE__, __LINE__); end; rescue Trustmark::DeclarationError; puts \"OK\"; else; raise \"loaded\"; end"
+        output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", one_line)
+        assert status.success?, output
+        assert_includes output, "OK"
+      end
+    end
   end
 
   def test_named_eval_string_with_singleton_decoys_and_plain_singleton_def_raises_declaration_error
