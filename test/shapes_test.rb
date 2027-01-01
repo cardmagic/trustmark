@@ -1460,11 +1460,27 @@ class ShapesTest < Minitest::Test
           else
             abort "loaded offset"
           end
+          SRC = "def self.h; [1].each { def self.call(x) = x }; end; contract { requires { |x| x > 0 } }; [1].each { wrapper }"
+          def wrapper
+            h
+          end
+          body = proc do
+            extend Trustmark
+            #{eval_method}(SRC, __FILE__, __LINE__)
+          end
+          begin
+            Class.new(&body)
+          rescue Trustmark::DeclarationError
+            puts "OK wrapper"
+          else
+            abort "loaded wrapper"
+          end
         RUBY
         output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
         assert status.success?, output
         assert_includes output, "OK static"
         assert_includes output, "OK offset"
+        assert_includes output, "OK wrapper"
       end
     end
   end
