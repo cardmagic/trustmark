@@ -69,8 +69,9 @@ module Trustmark
     end
 
     def declared_singleton_method?(method)
-      frames = caller_locations(1, 64) || []
+      raw_frames = caller_locations(1, 64) || []
       active_call = active_eval_call
+      frames = raw_frames
       frames = frames.reject { |location| wrapper_eval_frame?(location) } if active_call
       return false if active_call && active_call[:caller].nil?
       return false if frames.any? { |location| generated_singleton_frame?(location) }
@@ -94,7 +95,7 @@ module Trustmark
         # An eval chunk can claim the file and line of a real class_eval call
         # without running that call. Reject it when another eval frame is on
         # the stack, so only the class_eval call itself can resolve.
-        return false if eval_chunk_context_outside?(frames, eval_frame)
+        return false if eval_chunk_context_outside?(frames, eval_frame, raw_frames)
         return true if eval_source_declares_singleton?(method, eval_frame, method.name)
 
         # A top-level script run without a source file (for example ruby -e)
@@ -104,7 +105,7 @@ module Trustmark
         path, line = method.source_location
         if active_call && !active_call[:string] && path && line && eval_frame.path == path && !File.file?(path) &&
             !path.start_with?("(eval") &&
-            !eval_chunk_context_outside?(frames, eval_frame) &&
+            !eval_chunk_context_outside?(frames, eval_frame, raw_frames) &&
             !eval_string_active?
           return true
         end
@@ -274,8 +275,19 @@ module Trustmark
       arguments[1].is_a?(Array) && arguments[1].empty? && arguments[2].is_a?(Array)
     end
 
-    def eval_chunk_context_outside?(frames, eval_frame)
+    def eval_chunk_context_outside?(frames, eval_frame, raw_frames = frames)
       return true if tracked_eval_chunk_outside?
+
+      if active_eval_call && !raw_frames.equal?(frames)
+        wrapper_index = raw_frames.index { |location| wrapper_eval_frame?(location) }
+        if wrapper_index
+          # Frames above the first wrapper belong to the active eval call's
+          # own compiled chunk. Its label differs across Ruby versions, so
+          # ignore everything above the wrapper instead of matching labels.
+          frames = raw_frames[(wrapper_index + 1)..] || []
+          frames = frames.reject { |location| wrapper_eval_frame?(location) }
+        end
+      end
 
       frames.any? { |location| !location.equal?(eval_frame) && eval_chunk_frame?(location) }
     end
