@@ -28,7 +28,8 @@
   frame's label with frames beyond the eval call (including past dispatch
   wrappers such as `public_send`), uses source-line ranges, and, when needed,
   checks whether a live `Proc` at that position contains the declared method
-  or delegates through an active helper defining it; it does not enable any
+  or delegates through an active helper method defined earlier in the same
+  script whose iseq contains it; it does not enable any
   `TracePoint`. A singleton declaration in a file-less `class_eval` or
   `module_eval` string whose source is not a block argument, including a
   string sent through `send`/`public_send` or a helper and a string that

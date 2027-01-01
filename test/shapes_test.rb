@@ -1292,12 +1292,21 @@ class ShapesTest < Minitest::Test
       'klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval { def self.inc(x) = x }; end',
       'proc_block = proc { def self.inc(x) = x }',
       'proc_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&proc_block); end',
+      'def define_inc_helper; def self.inc_helper(x) = x; end; def wrapper_helper; define_inc_helper; end',
+      'helper_proc = proc { define_inc_helper }',
+      'helper_proc_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&helper_proc); end',
+      'wrapped_helper_proc = proc { wrapper_helper }',
+      'wrapped_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&wrapped_helper_proc); end',
       'singleton_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; singleton_class.class_eval { def call(x) = x }; end',
       'raise "wrong return" unless klass.inc(2) == 2',
       'raise "wrong proc return" unless proc_klass.inc(2) == 2',
+      'raise "wrong helper proc return" unless helper_proc_klass.inc_helper(2) == 2',
+      'raise "wrong wrapped helper return" unless wrapped_helper_klass.inc_helper(2) == 2',
       'raise "wrong singleton return" unless singleton_klass.call(2) == 2',
       'begin; klass.inc(-1); raise "missing precondition"; rescue Trustmark::PreconditionError; end',
       'begin; proc_klass.inc(-1); raise "missing proc precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; helper_proc_klass.inc_helper(-1); raise "missing helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; wrapped_helper_klass.inc_helper(-1); raise "missing wrapped helper precondition"; rescue Trustmark::PreconditionError; end',
       'begin; singleton_klass.call(-1); raise "missing singleton precondition"; rescue Trustmark::PreconditionError; end',
       'puts "OK"'
     ].join("; ")
@@ -1331,6 +1340,79 @@ class ShapesTest < Minitest::Test
 
         enable_one_line = library == "trustmark-runtime" ? " Trustmark.enable!;" : ""
         one_line = "require \"#{library}\";#{enable_one_line} begin; Class.new do extend Trustmark; #{eval_method}(\"contract { requires { |x| x > 0 } }; def self.call(x) = x\", __FILE__, __LINE__); end; rescue Trustmark::DeclarationError; puts \"OK\"; else; raise \"loaded\"; end"
+        output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", one_line)
+        assert status.success?, output
+        assert_includes output, "OK"
+      end
+    end
+  end
+
+  def test_file_less_proc_body_and_self_contained_eval_strings_with_nested_singleton_defs_raise
+    lib = File.expand_path("../lib", __dir__)
+    %w[trustmark trustmark-runtime].each do |library|
+      enable = library == "trustmark-runtime" ? "Trustmark.enable!\n" : ""
+      %w[class_eval module_eval].each do |eval_method|
+        script = <<~RUBY
+          require "#{library}"
+          #{enable}begin
+            body = proc do
+              extend Trustmark
+              contract { requires { |x| x > 0 } }
+              #{eval_method}("[1].each { def self.call(x) = x }", __FILE__, __LINE__)
+            end
+            Class.new(&body)
+          rescue Trustmark::DeclarationError
+            puts "OK outer"
+          else
+            abort "loaded outer"
+          end
+          begin
+            body = proc do
+              extend Trustmark
+              #{eval_method}("contract { requires { |x| x > 0 } }; [1].each { def self.call(x) = x }", __FILE__, __LINE__)
+            end
+            Class.new(&body)
+          rescue Trustmark::DeclarationError
+            puts "OK inner"
+          else
+            abort "loaded inner"
+          end
+        RUBY
+        output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
+        assert status.success?, output
+        assert_includes output, "OK outer"
+        assert_includes output, "OK inner"
+
+        one_line = <<~RUBY.lines.map(&:strip).reject(&:empty?).join("; ")
+          require "#{library}"
+          #{enable.strip}
+          reject = lambda do |label, &block|
+            begin
+              block.call
+            rescue Trustmark::DeclarationError
+            else
+              warn "\#{label}: loaded"
+              exit 1
+            end
+          end
+          reject.call("outer") do
+            body = proc do
+              extend Trustmark
+              contract { requires { |x| x > 0 } }
+              #{eval_method}("[1].each { def self.call(x) = x }", __FILE__, __LINE__)
+            end
+            Class.new(&body)
+          end
+          reject.call("inner") do
+            body = proc do
+              extend Trustmark
+              #{eval_method}("contract { requires { |x| x > 0 } }; [1].each { def self.call(x) = x }", __FILE__, __LINE__)
+            end
+            Class.new(&body)
+          end
+          puts "OK"
+        RUBY
+        refute_includes one_line, "\n"
         output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", one_line)
         assert status.success?, output
         assert_includes output, "OK"

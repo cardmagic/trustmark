@@ -990,8 +990,9 @@ module Trustmark
     # or an eval-created block passed later is accepted when a live Proc with
     # the immediate caller frame's position contains the declared method's
     # iseq, or when the block delegates the definition to an active helper
-    # whose current source line matches the declared method. Anything else
-    # stays fail-closed. No TracePoint instrumentation is needed.
+    # method defined earlier in the same script whose iseq contains the
+    # declared method. Anything else stays fail-closed. No TracePoint
+    # instrumentation is needed.
     def eval_compiled_in_chunk?(method, frames)
       if defined?(RubyVM::InstructionSequence)
         sequences = frames.filter_map do |location|
@@ -1045,6 +1046,7 @@ module Trustmark
       return false unless target
 
       matched_frame = false
+      matched_sequences = []
       ObjectSpace.each_object(Proc) do |proc|
         begin
           sequence = RubyVM::InstructionSequence.of(proc)
@@ -1054,17 +1056,18 @@ module Trustmark
           next unless code_location && frame.lineno.between?(code_location[0], code_location[2])
 
           matched_frame = true
+          matched_sequences << sequence
           return true if eval_chunk_path(sequence, target)
         rescue StandardError
           next
         end
       end
-      matched_frame && eval_active_helper_defines?(method, frames, index)
+      matched_frame && eval_active_helper_defines?(method, frames, index, matched_sequences)
     rescue StandardError
       false
     end
 
-    def eval_active_helper_defines?(method, frames, eval_index)
+    def eval_active_helper_defines?(method, frames, eval_index, matched_sequences)
       path, line = method.source_location
       return false unless path && line
 
@@ -1073,11 +1076,116 @@ module Trustmark
       rescue StandardError
         nil
       end
-      code_location = target&.to_a&.dig(4, :code_location)
+      return false unless target
+
+      code_location = target.to_a.dig(4, :code_location)
       first, last = code_location ? [code_location[0], code_location[2]] : [line, line]
       frames[0...(eval_index - 1)].any? do |location|
-        location.path == path && location.lineno.between?(first, last)
+        next false unless location.path == path && location.lineno.between?(first, last)
+
+        eval_helper_method_declares?(location, target, frames, eval_index, matched_sequences)
       end
+    rescue StandardError
+      false
+    end
+
+    def eval_helper_method_declares?(location, target, frames, eval_index, matched_sequences)
+      name = location.base_label
+      return false unless name && location.label == name
+      return false if name.start_with?("block ")
+      return false unless name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
+
+      eval_line = frames[eval_index]&.lineno
+      ObjectSpace.each_object(Module) do |mod|
+        next unless helper_method_defined_on?(mod, name)
+
+        unbound = begin
+          mod.instance_method(name)
+        rescue NameError
+          next
+        end
+        source = unbound.source_location
+        next unless source && source[0] == location.path
+        if eval_line && source[1] >= eval_line
+          next unless eval_active_caller_calls_method?(location, frames, eval_index, name.to_sym, matched_sequences)
+        end
+
+        sequence = begin
+          RubyVM::InstructionSequence.of(unbound)
+        rescue StandardError
+          nil
+        end
+        return true if sequence && eval_chunk_path(sequence, target)
+      end
+      false
+    rescue StandardError
+      false
+    end
+
+    # A helper defined on the same line as the eval call (for example a
+    # single-line script) is only accepted when an active caller's bytecode
+    # calls it; a method defined by the eval string itself has no such caller.
+    def eval_active_caller_calls_method?(location, frames, eval_index, symbol, matched_sequences)
+      return true if matched_sequences.any? { |sequence| iseq_calls_method?(sequence, symbol) }
+
+      frames[0...(eval_index - 1)].any? do |frame|
+        next false if frame.equal?(location)
+
+        name = frame.base_label
+        next false unless name && frame.label == name
+        next false if name.start_with?("block ")
+        next false unless name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
+
+        eval_frame_method_calls?(frame, name, symbol)
+      end
+    rescue StandardError
+      false
+    end
+
+    def eval_frame_method_calls?(frame, name, symbol)
+      ObjectSpace.each_object(Module) do |mod|
+        next unless helper_method_defined_on?(mod, name)
+
+        unbound = begin
+          mod.instance_method(name)
+        rescue NameError
+          next
+        end
+        source = unbound.source_location
+        next unless source && source[0] == frame.path
+
+        sequence = begin
+          RubyVM::InstructionSequence.of(unbound)
+        rescue StandardError
+          nil
+        end
+        next unless sequence
+
+        code_location = sequence.to_a.dig(4, :code_location)
+        next unless code_location && frame.lineno.between?(code_location[0], code_location[2])
+        return true if iseq_calls_method?(sequence, symbol)
+      end
+      false
+    rescue StandardError
+      false
+    end
+
+    def iseq_calls_method?(sequence, symbol)
+      sequence.to_a[13].any? do |instruction|
+        instruction.is_a?(Array) &&
+          instruction[0].is_a?(Symbol) &&
+          instruction[0].to_s.include?("send") &&
+          instruction.any? { |operand| operand.is_a?(Hash) && operand[:mid] == symbol }
+      end || sequence.each_child.any? { |child| iseq_calls_method?(child, symbol) }
+    rescue StandardError
+      false
+    end
+
+    def helper_method_defined_on?(mod, name)
+      symbol = name.to_sym
+      mod.method_defined?(symbol, false) ||
+        mod.private_method_defined?(symbol, false) ||
+        mod.protected_method_defined?(symbol, false)
     rescue StandardError
       false
     end
