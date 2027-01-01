@@ -661,6 +661,148 @@ class ShapesTest < Minitest::Test
     end
   end
 
+  def test_named_eval_string_inside_class_eval_block_loads_and_enforces
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval do
+        class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    end
+
+    assert_equal 2, klass.call(2)
+    assert_raises(Trustmark::PreconditionError) { klass.call(-1) }
+  end
+
+  def test_plain_class_eval_block_allows_named_eval_string_but_string_spoof_rejects
+    plain = Module.new
+    klass = plain.class_eval do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    end
+    assert_equal 2, klass.call(2)
+    assert_raises(Trustmark::PreconditionError) { klass.call(-1) }
+
+    dir = Dir.mktmpdir("trustmark")
+    real = File.join(dir, "trustmark_plain_spoof_source.rb")
+    File.write(real, <<~RUBY)
+      # line 1
+      # line 2
+      class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+    RUBY
+    target = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+    end
+    holder = Class.new
+    holder.const_set(:TARGET, target)
+    spoof = %Q{TARGET.singleton_class.class_eval("def call(x) = x", #{real.inspect}, 3)}
+
+    assert_raises(Trustmark::DeclarationError) do
+      holder.class_eval(spoof, real, 3)
+    end
+  ensure
+    FileUtils.remove_entry(dir) if dir && File.directory?(dir)
+  end
+
+  def test_eval_call_tracking_cleans_up_after_errors_and_isolates_threads_and_fibers
+    assert_raises(RuntimeError) do
+      Class.new do
+        extend Trustmark
+        class_eval("raise 'eval boom'")
+      end
+    end
+    assert_nil Trustmark::MethodShape.active_eval_call
+
+    assert_raises(RuntimeError) do
+      Class.new do
+        extend Trustmark
+        class_eval { raise "block boom" }
+      end
+    end
+    assert_nil Trustmark::MethodShape.active_eval_call
+
+    klass = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 2, klass.call(2)
+
+    started = Queue.new
+    release = Queue.new
+    $trustmark_eval_test_started = started
+    $trustmark_eval_test_release = release
+    thread = Thread.new do
+      begin
+        Class.new do
+          extend Trustmark
+          class_eval("$trustmark_eval_test_started << true; $trustmark_eval_test_release.pop; raise 'thread boom'")
+        end
+      rescue RuntimeError
+        :ok
+      end
+    end
+    started.pop
+    other_thread_klass = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 3, other_thread_klass.call(3)
+    assert_nil Trustmark::MethodShape.active_eval_call
+    release << true
+    assert_equal :ok, thread.value
+
+    fiber = Fiber.new do
+      begin
+        Class.new do
+          extend Trustmark
+          class_eval("Fiber.yield; raise 'fiber boom'")
+        end
+      rescue RuntimeError
+        :ok
+      end
+    end
+    fiber.resume
+    other_fiber_klass = Class.new do
+      extend Trustmark
+      contract { requires { |x| x > 0 } }
+      class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+    end
+    assert_equal 4, other_fiber_klass.call(4)
+    assert_nil Trustmark::MethodShape.active_eval_call
+    assert_equal :ok, fiber.resume
+  ensure
+    $trustmark_eval_test_release << true if $trustmark_eval_test_release
+    $trustmark_eval_test_started = nil
+    $trustmark_eval_test_release = nil
+  end
+
+  def test_nested_file_less_class_eval_spoof_claims_outer_source_and_raises
+    dir = Dir.mktmpdir("trustmark")
+    real = File.join(dir, "trustmark_spoof_source.rb")
+    File.write(real, <<~RUBY)
+      # line 1
+      # line 2
+      class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+    RUBY
+    spoof = %Q{singleton_class.class_eval("def call(x) = x", #{real.inspect}, 3)}
+
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(spoof, real, 3)
+      end
+    end
+  ensure
+    FileUtils.remove_entry(dir) if dir && File.directory?(dir)
+  end
+
   def test_file_less_eval_strings_reject_nested_eval_singleton_definitions
     assert_raises(Trustmark::DeclarationError) do
       eval(<<~RUBY)
@@ -744,6 +886,34 @@ class ShapesTest < Minitest::Test
       end
     RUBY
     assert indented_status.success?, indented_output
+  end
+
+  def test_one_line_file_less_script_rejects_eval_strings_but_keeps_class_eval_block
+    lib = File.expand_path("../lib", __dir__)
+    script = [
+      'require "trustmark"',
+      'reject = lambda do |label, &block| begin; block.call; warn "#{label}: loaded"; exit 1; rescue Trustmark::DeclarationError; end end',
+      'reject.call("class_eval") do Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval("def self.call(x) = x", __FILE__, __LINE__); end end',
+      'reject.call("module_eval") do Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; module_eval("def self.call(x) = x", __FILE__, __LINE__); end end',
+      'reject.call("singleton class_eval") do Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; singleton_class.class_eval("def call(x) = x", __FILE__, __LINE__); end end',
+      'reject.call("wrapped self class_eval") do Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval("class << self; def call(x) = x; end", __FILE__, __LINE__); end end',
+      'reject.call("wrapped proc class_eval") do Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval("proc { def self.call(x) = x }.call", __FILE__, __LINE__); end end',
+      'klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval { def self.inc(x) = x }; end',
+      'proc_block = proc { def self.inc(x) = x }',
+      'proc_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&proc_block); end',
+      'singleton_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; singleton_class.class_eval { def call(x) = x }; end',
+      'raise "wrong return" unless klass.inc(2) == 2',
+      'raise "wrong proc return" unless proc_klass.inc(2) == 2',
+      'raise "wrong singleton return" unless singleton_klass.call(2) == 2',
+      'begin; klass.inc(-1); raise "missing precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; proc_klass.inc(-1); raise "missing proc precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; singleton_klass.call(-1); raise "missing singleton precondition"; rescue Trustmark::PreconditionError; end',
+      'puts "OK"'
+    ].join("; ")
+    refute_includes script, "\n"
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", script)
+    assert status.success?, output
+    assert_includes output, "OK"
   end
 
   def test_named_eval_string_with_singleton_decoys_and_plain_singleton_def_raises_declaration_error

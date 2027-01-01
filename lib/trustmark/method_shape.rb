@@ -70,6 +70,9 @@ module Trustmark
 
     def declared_singleton_method?(method)
       frames = caller_locations(1, 64) || []
+      active_call = active_eval_call
+      frames = frames.reject { |location| wrapper_eval_frame?(location) } if active_call
+      return false if active_call && active_call[:caller].nil?
       return false if frames.any? { |location| generated_singleton_frame?(location) }
 
       name = method.original_name
@@ -78,7 +81,11 @@ module Trustmark
         return true if frames.any? { |location| singleton_def_at?([location.path, location.lineno], name) }
       end
 
-      eval_frame = frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      eval_frame = if active_call
+        active_call[:caller]
+      else
+        frames.find { |location| EVAL_FRAME_LABELS.include?(location.base_label) }
+      end
       if eval_frame
         # An eval-string alias names its original method, not the method it
         # creates. Reject it even when the string also declares a method with
@@ -91,13 +98,14 @@ module Trustmark
         return true if eval_source_declares_singleton?(method, eval_frame, method.name)
 
         # A top-level script run without a source file (for example ruby -e)
-        # can still declare singleton methods inside a class_eval block. An eval
-        # chunk is not a script and must not use this fallback.
+        # can still declare singleton methods inside a class_eval block.
+        # CheckedDSL records class_eval source-string calls, so an eval chunk
+        # cannot use this fallback.
         path, line = method.source_location
-        if path && line && eval_frame.path == path && !File.file?(path) &&
+        if active_call && !active_call[:string] && path && line && eval_frame.path == path && !File.file?(path) &&
             !path.start_with?("(eval") &&
             !eval_chunk_context_outside?(frames, eval_frame) &&
-            eval_block_definition?(method, frames, eval_frame)
+            !eval_string_active?
           return true
         end
         return false
@@ -109,17 +117,166 @@ module Trustmark
       frames.none? { |location| File.file?(location.path) && !location.path.include?("/lib/trustmark/") }
     end
 
+    RUNTIME_PATH = File.expand_path("runtime.rb", __dir__).freeze
     EVAL_FRAME_LABELS = %w[class_eval module_eval].freeze
-    EVAL_CHUNK_FRAME_LABELS = %w[eval instance_eval module_eval].freeze
+    EVAL_CHUNK_FRAME_LABELS = %w[eval instance_eval class_eval module_eval].freeze
+    EVAL_CALL_KEY = :__trustmark_eval_calls
+
+    def begin_eval_call(kind, string, caller_location)
+      stack = (Thread.current[EVAL_CALL_KEY] ||= [])
+      stack.push({ kind: kind, string: string, caller: caller_location })
+      nil
+    end
+
+    def end_eval_call
+      stack = Thread.current[EVAL_CALL_KEY]
+      return unless stack
+
+      stack.pop
+      Thread.current[EVAL_CALL_KEY] = nil if stack.empty?
+      nil
+    end
+
+    def active_eval_call
+      stack = Thread.current[EVAL_CALL_KEY]
+      stack && stack.last
+    end
+
+    def eval_string_active?
+      stack = Thread.current[EVAL_CALL_KEY] || []
+      stack.any? { |call| call[:string] }
+    end
+
+    def tracked_eval_chunk_outside?
+      stack = Thread.current[EVAL_CALL_KEY] || []
+      stack[0...-1].any? { |call| call[:string] }
+    end
+
+    def wrapper_eval_frame?(location)
+      EVAL_FRAME_LABELS.include?(location.base_label) &&
+        (location.path == RUNTIME_PATH || location.label.start_with?("Trustmark::CheckedDSL#"))
+    end
+
     GENERATED_SINGLETON_FRAME_LABELS = %w[
       define_singleton_method define_method attr attr_reader attr_writer attr_accessor alias_method
     ].freeze
 
     def eval_chunk_frame?(location)
+      return false if eval_block_class_eval_frame?(location)
+
       EVAL_CHUNK_FRAME_LABELS.include?(location.base_label) || location.path.to_s.start_with?("(eval")
     end
 
+    def eval_block_class_eval_frame?(location)
+      return false unless location.base_label == "class_eval"
+
+      path = location.path
+      line = location.lineno
+      return false unless path && line && File.file?(path)
+
+      require "ripper"
+      source = read_source(path)
+      return false unless source
+
+      sexp = Ripper.sexp(source)
+      return false unless sexp
+      return false unless eval_ident_occurrences_at(sexp, line, "class_eval") == 1
+
+      eval_block_class_eval_call_at?(sexp, line)
+    rescue Errno::ENOENT, SyntaxError, SystemCallError, ArgumentError, EncodingError, SystemStackError
+      false
+    end
+
+    def eval_ident_occurrences_at(node, line, label)
+      return 0 unless node.is_a?(Array)
+
+      count = if node[0] == :@ident && node[1] == label &&
+          node[2].is_a?(Array) && node[2][0] == line
+        1
+      else
+        0
+      end
+      node.each { |child| count += eval_ident_occurrences_at(child, line, label) if child.is_a?(Array) }
+      count
+    end
+
+    def eval_block_class_eval_call_at?(node, line)
+      return false unless node.is_a?(Array)
+
+      case node[0]
+      when :method_add_block
+        return true if eval_plain_block_call_at?(node[1], line, "class_eval")
+      when :method_add_arg
+        if eval_call_name_token_at_line?(node[1], line, "class_eval") && eval_block_pass_only_arguments?(node[2])
+          return true
+        end
+      when :command
+        if eval_ident_token_at_line?(node[1], line, "class_eval") && eval_block_pass_only_arguments?(node[2])
+          return true
+        end
+      when :command_call
+        if eval_ident_token_at_line?(node[3], line, "class_eval") && eval_block_pass_only_arguments?(node[4])
+          return true
+        end
+      end
+
+      node.each do |child|
+        return true if child.is_a?(Array) && eval_block_class_eval_call_at?(child, line)
+      end
+      false
+    end
+
+    def eval_plain_block_call_at?(call, line, label)
+      return false unless call.is_a?(Array)
+
+      case call[0]
+      when :call, :vcall, :fcall
+        eval_call_name_token_at_line?(call, line, label)
+      when :method_add_arg
+        eval_plain_block_call_at?(call[1], line, label) && eval_empty_arguments?(call[2])
+      else
+        false
+      end
+    end
+
+    def eval_call_name_token_at_line?(call, line, label)
+      case call[0]
+      when :call
+        eval_ident_token_at_line?(call[3], line, label)
+      when :vcall, :fcall
+        eval_ident_token_at_line?(call[1], line, label)
+      else
+        false
+      end
+    end
+
+    def eval_ident_token_at_line?(token, line, label)
+      token.is_a?(Array) && token[0] == :@ident && token[1] == label &&
+        token[2].is_a?(Array) && token[2][0] == line
+    end
+
+    def eval_empty_arguments?(arguments)
+      return true if arguments.nil? || arguments == []
+      return false unless arguments.is_a?(Array)
+      return true if arguments[0] == :arg_paren && (arguments[1].nil? || arguments[1] == [])
+      return false unless arguments[0] == :arg_paren || arguments[0] == :args_add_block
+
+      inner = arguments[0] == :arg_paren ? arguments[1] : arguments
+      return false unless inner.is_a?(Array) && inner[0] == :args_add_block
+
+      inner[1].is_a?(Array) && inner[1].empty? && (inner[2] == false || inner[2].nil?)
+    end
+
+    def eval_block_pass_only_arguments?(arguments)
+      arguments = arguments[1] if arguments.is_a?(Array) && arguments[0] == :arg_paren
+      return false unless arguments.is_a?(Array) && arguments[0] == :args_add_block
+
+      arguments[1].is_a?(Array) && arguments[1].empty? && arguments[2].is_a?(Array)
+    end
+
     def eval_chunk_context_outside?(frames, eval_frame)
+      return true if tracked_eval_chunk_outside?
+
       frames.any? { |location| !location.equal?(eval_frame) && eval_chunk_frame?(location) }
     end
 
@@ -845,25 +1002,6 @@ module Trustmark
       !declarations.empty? && candidates.length == declarations.length
     rescue SyntaxError, ArgumentError, EncodingError, SystemStackError
       false
-    end
-
-    # A method declared in an eval string inherits the class_eval caller's
-    # frame label, while a block passed to class_eval keeps its own block label.
-    def eval_block_definition?(method, frames, eval_frame)
-      path, line = method.source_location
-      return false unless path && line
-
-      eval_index = frames.index { |location| location.equal?(eval_frame) }
-      return false unless eval_index
-
-      caller_location = frames[eval_index + 1]
-      return false unless caller_location
-
-      frames.any? do |location|
-        location.path == path && location.lineno == line &&
-          !EVAL_FRAME_LABELS.include?(location.base_label) &&
-          location.label != caller_location.label
-      end
     end
 
     def eval_compiled_method?(method)

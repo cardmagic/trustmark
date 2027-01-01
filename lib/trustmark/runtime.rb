@@ -596,6 +596,24 @@ module Trustmark
 
     def trustmark_enabled? = true
 
+    def class_eval(*args, &block)
+      MethodShape.begin_eval_call(:class_eval, args.first.is_a?(String), caller_locations(1, 1)&.first)
+      begin
+        super
+      ensure
+        MethodShape.end_eval_call
+      end
+    end
+
+    def module_eval(*args, &block)
+      MethodShape.begin_eval_call(:module_eval, args.first.is_a?(String), caller_locations(1, 1)&.first)
+      begin
+        super
+      ensure
+        MethodShape.end_eval_call
+      end
+    end
+
     def trustmark_contracts
       (@trustmark_contracts || {}).dup.freeze
     end
