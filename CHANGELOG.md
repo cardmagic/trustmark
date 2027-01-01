@@ -38,10 +38,11 @@
   `class_eval` or `module_eval` that declares its contracted method through an
   indirect helper call may raise `Trustmark::DeclarationError` at load, even
   though the same code loads from a real file or on Ruby 3.4 or later.
-  Supported forms are a direct `def self.x` in the block, a helper defined
-  with `define_method`, an aliased helper, `method(:name).call`, and a helper
-  called from a nested block. Load the code from a real file or use Ruby 3.4
-  or later as a workaround.
+  Supported forms include a direct `def self.x` in the block, a plain helper
+  call, `send`/`public_send` helper dispatch, a helper that calls another
+  helper, a helper defined with `define_method`, an aliased helper,
+  `method(:name).call`, and a helper called from a nested block. Load the code
+  from a real file or use Ruby 3.4 or later as a workaround.
 
 ## 0.4.0 (2026-12-31)
 

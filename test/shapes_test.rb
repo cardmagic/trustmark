@@ -1358,8 +1358,6 @@ class ShapesTest < Minitest::Test
   end
 
   def test_file_less_script_method_bracket_helper_call_is_rejected_on_ruby_33
-    skip "only Ruby 3.3 rejects this indirect helper form" unless RUBY_VERSION.start_with?("3.3.")
-
     lib = File.expand_path("../lib", __dir__)
     { "class_eval" => "Class", "module_eval" => "Module" }.each do |eval_method, container|
       script = <<~RUBY
@@ -1375,31 +1373,42 @@ class ShapesTest < Minitest::Test
         end
 
         begin
-          #{container}.new do
+          klass = #{container}.new do
             extend Trustmark
             #{eval_method}(&helper)
           end
+          raise "wrong return" unless klass.inc(2) == 2
+          begin
+            klass.inc(-1)
+            raise "missing precondition"
+          rescue Trustmark::PreconditionError
+          end
+          puts "LOADED"
         rescue Trustmark::DeclarationError
-          puts "OK"
-        else
-          abort "loaded"
+          puts "REJECTED"
         end
       RUBY
+      expected = RUBY_VERSION.start_with?("3.3.") ? "REJECTED" : "LOADED"
+
       output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
       assert status.success?, output
-      assert_includes output, "OK"
+      assert_includes output, expected
 
       one_line = script.lines.map(&:strip).reject(&:empty?).join("; ")
       refute_includes one_line, "\n"
       output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", one_line)
       assert status.success?, output
-      assert_includes output, "OK"
+      assert_includes output, expected
+
+      path = File.join(Dir.mktmpdir("trustmark"), "file_less_bracket_helper.rb")
+      File.write(path, script)
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, path)
+      assert status.success?, output
+      assert_includes output, "LOADED"
     end
   end
 
   def test_file_less_script_instance_method_bind_call_helper_is_rejected_on_ruby_33
-    skip "only Ruby 3.3 rejects this indirect helper form" unless RUBY_VERSION.start_with?("3.3.")
-
     lib = File.expand_path("../lib", __dir__)
     { "class_eval" => "Class", "module_eval" => "Module" }.each do |eval_method, container|
       script = <<~RUBY
@@ -1415,25 +1424,38 @@ class ShapesTest < Minitest::Test
         end
 
         begin
-          #{container}.new do
+          klass = #{container}.new do
             extend Trustmark
             #{eval_method}(&helper)
           end
+          raise "wrong return" unless klass.inc(2) == 2
+          begin
+            klass.inc(-1)
+            raise "missing precondition"
+          rescue Trustmark::PreconditionError
+          end
+          puts "LOADED"
         rescue Trustmark::DeclarationError
-          puts "OK"
-        else
-          abort "loaded"
+          puts "REJECTED"
         end
       RUBY
+      expected = RUBY_VERSION.start_with?("3.3.") ? "REJECTED" : "LOADED"
+
       output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
       assert status.success?, output
-      assert_includes output, "OK"
+      assert_includes output, expected
 
       one_line = script.lines.map(&:strip).reject(&:empty?).join("; ")
       refute_includes one_line, "\n"
       output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", one_line)
       assert status.success?, output
-      assert_includes output, "OK"
+      assert_includes output, expected
+
+      path = File.join(Dir.mktmpdir("trustmark"), "file_less_bind_call_helper.rb")
+      File.write(path, script)
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, path)
+      assert status.success?, output
+      assert_includes output, "LOADED"
     end
   end
 
