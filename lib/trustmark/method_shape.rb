@@ -231,7 +231,20 @@ module Trustmark
     end
 
     def eval_chunk_context_outside?(frames, eval_frame)
-      frames.any? { |location| !location.equal?(eval_frame) && eval_chunk_frame?(location) }
+      eval_index = frames.index { |location| location.equal?(eval_frame) }
+      return true unless eval_index
+      return true if frames[0...eval_index].any? { |location| eval_chunk_frame?(location) }
+
+      frames[(eval_index + 1)..].each do |location|
+        break if eval_load_boundary_frame?(location)
+        return true if eval_chunk_frame?(location)
+      end
+      false
+    end
+
+    def eval_load_boundary_frame?(location)
+      label = location.base_label
+      label == "load" || label == "require" || label == "<top (required)>"
     end
 
     def generated_singleton_frame?(location)

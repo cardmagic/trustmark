@@ -729,6 +729,38 @@ class ShapesTest < Minitest::Test
     end
   end
 
+  def test_named_eval_declaration_loads_through_eval_require_and_load
+    dir = Dir.mktmpdir("trustmark")
+    required_path = File.join(dir, "trustmark_eval_required.rb")
+    loaded_path = File.join(dir, "trustmark_eval_loaded.rb")
+    File.write(required_path, <<~RUBY)
+      class TrustmarkEvalRequireRegression
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    RUBY
+    File.write(loaded_path, <<~RUBY)
+      class TrustmarkEvalLoadRegression
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        module_eval("def self.call(x) = x", __FILE__, __LINE__ + 1)
+      end
+    RUBY
+
+    eval("require #{required_path.inspect}")
+    assert_equal 2, TrustmarkEvalRequireRegression.call(2)
+    assert_raises(Trustmark::PreconditionError) { TrustmarkEvalRequireRegression.call(-1) }
+
+    eval("load #{loaded_path.inspect}")
+    assert_equal 3, TrustmarkEvalLoadRegression.call(3)
+    assert_raises(Trustmark::PreconditionError) { TrustmarkEvalLoadRegression.call(-1) }
+  ensure
+    Object.send(:remove_const, :TrustmarkEvalRequireRegression) if Object.const_defined?(:TrustmarkEvalRequireRegression)
+    Object.send(:remove_const, :TrustmarkEvalLoadRegression) if Object.const_defined?(:TrustmarkEvalLoadRegression)
+    FileUtils.remove_entry(dir) if dir && File.directory?(dir)
+  end
+
   def test_named_eval_string_rejects_nested_raw_eval_singleton_definition
     assert_raises(Trustmark::DeclarationError) do
       Class.new do
