@@ -1177,10 +1177,16 @@ module Trustmark
 
     def eval_helper_method_declares?(location, target, frames, eval_index, matched_sequences)
       name = location.base_label
-      return false unless name && location.label == name
-      return false if name.start_with?("block ")
-      return false unless name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
+      if name && location.label == name && !name.start_with?("block ") &&
+          name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
+        return true if eval_named_helper_declares?(location, name, target, frames, eval_index, matched_sequences)
+      end
+      eval_block_helper_declares?(location, target, frames, eval_index, matched_sequences)
+    rescue StandardError
+      false
+    end
 
+    def eval_named_helper_declares?(location, name, target, frames, eval_index, matched_sequences)
       ObjectSpace.each_object(Module) do |mod|
         next if mod.singleton_class?
         next unless helper_method_defined_on?(mod, name)
@@ -1192,28 +1198,97 @@ module Trustmark
         end
         source = unbound.source_location
         next unless source && source[0] == location.path
-        next unless eval_active_caller_calls_method?(location, frames, eval_index, name.to_sym, matched_sequences)
 
-        sequence = begin
-          RubyVM::InstructionSequence.of(unbound)
-        rescue StandardError
-          nil
-        end
+        names = helper_call_names(mod, unbound, name, location.path)
+        next unless eval_active_caller_calls_method?(location, frames, eval_index, names, matched_sequences)
+
+        sequence = instruction_sequence_of(unbound)
         return true if sequence && eval_chunk_path(sequence, target)
+      end
+      false
+    end
+
+    # define_method and define_singleton_method helpers execute as block iseqs
+    # whose caller label does not include the helper's method name. Match the
+    # executing frame back to an own method on a module whose iseq has the same
+    # label, path and line span, then require an active call to that method.
+    def eval_block_helper_declares?(location, target, frames, eval_index, matched_sequences)
+      block_label = location.label.start_with?("block ")
+      return false unless block_label || location.label != location.base_label
+
+      ObjectSpace.each_object(Module) do |mod|
+        next if mod.singleton_class?
+
+        module_own_method_names(mod).each do |method_name|
+          unbound = begin
+            mod.instance_method(method_name)
+          rescue NameError
+            next
+          end
+          source = unbound.source_location
+          next unless source && source[0] == location.path
+
+          sequence = instruction_sequence_of(unbound)
+          next unless sequence && sequence.label == location.label && sequence.path == location.path
+          code_location = sequence.to_a.dig(4, :code_location)
+          next unless code_location && location.lineno.between?(code_location[0], code_location[2])
+
+          names = helper_call_names(mod, unbound, method_name, location.path)
+          next unless eval_active_caller_calls_method?(location, frames, eval_index, names, matched_sequences)
+          return true if eval_chunk_path(sequence, target)
+        end
       end
       false
     rescue StandardError
       false
     end
 
+    def instruction_sequence_of(method)
+      RubyVM::InstructionSequence.of(method)
+    rescue StandardError
+      nil
+    end
+
+    def module_own_method_names(mod)
+      (mod.instance_methods(false) + mod.private_instance_methods(false) +
+        mod.protected_instance_methods(false)).uniq
+    rescue StandardError
+      []
+    end
+
+    def helper_call_names(mod, unbound, name, path)
+      names = [name.to_sym]
+      names << unbound.name if unbound.respond_to?(:name) && unbound.name
+      if unbound.respond_to?(:original_name) && unbound.original_name
+        names << unbound.original_name
+      end
+      module_own_method_names(mod).each do |candidate|
+        next if names.include?(candidate)
+
+        other = begin
+          mod.instance_method(candidate)
+        rescue NameError
+          next
+        end
+        next unless other == unbound
+
+        source = other.source_location
+        names << candidate if source && source[0] == path
+      end
+      names.uniq
+    rescue StandardError
+      names || []
+    end
+
     # A helper is only accepted when the caller frame before the eval call
     # invokes it, or an active method frame between the helper and the eval
     # call does. A method defined by the eval string itself has neither.
-    def eval_active_caller_calls_method?(location, frames, eval_index, symbol, matched_sequences)
+    def eval_active_caller_calls_method?(location, frames, eval_index, symbols, matched_sequences)
+      symbols = Array(symbols).uniq
       caller_frame = frames[eval_index - 1]
       if caller_frame
         return true if matched_sequences.any? do |sequence|
-          iseq_calls_method?(sequence, symbol, caller_frame.lineno)
+          symbols.any? { |symbol| iseq_calls_method?(sequence, symbol, caller_frame.lineno) }
         end
       end
 
@@ -1225,7 +1300,7 @@ module Trustmark
         next false if name.start_with?("block ")
         next false unless name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
 
-        eval_frame_method_calls?(frame, name, symbol)
+        symbols.any? { |symbol| eval_frame_method_calls?(frame, name, symbol) }
       end
     rescue StandardError
       false
@@ -1244,11 +1319,7 @@ module Trustmark
         source = unbound.source_location
         next unless source && source[0] == frame.path
 
-        sequence = begin
-          RubyVM::InstructionSequence.of(unbound)
-        rescue StandardError
-          nil
-        end
+        sequence = instruction_sequence_of(unbound)
         next unless sequence
 
         code_location = sequence.to_a.dig(4, :code_location)
@@ -1263,9 +1334,13 @@ module Trustmark
     def iseq_calls_method?(sequence, symbol, line = nil)
       current_line = nil
       recent = []
+      pending_method = nil
       found = sequence.to_a[13].any? do |instruction|
         if instruction.is_a?(Integer)
-          current_line = instruction
+          if current_line != instruction
+            pending_method = nil
+            current_line = instruction
+          end
           recent.clear
           next false
         end
@@ -1274,6 +1349,7 @@ module Trustmark
 
         opcode = instruction[0]
         if %i[putobject putstring].include?(opcode)
+          pending_method = nil
           value = instruction[1]
           if value.is_a?(Symbol) || value.is_a?(String)
             recent << value
@@ -1294,13 +1370,27 @@ module Trustmark
         if %i[send public_send __send__].include?(mid)
           sent = recent.first
           recent.clear
+          pending_method = nil
           break true if sent && sent.to_s == symbol.to_s
+        elsif %i[method public_method].include?(mid)
+          pending_method = recent.first
+          recent.clear
+        elsif mid == :call
+          recent.clear
+          break true if pending_method && pending_method.to_s == symbol.to_s
+          pending_method = nil
         else
           recent.clear
+          pending_method = nil
         end
         false
       end
-      found || sequence.each_child.any? { |child| iseq_calls_method?(child, symbol, line) }
+      return true if found
+
+      sequence.each_child do |child|
+        return true if iseq_calls_method?(child, symbol, line)
+      end
+      false
     rescue StandardError
       false
     end

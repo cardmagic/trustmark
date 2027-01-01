@@ -1064,6 +1064,23 @@ class ShapesTest < Minitest::Test
         def self.inc(x) = x
       end
 
+      define_method(:define_inc_dm) do
+        def self.inc(x) = x
+      end
+
+      def original_inc_alias
+        def self.inc(x) = x
+      end
+      alias inc_alias original_inc_alias
+
+      def inc_via_method_call
+        def self.inc(x) = x
+      end
+
+      def inc_via_nested
+        def self.inc(x) = x
+      end
+
       def eval_via_public_send(klass, eval_method, source)
         klass.public_send(eval_method, source, __FILE__, __LINE__)
       end
@@ -1092,6 +1109,67 @@ class ShapesTest < Minitest::Test
         extend Trustmark
         contract { requires { |x| x > 0 } }
         module_eval(&proc { define_inc })
+      end
+      dm_helper_proc = proc do
+        contract { requires { |x| x > 0 } }
+        define_inc_dm
+      end
+      dm_helper_proc_klass = Class.new do
+        extend Trustmark
+        class_eval(&dm_helper_proc)
+      end
+      dm_helper_module_proc = proc do
+        contract { requires { |x| x > 0 } }
+        define_inc_dm
+      end
+      dm_helper_module_klass = Module.new do
+        extend Trustmark
+        module_eval(&dm_helper_module_proc)
+      end
+      alias_inline_klass = Class.new do
+        extend Trustmark
+        class_eval do
+          contract { requires { |x| x > 0 } }
+          inc_alias
+        end
+      end
+      alias_proc = proc do
+        contract { requires { |x| x > 0 } }
+        inc_alias
+      end
+      alias_proc_module_klass = Module.new do
+        extend Trustmark
+        module_eval(&alias_proc)
+      end
+      method_call_helper_proc = proc do
+        contract { requires { |x| x > 0 } }
+        method(:inc_via_method_call).call
+      end
+      method_call_helper_klass = Class.new do
+        extend Trustmark
+        class_eval(&method_call_helper_proc)
+      end
+      method_call_helper_module_proc = proc do
+        contract { requires { |x| x > 0 } }
+        method(:inc_via_method_call).call
+      end
+      method_call_helper_module_klass = Module.new do
+        extend Trustmark
+        module_eval(&method_call_helper_module_proc)
+      end
+      nested_inline_klass = Class.new do
+        extend Trustmark
+        class_eval do
+          contract { requires { |x| x > 0 } }
+          [1].each { inc_via_nested }
+        end
+      end
+      nested_inline_module_klass = Module.new do
+        extend Trustmark
+        module_eval do
+          contract { requires { |x| x > 0 } }
+          [1].each { inc_via_nested }
+        end
       end
       wrapped_block_klass = Class.new do
         extend Trustmark
@@ -1257,7 +1335,7 @@ class ShapesTest < Minitest::Test
         end
       end
 
-      [block_klass, module_klass, helper_block_klass, helper_proc_klass, helper_module_proc_klass, wrapped_block_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass, multiline_block_klass, multiline_proc_klass, multiline_eval_proc_klass, pending_eval_proc, rescue_then_pending_eval_proc, thread_klass, fiber_klass].each do |klass|
+      [block_klass, module_klass, helper_block_klass, helper_proc_klass, helper_module_proc_klass, dm_helper_proc_klass, dm_helper_module_klass, alias_inline_klass, alias_proc_module_klass, method_call_helper_klass, method_call_helper_module_klass, nested_inline_klass, nested_inline_module_klass, wrapped_block_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass, multiline_block_klass, multiline_proc_klass, multiline_eval_proc_klass, pending_eval_proc, rescue_then_pending_eval_proc, thread_klass, fiber_klass].each do |klass|
         raise "wrong return" unless klass.inc(2) == 2
         begin
           klass.inc(-1)
