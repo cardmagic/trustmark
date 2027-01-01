@@ -43,7 +43,6 @@ module Trustmark
         pending = owner.instance_variable_get(:@trustmark_pending)
         definition = pending || contracts[name]
         owner.instance_variable_set(:@trustmark_pending, nil) if pending
-        MethodShape.stop_eval_chunk_tracking(owner) if pending
         if definition
           remember_user_method(owner, name)
           install(owner, name, definition)
@@ -54,7 +53,6 @@ module Trustmark
       pending = owner.instance_variable_get(:@trustmark_pending)
       definition = pending || contracts[name]
       owner.instance_variable_set(:@trustmark_pending, nil) if pending
-      MethodShape.stop_eval_chunk_tracking(owner) if pending
       if definition
         remember_user_method(owner, name)
         install(owner, name, definition)
@@ -234,11 +232,6 @@ module Trustmark
           singleton.instance_variable_set(:@trustmark_pending, nil)
         elsif owner.instance_variable_get(:@trustmark_pending)
           owner.instance_variable_set(:@trustmark_pending, nil)
-        end
-      ensure
-        if pending
-          MethodShape.stop_eval_chunk_tracking(owner)
-          MethodShape.stop_eval_chunk_tracking(singleton)
         end
       end
       attach(singleton)

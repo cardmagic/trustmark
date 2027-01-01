@@ -22,12 +22,18 @@
   `class_eval` or `module_eval` string that does not name a file or whose
   source cannot be resolved now raises `Trustmark::DeclarationError` at load.
 - On Ruby 3.3, a block-form `class_eval` or `module_eval` declaration whose
-  block is defined in a file-less script or compiled while a contract is
-  pending keeps its contract, including an `eval`-created block passed after
-  the contract. Detection uses a `TracePoint` scoped to the pending contract
-  and current thread. Tracking stops when the contract resolves, the
-  surrounding block returns (including during exception unwind), or an
-  eval-string exception unwinds through an eval call.
+  block is defined in a file-less script, including a single- or multi-line
+  `eval`-created block that names the caller's file and line and is passed
+  after the contract, keeps its contract. Detection compares the eval-call
+  frame's label with frames beyond the eval call (including past dispatch
+  wrappers such as `public_send`), uses source-line ranges, and, when needed,
+  checks whether a live `Proc` at that position contains the declared method
+  or delegates through an active helper defining it; it does not enable any
+  `TracePoint`. A singleton declaration in a file-less `class_eval` or
+  `module_eval` string whose source is not a block argument, including a
+  string sent through `send`/`public_send` or a helper and a string that
+  carries both its own pending contract and the declaration, raises
+  `Trustmark::DeclarationError` at load.
 
 ## 0.4.0 (2026-12-31)
 
