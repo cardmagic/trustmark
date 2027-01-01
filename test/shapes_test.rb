@@ -661,6 +661,21 @@ class ShapesTest < Minitest::Test
     end
   end
 
+  def test_named_eval_string_rejects_nested_raw_eval_singleton_definition
+    assert_raises(Trustmark::DeclarationError) do
+      Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          if false
+            def self.call(x) = x + 100
+          end
+          eval("def self.call(x) = x", binding, __FILE__, __LINE__)
+        RUBY
+      end
+    end
+  end
+
   def test_named_eval_string_inside_class_eval_block_loads_and_enforces
     klass = Class.new do
       extend Trustmark

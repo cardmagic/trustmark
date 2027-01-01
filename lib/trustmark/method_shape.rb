@@ -281,11 +281,17 @@ module Trustmark
       if active_eval_call && !raw_frames.equal?(frames)
         wrapper_index = raw_frames.index { |location| wrapper_eval_frame?(location) }
         if wrapper_index
-          # Frames above the first wrapper belong to the active eval call's
-          # own compiled chunk. Its label differs across Ruby versions, so
-          # ignore everything above the wrapper instead of matching labels.
-          frames = raw_frames[(wrapper_index + 1)..] || []
-          frames = frames.reject { |location| wrapper_eval_frame?(location) }
+          # Frames above the first wrapper are the active call's own compiled
+          # frames, except nested raw eval chunks executed inside its source.
+          # The own frames' labels differ across Ruby versions, so ignore only
+          # those matching the active call kind instead of all frames above.
+          kind = active_eval_call[:kind].to_s
+          top = raw_frames[0...wrapper_index].reject do |location|
+            wrapper_eval_frame?(location) || location.base_label == kind
+          end
+          bottom = raw_frames[(wrapper_index + 1)..] || []
+          bottom = bottom.reject { |location| wrapper_eval_frame?(location) }
+          frames = top + bottom
         end
       end
 
