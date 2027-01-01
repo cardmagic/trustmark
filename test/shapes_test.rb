@@ -1292,20 +1292,30 @@ class ShapesTest < Minitest::Test
       'klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval { def self.inc(x) = x }; end',
       'proc_block = proc { def self.inc(x) = x }',
       'proc_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&proc_block); end',
-      'def define_inc_helper; def self.inc_helper(x) = x; end; def wrapper_helper; define_inc_helper; end',
+      'def define_inc_helper; def self.inc_helper(x) = x; end',
+      'Object.send(:public, :define_inc_helper)',
+      'def wrapper_helper; define_inc_helper; end',
       'helper_proc = proc { define_inc_helper }',
       'helper_proc_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&helper_proc); end',
+      'send_helper_proc = proc { send(:define_inc_helper) }',
+      'send_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&send_helper_proc); end',
+      'public_send_helper_proc = proc { public_send(:define_inc_helper) }',
+      'public_send_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&public_send_helper_proc); end',
       'wrapped_helper_proc = proc { wrapper_helper }',
       'wrapped_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&wrapped_helper_proc); end',
       'singleton_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; singleton_class.class_eval { def call(x) = x }; end',
       'raise "wrong return" unless klass.inc(2) == 2',
       'raise "wrong proc return" unless proc_klass.inc(2) == 2',
       'raise "wrong helper proc return" unless helper_proc_klass.inc_helper(2) == 2',
+      'raise "wrong send helper return" unless send_helper_klass.inc_helper(2) == 2',
+      'raise "wrong public send helper return" unless public_send_helper_klass.inc_helper(2) == 2',
       'raise "wrong wrapped helper return" unless wrapped_helper_klass.inc_helper(2) == 2',
       'raise "wrong singleton return" unless singleton_klass.call(2) == 2',
       'begin; klass.inc(-1); raise "missing precondition"; rescue Trustmark::PreconditionError; end',
       'begin; proc_klass.inc(-1); raise "missing proc precondition"; rescue Trustmark::PreconditionError; end',
       'begin; helper_proc_klass.inc_helper(-1); raise "missing helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; send_helper_klass.inc_helper(-1); raise "missing send helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; public_send_helper_klass.inc_helper(-1); raise "missing public send helper precondition"; rescue Trustmark::PreconditionError; end',
       'begin; wrapped_helper_klass.inc_helper(-1); raise "missing wrapped helper precondition"; rescue Trustmark::PreconditionError; end',
       'begin; singleton_klass.call(-1); raise "missing singleton precondition"; rescue Trustmark::PreconditionError; end',
       'puts "OK"'
@@ -1418,6 +1428,61 @@ class ShapesTest < Minitest::Test
         assert_includes output, "OK"
       end
     end
+  end
+
+  def test_file_less_eval_strings_with_helpers_declaring_nested_singletons_raise
+    lib = File.expand_path("../lib", __dir__)
+    %w[trustmark trustmark-runtime].each do |library|
+      enable = library == "trustmark-runtime" ? "Trustmark.enable!\n" : ""
+      %w[class_eval module_eval].each do |eval_method|
+        script = <<~RUBY
+          require "#{library}"
+          #{enable}body = proc do
+            extend Trustmark
+            #{eval_method}("def self.h; [1].each { def self.call(x) = x }; end; contract { requires { |x| x > 0 } }; [1].each { h }", __FILE__, __LINE__)
+            h
+          end
+          begin
+            Class.new(&body)
+          rescue Trustmark::DeclarationError
+            puts "OK static"
+          else
+            abort "loaded static"
+          end
+          body = proc do
+            extend Trustmark
+            #{eval_method}("def self.h; [1].each { def self.call(x) = x }; end; contract { requires { |x| x > 0 } }; [1].each { h }", __FILE__, __LINE__ - 1)
+          end
+          begin
+            Class.new(&body)
+          rescue Trustmark::DeclarationError
+            puts "OK offset"
+          else
+            abort "loaded offset"
+          end
+        RUBY
+        output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
+        assert status.success?, output
+        assert_includes output, "OK static"
+        assert_includes output, "OK offset"
+      end
+    end
+  end
+
+  def test_one_line_file_less_eval_string_helper_declaring_nested_singleton_raises
+    lib = File.expand_path("../lib", __dir__)
+    script = [
+      'require "trustmark-runtime"',
+      "Trustmark.enable!",
+      'reject = lambda do |label, &block| begin; block.call; warn "#{label}: loaded"; exit 1; rescue Trustmark::DeclarationError; end end',
+      'reject.call("class_eval helper") do body = proc do extend Trustmark; class_eval("def self.h; [1].each { def self.call(x) = x }; end; contract { requires { |x| x > 0 } }; [1].each { h }", __FILE__, __LINE__); h; end; Class.new(&body); end',
+      'reject.call("module_eval helper") do body = proc do extend Trustmark; module_eval("def self.h; [1].each { def self.call(x) = x }; end; contract { requires { |x| x > 0 } }; [1].each { h }", __FILE__, __LINE__); h; end; Class.new(&body); end',
+      'puts "OK"'
+    ].join("; ")
+    refute_includes script, "\n"
+    output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", script)
+    assert status.success?, output
+    assert_includes output, "OK"
   end
 
   def test_named_eval_string_with_singleton_decoys_and_plain_singleton_def_raises_declaration_error
