@@ -260,6 +260,74 @@ class ShapesTest < Minitest::Test
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
   end
 
+  def test_eval_strings_keep_caller_locals_and_lexical_constants_when_checks_are_enabled
+    dir = Dir.mktmpdir("trustmark")
+    path = File.join(dir, "trustmark_eval_scope.rb")
+    File.write(path, <<~'RUBY')
+      require ENV.fetch("TRUSTMARK_ENTRY")
+      Trustmark.enable! if ENV["TRUSTMARK_ENTRY"] == "trustmark-runtime"
+
+      module EvalScopeOuter
+        LIMIT = 5
+        MethodShape = :outer_shadow
+
+        class Foo
+          extend Trustmark
+
+          def self.local_max
+            limit = 7
+            class_eval("define_method(:max) { limit }", __FILE__, __LINE__)
+          end
+
+          def self.local_min
+            limit = 3
+            module_eval("define_method(:min) { limit }", __FILE__, __LINE__)
+          end
+
+          def self.outer_limit_class = class_eval("LIMIT", __FILE__, __LINE__)
+          def self.outer_limit_module = module_eval("LIMIT", __FILE__, __LINE__)
+          def self.shadowed_constant_class = class_eval("MethodShape", __FILE__, __LINE__)
+          def self.shadowed_constant_module = module_eval("MethodShape", __FILE__, __LINE__)
+
+          contract { requires { |x| x > 0 } }
+          class_eval("def self.bonus(x) = x + LIMIT", __FILE__, __LINE__ + 1)
+        end
+      end
+
+      def check(label, expected, actual)
+        return if expected == actual
+
+        raise "#{label}: expected #{expected.inspect}, got #{actual.inspect}"
+      end
+
+      foo = EvalScopeOuter::Foo
+      foo.local_max
+      check("class_eval caller local", 7, foo.new.max)
+      foo.local_min
+      check("module_eval caller local", 3, foo.new.min)
+      check("class_eval lexical constant", 5, foo.outer_limit_class)
+      check("module_eval lexical constant", 5, foo.outer_limit_module)
+      check("class_eval shadowed constant", :outer_shadow, foo.shadowed_constant_class)
+      check("module_eval shadowed constant", :outer_shadow, foo.shadowed_constant_module)
+      check("named eval lexical constant", 7, foo.bonus(2))
+      begin
+        foo.bonus(-1)
+        raise "expected precondition failure"
+      rescue Trustmark::PreconditionError
+      end
+    RUBY
+
+    %w[trustmark trustmark-runtime].each do |entry|
+      output, status = Open3.capture2e(
+        { "TRUSTMARK_ENTRY" => entry },
+        RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path
+      )
+      assert status.success?, "#{entry}: #{output}"
+    end
+  ensure
+    FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
   def test_pending_contract_rejects_singleton_methods_from_file_less_eval_strings
     path = File.join(Dir.mktmpdir("trustmark"), "trustmark_file_less_eval_singletons.rb")
     File.write(path, file_less_eval_singleton_source("trustmark"))

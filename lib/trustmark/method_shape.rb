@@ -100,13 +100,11 @@ module Trustmark
 
         # A top-level script run without a source file (for example ruby -e)
         # can still declare singleton methods inside a class_eval block.
-        # CheckedDSL records class_eval source-string calls, so an eval chunk
-        # cannot use this fallback.
         path, line = method.source_location
-        if active_call && !active_call[:string] && path && line && eval_frame.path == path && !File.file?(path) &&
+        if path && line && eval_frame.path == path && !File.file?(path) &&
             !path.start_with?("(eval") &&
-            !eval_chunk_context_outside?(frames, eval_frame, raw_frames) &&
-            !eval_string_active?
+            !eval_chunk_context_outside?(frames, eval_frame) &&
+            !eval_compiled_in_chunk?(method, frames)
           return true
         end
         return false
@@ -1032,6 +1030,34 @@ module Trustmark
       !declarations.empty? && candidates.length == declarations.length
     rescue SyntaxError, ArgumentError, EncodingError, SystemStackError
       false
+    end
+
+    # Methods defined inside an eval string run in an :eval iseq frame; block
+    # definitions run in :block frames. Ruby 3.3 cannot turn caller locations
+    # into iseqs, so there we accept only a block method whose AST node matches
+    # its compiled code location.
+    def eval_compiled_in_chunk?(method, frames)
+      if defined?(RubyVM::InstructionSequence)
+        sequences = frames.filter_map do |location|
+          RubyVM::InstructionSequence.of(location)
+        rescue StandardError
+          nil
+        end
+        unless sequences.empty?
+          return sequences.any? { |sequence| sequence.to_a[9] == :eval }
+        end
+      end
+      return true unless defined?(RubyVM::AbstractSyntaxTree) && defined?(RubyVM::InstructionSequence)
+
+      sequence = RubyVM::InstructionSequence.of(method)
+      code_location = sequence&.to_a&.dig(4, :code_location)
+      return true unless code_location
+
+      tree = RubyVM::AbstractSyntaxTree.of(method)
+      !(tree.type == :SCOPE &&
+        [tree.first_lineno, tree.first_column, tree.last_lineno, tree.last_column] == code_location)
+    rescue StandardError
+      true
     end
 
     def eval_compiled_method?(method)
