@@ -92,6 +92,11 @@ names a file. A pending contract followed by `define_singleton_method`, or
 by any other singleton method that was not declared with `def self.x` or
 inside `class << self`, raises `Trustmark::DeclarationError` at load. Contracts preserve normal return
 values and pass the caller's block through unchanged.
+A pending contract followed by a singleton method on an individual object
+raises `Trustmark::DeclarationError`. Contracts apply only to classes and
+modules. Extending an individual object with Trustmark remains supported;
+singleton methods defined on such an object without a pending contract stay
+plain Ruby.
 This named-eval support is limited to source Trustmark can resolve at the call
 site: a named literal, escaped literal, interpolated string or heredoc whose
 `def self.x` or `class << self` declaration is written literally, concatenated

@@ -213,6 +213,15 @@ module Trustmark
         return
       end
 
+      unless ::Module === owner
+        pending = owner.instance_variable_get(:@trustmark_pending) || singleton.instance_variable_get(:@trustmark_pending)
+        contracts = owner.instance_variable_get(:@trustmark_contracts) || {}
+        singleton_contracts = singleton.instance_variable_get(:@trustmark_contracts) || {}
+        return unless pending || contracts[name] || singleton_contracts[name]
+
+        raise DeclarationError, unsupported_individual_object_message(owner)
+      end
+
       if module_function_entry?(owner, name)
         wrap_module_function(owner, name)
         return
@@ -1104,6 +1113,20 @@ module Trustmark
       owner.instance_variable_set(:@trustmark_module_functions, recorded)
     end
 
+    def unsupported_individual_object_message(owner)
+      "Trustmark does not support contracts on individual objects (#{receiver_description(owner)}); Trustmark contracts support classes and modules"
+    end
+
+    def receiver_description(owner)
+      klass = ::Kernel.instance_method(:class).bind_call(owner)
+      name = ::Module.instance_method(:name).bind_call(klass)
+      return name if name && !name.empty?
+
+      "an instance of an anonymous class"
+    rescue StandardError
+      "an individual object"
+    end
+
     def module_function_signature(owner, name)
       return unless owner.is_a?(Module) && owner.singleton_class?
 
@@ -1121,6 +1144,7 @@ module Trustmark
     end
 
     def module_function_copy?(owner, name)
+      return false unless ::Module === owner
       return false unless PRIVATE_DEFINED.bind_call(owner, name, false)
       return false unless PUBLIC_DEFINED.bind_call(owner.singleton_class, name)
 
@@ -1146,7 +1170,7 @@ module Trustmark
       :build_wrapper_proc, :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
       :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?,
-      :module_function_entry?, :remember_module_function, :module_function_signature,
+      :module_function_entry?, :remember_module_function, :module_function_signature, :unsupported_individual_object_message, :receiver_description,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
       :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper,
       :register_invariant_owner, :own_invariants?, :ancestor_invariant_owners, :cached_invariants_valid?,

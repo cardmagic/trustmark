@@ -203,6 +203,12 @@ literal `Integer`/`Boolean` defaults, keyword parameters, and class methods
 (`Owner.method`); rest, keyword-rest, post-required, block, and non-literal
 defaults remain runtime-only.
 
+Contracts apply only to classes and modules. Extending an individual object
+with Trustmark remains supported; singleton methods defined on such an object
+without a pending contract stay plain Ruby, while a pending contract followed
+by a singleton method on an individual object raises
+`Trustmark::DeclarationError`.
+
 For an ordinary Ruby method, omit `inputs`, `returns`, and `pure` as appropriate:
 
 ```ruby
