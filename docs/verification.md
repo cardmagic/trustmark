@@ -107,6 +107,15 @@ contract is also rejected when
 followed by a singleton declaration in a `class_eval` or `module_eval` string
 that does not name a file or whose source Trustmark cannot resolve; that raises
 `Trustmark::DeclarationError` at load.
+On Ruby 3.3 only, for code loaded with `-e` or from stdin, a block-form
+`class_eval` or `module_eval` that declares its contracted method through an
+indirect helper call may raise `Trustmark::DeclarationError` at load, even
+though the same code loads from a real file or on Ruby 3.4 or later. Supported
+forms include a direct `def self.x` in the block, a plain helper call,
+`send`/`public_send` helper dispatch, a helper that calls another helper, a
+helper defined with `define_method`, an aliased helper, `method(:name).call`,
+and a helper called from a nested block. Load the code from a real file or use
+Ruby 3.4 or later as a workaround.
 Postconditions get the original argument references, not immutable snapshots
 of mutable state. No purity enforcement at runtime, no inherited-contract
 subtyping, no automatic instrumentation of subclass overrides, no runtime

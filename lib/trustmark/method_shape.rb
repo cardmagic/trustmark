@@ -970,6 +970,7 @@ module Trustmark
     def eval_content_declares_singleton?(content, name)
       return false unless content.is_a?(String)
 
+      require "ripper"
       sexp = Ripper.sexp(content)
       return false unless sexp
 
@@ -990,8 +991,8 @@ module Trustmark
     # or an eval-created block passed later is accepted when a live Proc with
     # the immediate caller frame's position contains the declared method's
     # iseq, or when the block delegates the definition to an active helper
-    # whose current source line matches the declared method. Anything else
-    # stays fail-closed. No TracePoint instrumentation is needed.
+    # method whose iseq contains the declared method. Anything else stays
+    # fail-closed. No TracePoint instrumentation is needed.
     def eval_compiled_in_chunk?(method, frames)
       if defined?(RubyVM::InstructionSequence)
         sequences = frames.filter_map do |location|
@@ -1011,7 +1012,9 @@ module Trustmark
         nil
       end
       code_location = sequence&.to_a&.dig(4, :code_location)
-      return false if eval_live_proc_declares?(method, frames)
+      live = eval_live_proc_declares?(method, frames)
+      return false if live == true
+      return true if live == :eval_string_source
       return eval_block_frame_shape?(frames) unless code_location
 
       tree = begin
@@ -1022,7 +1025,7 @@ module Trustmark
       if tree && tree.type == :SCOPE &&
           [tree.first_lineno, tree.first_column, tree.last_lineno, tree.last_column] == code_location
         return false unless eval_block_frame_shape?(frames)
-        return !eval_live_proc_declares?(method, frames)
+        return eval_live_proc_declares?(method, frames) != true
       end
 
       eval_block_frame_shape?(frames)
@@ -1045,6 +1048,7 @@ module Trustmark
       return false unless target
 
       matched_frame = false
+      matched_sequences = []
       ObjectSpace.each_object(Proc) do |proc|
         begin
           sequence = RubyVM::InstructionSequence.of(proc)
@@ -1054,17 +1058,102 @@ module Trustmark
           next unless code_location && frame.lineno.between?(code_location[0], code_location[2])
 
           matched_frame = true
+          matched_sequences << sequence
           return true if eval_chunk_path(sequence, target)
         rescue StandardError
           next
         end
       end
-      matched_frame && eval_active_helper_defines?(method, frames, index)
+      return false unless matched_frame
+      return true if eval_active_helper_defines?(method, frames, index, matched_sequences)
+      return :eval_string_source if eval_string_literal_declares?(matched_sequences, method)
+
+      false
     rescue StandardError
       false
     end
 
-    def eval_active_helper_defines?(method, frames, eval_index)
+    def eval_string_literal_declares?(sequences, method)
+      name = method.name.to_s
+      sequences.any? do |sequence|
+        iseq_eval_string_literals(sequence).any? { |source| eval_literal_declares_singleton?(source, name) }
+      end
+    rescue StandardError
+      false
+    end
+
+    def iseq_eval_string_literals(sequence)
+      strings = []
+      recent = []
+      sequence.to_a[13].each do |instruction|
+        if instruction.is_a?(Integer)
+          recent.clear
+          next
+        end
+        next unless instruction.is_a?(Array)
+
+        opcode = instruction[0]
+        if %i[putstring putobject].include?(opcode)
+          value = instruction[1]
+          recent << value if value.is_a?(String) || value.is_a?(Symbol)
+          recent.shift if recent.length > 12
+          next
+        end
+        if opcode.is_a?(Symbol) && opcode.to_s.include?("send")
+          if opcode == :opt_send_without_block
+            callinfo = instruction[1]
+            if callinfo.is_a?(Hash)
+              mid = callinfo[:mid]
+              if %i[class_eval module_eval instance_eval eval].include?(mid)
+                strings.concat(recent.grep(String))
+              elsif %i[send public_send __send__].include?(mid) &&
+                  recent.any? { |value| %i[class_eval module_eval instance_eval eval].include?(value.to_sym) }
+                strings.concat(recent.grep(String))
+              end
+            end
+          end
+          recent.clear
+        elsif opcode == :pop || (opcode.is_a?(Symbol) && opcode.to_s.start_with?("set"))
+          recent.clear
+        end
+      end
+      sequence.each_child { |child| strings.concat(iseq_eval_string_literals(child)) }
+      strings
+    rescue StandardError
+      []
+    end
+
+    def eval_literal_declares_singleton?(content, name)
+      return false unless content.is_a?(String)
+
+      require "ripper"
+      sexp = Ripper.sexp(content)
+      return false unless sexp
+
+      sexp_declares_self_singleton?(sexp, name, false)
+    rescue SyntaxError, ArgumentError, EncodingError, SystemStackError
+      false
+    end
+
+    def sexp_declares_self_singleton?(node, name, singleton)
+      return false unless node.is_a?(Array)
+      return false if %i[class module].include?(node[0])
+
+      if node[0] == :sclass
+        return false if singleton
+
+        inner = ripper_self_ref?(node[1])
+        return true if sexp_declares_self_singleton?(node[2], name, inner)
+      elsif node[0] == :defs
+        return true if !singleton && node[3].is_a?(Array) && node[3][1] == name &&
+          ripper_self_ref?(node[1])
+      elsif node[0] == :def
+        return true if singleton && node[1].is_a?(Array) && node[1][1] == name
+      end
+      node.any? { |child| sexp_declares_self_singleton?(child, name, singleton) }
+    end
+
+    def eval_active_helper_defines?(method, frames, eval_index, matched_sequences)
       path, line = method.source_location
       return false unless path && line
 
@@ -1073,11 +1162,244 @@ module Trustmark
       rescue StandardError
         nil
       end
-      code_location = target&.to_a&.dig(4, :code_location)
+      return false unless target
+
+      code_location = target.to_a.dig(4, :code_location)
       first, last = code_location ? [code_location[0], code_location[2]] : [line, line]
       frames[0...(eval_index - 1)].any? do |location|
-        location.path == path && location.lineno.between?(first, last)
+        next false unless location.path == path && location.lineno.between?(first, last)
+
+        eval_helper_method_declares?(location, target, frames, eval_index, matched_sequences)
       end
+    rescue StandardError
+      false
+    end
+
+    def eval_helper_method_declares?(location, target, frames, eval_index, matched_sequences)
+      name = location.base_label
+      if name && location.label == name && !name.start_with?("block ") &&
+          name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
+        return true if eval_named_helper_declares?(location, name, target, frames, eval_index, matched_sequences)
+      end
+      eval_block_helper_declares?(location, target, frames, eval_index, matched_sequences)
+    rescue StandardError
+      false
+    end
+
+    def eval_named_helper_declares?(location, name, target, frames, eval_index, matched_sequences)
+      ObjectSpace.each_object(Module) do |mod|
+        next if mod.singleton_class?
+        next unless helper_method_defined_on?(mod, name)
+
+        unbound = begin
+          mod.instance_method(name)
+        rescue NameError
+          next
+        end
+        source = unbound.source_location
+        next unless source && source[0] == location.path
+
+        names = helper_call_names(mod, unbound, name, location.path)
+        next unless eval_active_caller_calls_method?(location, frames, eval_index, names, matched_sequences)
+
+        sequence = instruction_sequence_of(unbound)
+        return true if sequence && eval_chunk_path(sequence, target)
+      end
+      false
+    end
+
+    # define_method and define_singleton_method helpers execute as block iseqs
+    # whose caller label does not include the helper's method name. Match the
+    # executing frame back to an own method on a module whose iseq has the same
+    # label, path and line span, then require an active call to that method.
+    def eval_block_helper_declares?(location, target, frames, eval_index, matched_sequences)
+      block_label = location.label.start_with?("block ")
+      return false unless block_label || location.label != location.base_label
+
+      ObjectSpace.each_object(Module) do |mod|
+        next if mod.singleton_class?
+
+        module_own_method_names(mod).each do |method_name|
+          unbound = begin
+            mod.instance_method(method_name)
+          rescue NameError
+            next
+          end
+          source = unbound.source_location
+          next unless source && source[0] == location.path
+
+          sequence = instruction_sequence_of(unbound)
+          next unless sequence && sequence.label == location.label && sequence.path == location.path
+          code_location = sequence.to_a.dig(4, :code_location)
+          next unless code_location && location.lineno.between?(code_location[0], code_location[2])
+
+          names = helper_call_names(mod, unbound, method_name, location.path)
+          next unless eval_active_caller_calls_method?(location, frames, eval_index, names, matched_sequences)
+          return true if eval_chunk_path(sequence, target)
+        end
+      end
+      false
+    rescue StandardError
+      false
+    end
+
+    def instruction_sequence_of(method)
+      RubyVM::InstructionSequence.of(method)
+    rescue StandardError
+      nil
+    end
+
+    def module_own_method_names(mod)
+      (mod.instance_methods(false) + mod.private_instance_methods(false) +
+        mod.protected_instance_methods(false)).uniq
+    rescue StandardError
+      []
+    end
+
+    def helper_call_names(mod, unbound, name, path)
+      names = [name.to_sym]
+      names << unbound.name if unbound.respond_to?(:name) && unbound.name
+      if unbound.respond_to?(:original_name) && unbound.original_name
+        names << unbound.original_name
+      end
+      module_own_method_names(mod).each do |candidate|
+        next if names.include?(candidate)
+
+        other = begin
+          mod.instance_method(candidate)
+        rescue NameError
+          next
+        end
+        next unless other == unbound
+
+        source = other.source_location
+        names << candidate if source && source[0] == path
+      end
+      names.uniq
+    rescue StandardError
+      names || []
+    end
+
+    # A helper is only accepted when the caller frame before the eval call
+    # invokes it, or an active method frame between the helper and the eval
+    # call does. A method defined by the eval string itself has neither.
+    def eval_active_caller_calls_method?(location, frames, eval_index, symbols, matched_sequences)
+      symbols = Array(symbols).uniq
+      caller_frame = frames[eval_index - 1]
+      if caller_frame
+        return true if matched_sequences.any? do |sequence|
+          symbols.any? { |symbol| iseq_calls_method?(sequence, symbol, caller_frame.lineno) }
+        end
+      end
+
+      frames[0...(eval_index - 1)].any? do |frame|
+        next false if frame.equal?(location)
+
+        name = frame.base_label
+        next false unless name && frame.label == name
+        next false if name.start_with?("block ")
+        next false unless name.match?(/\A[A-Za-z_]\w*[!?=]?\z/)
+
+        symbols.any? { |symbol| eval_frame_method_calls?(frame, name, symbol) }
+      end
+    rescue StandardError
+      false
+    end
+
+    def eval_frame_method_calls?(frame, name, symbol)
+      ObjectSpace.each_object(Module) do |mod|
+        next if mod.singleton_class?
+        next unless helper_method_defined_on?(mod, name)
+
+        unbound = begin
+          mod.instance_method(name)
+        rescue NameError
+          next
+        end
+        source = unbound.source_location
+        next unless source && source[0] == frame.path
+
+        sequence = instruction_sequence_of(unbound)
+        next unless sequence
+
+        code_location = sequence.to_a.dig(4, :code_location)
+        next unless code_location && frame.lineno.between?(code_location[0], code_location[2])
+        return true if iseq_calls_method?(sequence, symbol, frame.lineno)
+      end
+      false
+    rescue StandardError
+      false
+    end
+
+    def iseq_calls_method?(sequence, symbol, line = nil)
+      current_line = nil
+      recent = []
+      pending_method = nil
+      found = sequence.to_a[13].any? do |instruction|
+        if instruction.is_a?(Integer)
+          if current_line != instruction
+            pending_method = nil
+            current_line = instruction
+          end
+          recent.clear
+          next false
+        end
+        next false unless instruction.is_a?(Array)
+        next false if line && current_line != line
+
+        opcode = instruction[0]
+        if %i[putobject putstring].include?(opcode)
+          pending_method = nil
+          value = instruction[1]
+          if value.is_a?(Symbol) || value.is_a?(String)
+            recent << value
+            recent.shift if recent.length > 8
+          end
+          next false
+        end
+        next false unless opcode.is_a?(Symbol) && opcode.to_s.include?("send")
+
+        callinfo = instruction[1]
+        next false unless callinfo.is_a?(Hash)
+
+        mid = callinfo[:mid]
+        if mid == symbol
+          recent.clear
+          break true
+        end
+        if %i[send public_send __send__].include?(mid)
+          sent = recent.first
+          recent.clear
+          pending_method = nil
+          break true if sent && sent.to_s == symbol.to_s
+        elsif %i[method public_method].include?(mid)
+          pending_method = recent.first
+          recent.clear
+        elsif mid == :call
+          recent.clear
+          break true if pending_method && pending_method.to_s == symbol.to_s
+          pending_method = nil
+        else
+          recent.clear
+          pending_method = nil
+        end
+        false
+      end
+      return true if found
+
+      sequence.each_child do |child|
+        return true if iseq_calls_method?(child, symbol, line)
+      end
+      false
+    rescue StandardError
+      false
+    end
+
+    def helper_method_defined_on?(mod, name)
+      symbol = name.to_sym
+      mod.method_defined?(symbol, false) ||
+        mod.private_method_defined?(symbol, false) ||
+        mod.protected_method_defined?(symbol, false)
     rescue StandardError
       false
     end
