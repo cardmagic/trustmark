@@ -25,8 +25,9 @@
   block is defined in a file-less script or compiled while a contract is
   pending keeps its contract, including an `eval`-created block passed after
   the contract. Detection uses a `TracePoint` scoped to the pending contract
-  and current thread and is released when the contract resolves, the
-  surrounding class body exits, or an exception is raised.
+  and current thread. Tracking stops when the contract resolves, the
+  surrounding block returns (including during exception unwind), or an
+  eval-string exception unwinds through an eval call.
 
 ## 0.4.0 (2026-12-31)
 

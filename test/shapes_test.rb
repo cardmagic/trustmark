@@ -1076,6 +1076,49 @@ class ShapesTest < Minitest::Test
         class_eval(&captured)
       end
 
+      rescue_then_pending_eval_proc = Class.new do
+        extend Trustmark
+        contract { requires { |x| x > 0 } }
+        begin
+          raise "rescued before declaration"
+        rescue RuntimeError
+        end
+        captured = eval("proc { def self.inc(x) = x }", binding, __FILE__, __LINE__)
+        class_eval(&captured)
+      end
+
+      thread_klass = Thread.new do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          captured = eval("proc { def self.inc(x) = x }", binding, __FILE__, __LINE__)
+          class_eval(&captured)
+        end
+      end.value
+
+      fiber_klass = Fiber.new do
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          captured = eval("proc { def self.inc(x) = x }", binding, __FILE__, __LINE__)
+          class_eval(&captured)
+        end
+      end.resume
+
+      suspended_classes = [
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          fiber = Fiber.new { 1.times { Fiber.yield } }
+          fiber.resume
+        end,
+        Class.new do
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+          Enumerator.new { |yielder| yielder << 1 }.next
+        end
+      ]
+
       nested_klass = Class.new do
         extend Trustmark
         contract { requires { |x| x > 5 } }
@@ -1105,7 +1148,7 @@ class ShapesTest < Minitest::Test
         end
       end
 
-      [block_klass, module_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass, pending_eval_proc].each do |klass|
+      [block_klass, module_klass, proc_klass, eval_proc_klass, flat_proc_klass, flat_module_klass, flat_eval_proc_klass, pending_eval_proc, rescue_then_pending_eval_proc, thread_klass, fiber_klass].each do |klass|
         raise "wrong return" unless klass.inc(2) == 2
         begin
           klass.inc(-1)

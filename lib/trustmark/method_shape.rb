@@ -976,15 +976,23 @@ module Trustmark
     # string itself and is rejected; a method whose block ancestor comes
     # directly from a block argument with at most one user frame above the eval
     # call is accepted, and other shapes stay fail-closed. Trackers are owned
-    # per contract, scoped to the current thread, and stopped when the pending
-    # contract resolves, its class body ends, or an exception leaves it.
+    # per contract, scoped to the current thread with block depth tracked per
+    # fiber, and stopped when the pending contract resolves, the surrounding
+    # block returns (including during exception unwind), or an eval-string
+    # exception unwinds through an eval call.
     def start_eval_chunk_tracking(owner)
       return unless RUBY_VERSION.start_with?("3.3.")
 
       trackers = eval_chunk_trackers
       return if trackers.key?(owner)
 
-      tracker = { owner: owner, chunks: [], block_depth: 0, trace: nil }
+      tracker = {
+        owner: owner,
+        fiber: Fiber.current,
+        chunks: [],
+        block_depths: {}.compare_by_identity,
+        trace: nil
+      }
       trace = TracePoint.new(:script_compiled, :end, :b_call, :b_return, :raise) do |tp|
         begin
           case tp.event
@@ -1000,17 +1008,22 @@ module Trustmark
             chunks << sequence
             chunks.shift while chunks.length > 64
           when :b_call
-            tracker[:block_depth] += 1
+            fiber = Fiber.current
+            tracker[:block_depths][fiber] = tracker[:block_depths][fiber].to_i + 1
           when :b_return
-            if tracker[:block_depth].positive?
-              tracker[:block_depth] -= 1
-            else
+            fiber = Fiber.current
+            depth = tracker[:block_depths][fiber].to_i
+            if depth.positive?
+              tracker[:block_depths][fiber] = depth - 1
+            elsif fiber.equal?(tracker[:fiber])
               stop_eval_chunk_tracker(tracker)
             end
           when :end
             stop_eval_chunk_tracker(tracker) if tp.self.equal?(owner)
           when :raise
-            stop_eval_chunk_tracker(tracker)
+            if tracker[:block_depths][Fiber.current].to_i.zero? && eval_call_active?
+              stop_eval_chunk_tracker(tracker)
+            end
           end
         rescue StandardError
           nil
@@ -1021,6 +1034,13 @@ module Trustmark
       trace.enable(target_thread: Thread.current)
     rescue StandardError
       stop_eval_chunk_tracker(tracker) if tracker
+    end
+
+    def eval_call_active?
+      labels = %w[class_eval module_eval eval]
+      (caller_locations(1, 16) || []).any? { |location| labels.include?(location.base_label) }
+    rescue StandardError
+      false
     end
 
     def stop_eval_chunk_tracking(owner)
