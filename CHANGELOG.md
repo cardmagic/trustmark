@@ -34,6 +34,14 @@
   including a string sent through `send`/`public_send` or a helper and a string
   that carries both its own pending contract and the declaration, raises
   `Trustmark::DeclarationError` at load.
+- On Ruby 3.3 only, for code loaded with `-e` or from stdin, a block-form
+  `class_eval` or `module_eval` that declares its contracted method through an
+  indirect helper call may raise `Trustmark::DeclarationError` at load, even
+  though the same code loads from a real file or on Ruby 3.4 or later.
+  Supported forms are a direct `def self.x` in the block, a helper defined
+  with `define_method`, an aliased helper, `method(:name).call`, and a helper
+  called from a nested block. Load the code from a real file or use Ruby 3.4
+  or later as a workaround.
 
 ## 0.4.0 (2026-12-31)
 

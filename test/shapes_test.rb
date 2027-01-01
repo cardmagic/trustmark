@@ -1357,6 +1357,86 @@ class ShapesTest < Minitest::Test
     assert_includes output, "OK"
   end
 
+  def test_file_less_script_method_bracket_helper_call_is_rejected_on_ruby_33
+    skip "only Ruby 3.3 rejects this indirect helper form" unless RUBY_VERSION.start_with?("3.3.")
+
+    lib = File.expand_path("../lib", __dir__)
+    { "class_eval" => "Class", "module_eval" => "Module" }.each do |eval_method, container|
+      script = <<~RUBY
+        require "trustmark"
+
+        def define_inc
+          def self.inc(x) = x
+        end
+
+        helper = proc do
+          contract { requires { |x| x > 0 } }
+          method(:define_inc)[]
+        end
+
+        begin
+          #{container}.new do
+            extend Trustmark
+            #{eval_method}(&helper)
+          end
+        rescue Trustmark::DeclarationError
+          puts "OK"
+        else
+          abort "loaded"
+        end
+      RUBY
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
+      assert status.success?, output
+      assert_includes output, "OK"
+
+      one_line = script.lines.map(&:strip).reject(&:empty?).join("; ")
+      refute_includes one_line, "\n"
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", one_line)
+      assert status.success?, output
+      assert_includes output, "OK"
+    end
+  end
+
+  def test_file_less_script_instance_method_bind_call_helper_is_rejected_on_ruby_33
+    skip "only Ruby 3.3 rejects this indirect helper form" unless RUBY_VERSION.start_with?("3.3.")
+
+    lib = File.expand_path("../lib", __dir__)
+    { "class_eval" => "Class", "module_eval" => "Module" }.each do |eval_method, container|
+      script = <<~RUBY
+        require "trustmark"
+
+        def define_inc
+          def self.inc(x) = x
+        end
+
+        helper = proc do
+          contract { requires { |x| x > 0 } }
+          Object.instance_method(:define_inc).bind_call(self)
+        end
+
+        begin
+          #{container}.new do
+            extend Trustmark
+            #{eval_method}(&helper)
+          end
+        rescue Trustmark::DeclarationError
+          puts "OK"
+        else
+          abort "loaded"
+        end
+      RUBY
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-", stdin_data: script)
+      assert status.success?, output
+      assert_includes output, "OK"
+
+      one_line = script.lines.map(&:strip).reject(&:empty?).join("; ")
+      refute_includes one_line, "\n"
+      output, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", one_line)
+      assert status.success?, output
+      assert_includes output, "OK"
+    end
+  end
+
   def test_one_line_file_less_script_rejects_eval_strings_but_keeps_class_eval_block
     lib = File.expand_path("../lib", __dir__)
     script = [
@@ -1381,6 +1461,20 @@ class ShapesTest < Minitest::Test
       'public_send_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&public_send_helper_proc); end',
       'wrapped_helper_proc = proc { wrapper_helper }',
       'wrapped_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&wrapped_helper_proc); end',
+      'Object.define_method(:define_inc_dm) do def self.inc(x) = x end',
+      'dm_helper_proc = proc { define_inc_dm }',
+      'dm_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&dm_helper_proc); end',
+      'module EvalHelperHost; define_method(:define_inc_mod) do def self.inc(x) = x end; end',
+      'dm_module_helper_proc = proc { define_inc_mod }',
+      'dm_module_helper_klass = Module.new do extend Trustmark; extend EvalHelperHost; contract { requires { |x| x > 0 } }; module_eval(&dm_module_helper_proc); end',
+      'Object.define_method(:original_inc_alias) do def self.inc(x) = x end',
+      'Object.send(:alias_method, :inc_alias, :original_inc_alias)',
+      'alias_helper_proc = proc { inc_alias }',
+      'alias_helper_klass = Module.new do extend Trustmark; contract { requires { |x| x > 0 } }; module_eval(&alias_helper_proc); end',
+      'method_call_helper_proc = proc { method(:define_inc_dm).call }',
+      'method_call_helper_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; class_eval(&method_call_helper_proc); end',
+      'nested_helper_proc = proc { [1].each { define_inc_dm } }',
+      'nested_helper_klass = Module.new do extend Trustmark; contract { requires { |x| x > 0 } }; module_eval(&nested_helper_proc); end',
       'singleton_klass = Class.new do extend Trustmark; contract { requires { |x| x > 0 } }; singleton_class.class_eval { def call(x) = x }; end',
       'raise "wrong return" unless klass.inc(2) == 2',
       'raise "wrong proc return" unless proc_klass.inc(2) == 2',
@@ -1388,6 +1482,11 @@ class ShapesTest < Minitest::Test
       'raise "wrong send helper return" unless send_helper_klass.inc_helper(2) == 2',
       'raise "wrong public send helper return" unless public_send_helper_klass.inc_helper(2) == 2',
       'raise "wrong wrapped helper return" unless wrapped_helper_klass.inc_helper(2) == 2',
+      'raise "wrong dm helper return" unless dm_helper_klass.inc(2) == 2',
+      'raise "wrong dm module helper return" unless dm_module_helper_klass.inc(2) == 2',
+      'raise "wrong alias helper return" unless alias_helper_klass.inc(2) == 2',
+      'raise "wrong method call helper return" unless method_call_helper_klass.inc(2) == 2',
+      'raise "wrong nested helper return" unless nested_helper_klass.inc(2) == 2',
       'raise "wrong singleton return" unless singleton_klass.call(2) == 2',
       'begin; klass.inc(-1); raise "missing precondition"; rescue Trustmark::PreconditionError; end',
       'begin; proc_klass.inc(-1); raise "missing proc precondition"; rescue Trustmark::PreconditionError; end',
@@ -1395,6 +1494,11 @@ class ShapesTest < Minitest::Test
       'begin; send_helper_klass.inc_helper(-1); raise "missing send helper precondition"; rescue Trustmark::PreconditionError; end',
       'begin; public_send_helper_klass.inc_helper(-1); raise "missing public send helper precondition"; rescue Trustmark::PreconditionError; end',
       'begin; wrapped_helper_klass.inc_helper(-1); raise "missing wrapped helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; dm_helper_klass.inc(-1); raise "missing dm helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; dm_module_helper_klass.inc(-1); raise "missing dm module helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; alias_helper_klass.inc(-1); raise "missing alias helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; method_call_helper_klass.inc(-1); raise "missing method call helper precondition"; rescue Trustmark::PreconditionError; end',
+      'begin; nested_helper_klass.inc(-1); raise "missing nested helper precondition"; rescue Trustmark::PreconditionError; end',
       'begin; singleton_klass.call(-1); raise "missing singleton precondition"; rescue Trustmark::PreconditionError; end',
       'puts "OK"'
     ].join("; ")
