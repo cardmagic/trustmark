@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Reopening a module that previously used named `module_function` now matches
+  plain Ruby when the reopen defines a plain `def`: the module-level copy keeps
+  the original method and its contract, while the later instance method is
+  public and retains the previous contract unless the reopen declares a new
+  one. Adding an explicit `module_function` in the reopen exports the new
+  definition and applies the contract that applies to it. This works for
+  unsigned and Sorbet-signed methods with optional literals or required
+  positional parameters.
 - Declaring a contract on an individual object extended with `Trustmark` and
   then defining a singleton method now raises `Trustmark::DeclarationError`
   with a clear message instead of an internal `TypeError`. Extending

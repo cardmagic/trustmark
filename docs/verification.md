@@ -86,6 +86,14 @@ methods, class methods (`def self.x` and methods defined in `class << self`),
 and `module_function` methods, including named and bare `module_function`,
 when those methods are defined. A signed `module_function` keeps both the
 Sorbet check and the contract, and a literal default matches plain Ruby.
+Reopening a module that used named `module_function` follows plain Ruby: a
+plain `def` in the reopen replaces only the instance method, which is public
+and keeps the previous contract unless the reopen declares a new contract;
+the existing module-level copy keeps its original method and contract. Adding
+an explicit `module_function` in the reopen exports the new definition and
+applies the contract that applies to it. These visibility and contract rules
+cover unsigned and Sorbet-signed methods with optional literals or required
+positional parameters.
 A pending contract on `def self.x` or on a method inside `class << self`
 still loads when that declaration is written in a `class_eval` string that
 names a file. A pending contract followed by `define_singleton_method`, or

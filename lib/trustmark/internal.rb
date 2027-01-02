@@ -57,7 +57,6 @@ module Trustmark
         remember_user_method(owner, name)
         install(owner, name, definition)
       end
-      wrap_module_function(owner, name)
       ensure_wrapped(owner, name)
       flush_rewrap(owner)
     end
@@ -222,7 +221,7 @@ module Trustmark
         raise DeclarationError, unsupported_individual_object_message(owner)
       end
 
-      if module_function_entry?(owner, name)
+      if module_function_copy?(owner, name)
         wrap_module_function(owner, name)
         return
       end
@@ -408,7 +407,11 @@ module Trustmark
       current = owner_visibility(owner, name)
       stored = previous && previous[:visibility]
       location = owner.instance_method(name).source_location&.first.to_s
-      if stored && stored != :public && current == :public && location.include?("sorbet-runtime")
+      user_method = (owner.instance_variable_get(:@trustmark_user_methods) || {})[name]
+      previous_original = previous && previous[:original_method]
+      redefined = previous_original && user_method && !user_method.equal?(previous_original)
+      sorbet_rewrap = !redefined && location.include?("sorbet-runtime") && File.basename(location) == "_methods.rb"
+      if stored && stored != :public && current == :public && sorbet_rewrap
         stored
       else
         current
@@ -1088,29 +1091,12 @@ module Trustmark
     end
 
     def wrap_module_function(owner, name)
-      return unless module_function_entry?(owner, name)
+      return unless module_function_copy?(owner, name)
 
       definition = (owner.instance_variable_get(:@trustmark_contracts) || {})[name]
       return unless definition
 
-      remember_module_function(owner, name)
       apply_module_function(owner, name)
-    end
-
-    # A class method can share a name with a contracted instance method.
-    # Only a real module-function copy, or a name already recorded as one,
-    # may reuse the instance implementation on the singleton class.
-    def module_function_entry?(owner, name)
-      return true if module_function_copy?(owner, name)
-
-      recorded = owner.instance_variable_get(:@trustmark_module_functions)
-      recorded && recorded[name] && singleton_contract_wrapper?(owner, name)
-    end
-
-    def remember_module_function(owner, name)
-      recorded = owner.instance_variable_get(:@trustmark_module_functions) || {}
-      recorded[name] = true
-      owner.instance_variable_set(:@trustmark_module_functions, recorded)
     end
 
     def unsupported_individual_object_message(owner)
@@ -1136,11 +1122,6 @@ module Trustmark
       SorbetAdapter.signature_for_instance_method(attached, name)
     rescue TypeError
       nil
-    end
-
-    def singleton_contract_wrapper?(owner, name)
-      state = owner.singleton_class.instance_variable_get(:@trustmark_wrapper_state)
-      state && state[name]
     end
 
     def module_function_copy?(owner, name)
@@ -1169,8 +1150,8 @@ module Trustmark
       :apply_module_function, :alias_method?, :method_parameters, :normalize_parameters, :wrapper_header, :unused_local,
       :build_wrapper_proc, :fail_closed, :reject_unpreservable_sig!, :unpreservable_signature?,
       :reject_later_modifiers!, :source_parameters,
-      :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?, :singleton_contract_wrapper?,
-      :module_function_entry?, :remember_module_function, :module_function_signature, :unsupported_individual_object_message, :receiver_description,
+      :owner_visibility, :prepended_defines?, :reject_pending_signed_prepend!, :reject_signed_prepend!, :wrap_module_function, :module_function_copy?,
+      :module_function_signature, :unsupported_individual_object_message, :receiver_description,
       :prepare_class_methods, :shaped_parameters?, :shaped_header, :forwarded_arguments, :bind_captured, :parameter_defaults,
       :default_fill, :wrapper_local, :reserved_shape?, :build_reserved_wrapper, :install_required_positional_wrapper,
       :register_invariant_owner, :own_invariants?, :ancestor_invariant_owners, :cached_invariants_valid?,
