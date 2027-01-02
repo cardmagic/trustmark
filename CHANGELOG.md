@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Declaring a contract on an individual object extended with `Trustmark` and
+  then defining a singleton method now raises `Trustmark::DeclarationError`
+  with a clear message instead of an internal `TypeError`. Extending
+  individual objects still succeeds, and singleton methods defined without a
+  pending contract remain plain Ruby.
+
 ## 0.4.0 (2027-01-01)
 
 Applies to both `trustmark-runtime` and `trustmark`, which are released
