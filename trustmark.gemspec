@@ -4,13 +4,14 @@ Gem::Specification.new do |spec|
   spec.name = "trustmark"
   spec.version = Trustmark::VERSION
   spec.authors = ["Lucas Carlson"]
-  spec.summary = "Executable Ruby contracts with bounded formal verification"
-  spec.description = "Declare preconditions, postconditions, and purity above a Ruby method. Optionally prove supported Integer/Boolean functions with Z3."
+  spec.summary = "Ruby design by contract: runtime preconditions, postconditions, and bounded Z3 checks"
+  spec.description = "Design by contract for Ruby. Declare preconditions, postconditions, and purity above a Ruby method, alongside RBS-inline or Sorbet annotations, and enforce them automatically at runtime. Optionally prove small, pure Integer/Boolean functions in a restricted model with Z3 in CI. Does not prove general Ruby, floating-point behavior, or whole programs."
   spec.license = "MIT"
   spec.homepage = "https://github.com/cardmagic/trustmark"
   spec.metadata = {
     "source_code_uri" => spec.homepage,
     "changelog_uri" => "#{spec.homepage}/blob/main/CHANGELOG.md",
+    "documentation_uri" => "#{spec.homepage}/blob/main/docs/agent-quickstart.md",
     "rubygems_mfa_required" => "true"
   }
   spec.required_ruby_version = ">= 3.3"
