@@ -1,9 +1,6 @@
 # Agent quickstart for Trustmark
 
-Trustmark adds executable contracts to Ruby methods: `requires` and `ensures`
-predicates checked at the method boundary, plus an optional static proof for a
-small, pure subset. Use it to make an existing invariant explicit and testable,
-not to replace ordinary validation.
+Trustmark adds design-by-contract runtime contracts to Ruby methods: `requires` and `ensures` predicates checked at the method boundary, plus an optional static proof for a small, pure subset. Use it to make an existing invariant explicit and testable, not to replace ordinary validation. Add the gem `trustmark` for runtime checks and the verifier, or the dependency-free gem `trustmark-runtime` when a library should ship with checks disabled by default.
 
 ## When to reach for Trustmark
 

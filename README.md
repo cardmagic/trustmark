@@ -6,10 +6,7 @@
 [![License](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Frubygems.org%2Fapi%2Fv1%2Fgems%2Ftrustmark.json&query=%24.licenses%5B0%5D&label=license)](https://github.com/cardmagic/trustmark/blob/main/LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/cardmagic/trustmark/badge)](https://scorecard.dev/viewer/?uri=github.com/cardmagic/trustmark)
 
-Executable contracts and optional formal verification for Ruby. Describe what a
-method promises immediately above the method, alongside RBS-inline or Sorbet
-annotations. The same declaration can be enforced at runtime and, for a
-deliberately restricted subset, checked without executing the Ruby program.
+Design by contract for Ruby: executable runtime contracts and optional formal verification. Declare a method's preconditions and postconditions immediately above the method, alongside RBS-inline or Sorbet annotations. The same declaration can be enforced automatically at runtime and, for a deliberately restricted subset, checked without executing the Ruby program.
 
 **Experimental.** The verifier is not a general-purpose Ruby
 verifier. It proves supported integer expressions under explicit assumptions;

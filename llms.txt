@@ -1,6 +1,6 @@
 # Trustmark
 
-> Trustmark is an experimental Ruby library for executable contracts with optional formal verification. A `contract` block above a method declares preconditions, postconditions and purity; the same declaration can be enforced at runtime and, for a deliberately restricted subset, proved with Z3 without running the program. Proofs are conditional and cover only small, pure Integer and Boolean functions in the supported model, not general Ruby, floating-point behavior or whole programs.
+> Trustmark is an experimental Ruby library for design by contract: executable runtime contracts with optional formal verification. A `contract` block above a method declares preconditions, postconditions and purity, alongside RBS-inline or Sorbet annotations; the same declaration can be enforced at runtime and, for a deliberately restricted subset, proved with Z3 without running the program. Libraries can use the dependency-free trustmark-runtime gem, whose checks are disabled by default. Proofs are conditional and cover only small, pure Integer and Boolean functions in the supported model, not general Ruby, floating-point behavior or whole programs.
 
 ## Docs
 
