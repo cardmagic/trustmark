@@ -182,7 +182,12 @@ return; its original exception propagates. `pure` is a declaration for
 verification, not a runtime security sandbox. Contract predicates should be
 pure. Runtime contracts also apply to class methods declared with `def self.x`
 or inside `class << self`, and to `module_function` methods, including signed
-`module_function` methods with literal defaults. A pending contract on a class
+`module_function` methods with literal defaults. Reopening a module that used
+`module_function` keeps plain Ruby's visibility: a later plain `def` replaces
+only the instance method (public) and retains the previous contract unless the
+reopen declares a new contract, while the earlier module-level copy keeps its
+original method and contract; an explicit `module_function` in the reopen
+exports the new definition. A pending contract on a class
 method declared in a `class_eval` or `module_eval` string that names a file
 still loads and enforces its contract when Trustmark can resolve the source at
 the call site: a named literal, escaped literal, interpolated string or heredoc

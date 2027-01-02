@@ -8,6 +8,7 @@ require "open3"
 require "rbconfig"
 require "tmpdir"
 require "fileutils"
+require "json"
 
 class ShapesTest < Minitest::Test
   def test_optional_positional_defaults_are_bound_before_predicates
@@ -231,6 +232,32 @@ class ShapesTest < Minitest::Test
     assert status.success?, output
   ensure
     FileUtils.remove_entry(File.dirname(path)) if path && File.directory?(File.dirname(path))
+  end
+
+  def test_module_function_redefinition_matches_plain_ruby_and_keeps_contracts
+    dir = Dir.mktmpdir("trustmark-module-function-redefinition")
+    plain_path = File.join(dir, "plain.rb")
+    File.write(plain_path, module_function_redefinition_source(nil, false))
+    plain = run_module_function_redefinition(plain_path)
+    assert_equal ["ok", ["first", 2]], plain.fetch("optional_unsigned").fetch("module_default")
+    assert_equal ["ok", ["second", 3]], plain.fetch("optional_unsigned").fetch("instance_default")
+    assert_equal ["public", "public"], plain.fetch("optional_unsigned").fetch("visibility")
+    assert_equal ["private", "public"], plain.fetch("explicit_module_function").fetch("visibility")
+
+    %w[trustmark trustmark-runtime].each do |library|
+      [false, true].each do |enabled|
+        path = File.join(dir, "#{library}-#{enabled}.rb")
+        File.write(path, module_function_redefinition_source(library, enabled))
+        actual = run_module_function_redefinition(path)
+        if enabled
+          assert_equal expected_checked_module_function_redefinition(plain), actual, "#{library} checks enabled"
+        else
+          assert_equal plain, actual, "#{library} checks disabled"
+        end
+      end
+    end
+  ensure
+    FileUtils.remove_entry(dir) if dir && File.directory?(dir)
   end
 
   def test_class_eval_string_keeps_declared_singleton_contracts
@@ -2431,6 +2458,286 @@ class ShapesTest < Minitest::Test
       rescue TypeError
       end
     RUBY
+  end
+
+  def module_function_redefinition_source(library, enabled)
+    setup = if library
+      toggle = if library == "trustmark-runtime"
+        enabled ? "Trustmark.enable!" : nil
+      else
+        enabled ? nil : "Trustmark.disable!"
+      end
+      ["require #{library.inspect}", toggle].compact.join("\n")
+    else
+      ""
+    end
+    active = library ? "true" : "false"
+    <<~RUBY
+      require "sorbet-runtime"
+      require "json"
+      #{setup}
+      $trustmark_active = #{active}
+
+      def outcome
+        [:ok, yield]
+      rescue StandardError => error
+        [:error, error.class.name]
+      end
+
+      def visibility(mod)
+        return :public if mod.public_method_defined?(:value)
+        return :private if mod.private_method_defined?(:value)
+        return :protected if mod.protected_method_defined?(:value)
+
+        :missing
+      end
+
+      def snapshot(mod, signed: false)
+        instance = -> { Object.new.extend(mod) }
+        result = {
+          module_default: outcome { mod.value },
+          instance_default: outcome { instance.call.send(:value) },
+          module_valid: outcome { mod.value(5) },
+          instance_valid: outcome { instance.call.send(:value, 5) },
+          module_invalid: outcome { mod.value(0) },
+          instance_invalid: outcome { instance.call.send(:value, 0) },
+          visibility: [visibility(mod).to_s, visibility(mod.singleton_class).to_s]
+        }
+        if signed
+          result[:module_wrong_type] = outcome { mod.value("5") }
+          result[:instance_wrong_type] = outcome { instance.call.send(:value, "5") }
+        end
+        result
+      end
+
+      def boundary_snapshot(mod, signed: false)
+        instance = -> { Object.new.extend(mod) }
+        result = {
+          module_default: outcome { mod.value },
+          module_small: outcome { mod.value(1) },
+          module_large: outcome { mod.value(6) },
+          module_invalid: outcome { mod.value(0) },
+          instance_default: outcome { instance.call.send(:value) },
+          instance_small: outcome { instance.call.send(:value, 1) },
+          instance_large: outcome { instance.call.send(:value, 6) },
+          instance_invalid: outcome { instance.call.send(:value, 0) },
+          visibility: [visibility(mod).to_s, visibility(mod.singleton_class).to_s]
+        }
+        if signed
+          result[:module_wrong_type] = outcome { mod.value("5") }
+          result[:instance_wrong_type] = outcome { instance.call.send(:value, "5") }
+        end
+        result
+      end
+
+      module MFRReopenOptionalUnsigned
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        def value(x = 2) = [:first, x]
+        module_function :value
+      end
+      module MFRReopenOptionalUnsigned
+        def value(x = 3) = [:second, x]
+      end
+
+      module MFRReopenOptionalSigned
+        extend T::Sig
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x = 2) = [:first, x]
+        module_function :value
+      end
+      MFRReopenOptionalSigned.value
+      Object.new.extend(MFRReopenOptionalSigned).send(:value)
+      module MFRReopenOptionalSigned
+        extend T::Sig
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x = 3) = [:second, x]
+      end
+
+      module MFRReopenOptionalSignedTrustmarkFirst
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        extend T::Sig
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x = 2) = [:first, x]
+        module_function :value
+      end
+      MFRReopenOptionalSignedTrustmarkFirst.value
+      Object.new.extend(MFRReopenOptionalSignedTrustmarkFirst).send(:value)
+      module MFRReopenOptionalSignedTrustmarkFirst
+        extend T::Sig
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x = 3) = [:second, x]
+      end
+
+      module MFRReopenRequiredUnsigned
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        def value(x) = [:first, x]
+        module_function :value
+      end
+      module MFRReopenRequiredUnsigned
+        def value(x) = [:second, x]
+      end
+
+      module MFRReopenRequiredSigned
+        if $trustmark_active
+          extend Trustmark
+        end
+        extend T::Sig
+        if $trustmark_active
+          contract { requires { |x| x > 0 } }
+        end
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x) = [:first, x]
+        module_function :value
+      end
+      MFRReopenRequiredSigned.value(2)
+      Object.new.extend(MFRReopenRequiredSigned).send(:value, 2)
+      module MFRReopenRequiredSigned
+        extend T::Sig
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x) = [:second, x]
+      end
+
+      module MFRInitialNamedUnsigned
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        def value(x = 4) = [:initial, x]
+        module_function :value
+      end
+
+      module MFRInitialNamedSigned
+        extend T::Sig
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x = 4) = [:initial, x]
+        module_function :value
+      end
+
+      module MFRInitialBareUnsigned
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        module_function
+        def value(x = 4) = [:initial, x]
+      end
+
+      module MFRInitialBareSigned
+        extend T::Sig
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        module_function
+        sig { params(x: Integer).returns(T::Array[Symbol]) }
+        def value(x = 4) = [:initial, x]
+      end
+
+      module MFRNewContract
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        def value(x = 2) = [:first, x]
+        module_function :value
+      end
+      module MFRNewContract
+        if $trustmark_active
+          contract { requires { |x| x > 5 } }
+        end
+        def value(x = 3) = [:second, x]
+      end
+
+      module MFRExplicit
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        def value(x = 2) = [:first, x]
+        module_function :value
+      end
+      module MFRExplicit
+        def value(x = 3) = [:second, x]
+        module_function :value
+      end
+
+      module MFRExplicitNew
+        if $trustmark_active
+          extend Trustmark
+          contract { requires { |x| x > 0 } }
+        end
+        def value(x = 2) = [:first, x]
+        module_function :value
+      end
+      module MFRExplicitNew
+        if $trustmark_active
+          contract { requires { |x| x > 5 } }
+        end
+        def value(x = 3) = [:second, x]
+        module_function :value
+      end
+
+      result = {
+        optional_unsigned: snapshot(MFRReopenOptionalUnsigned),
+        optional_signed: snapshot(MFRReopenOptionalSigned, signed: true),
+        optional_signed_trustmark_first: snapshot(MFRReopenOptionalSignedTrustmarkFirst, signed: true),
+        required_unsigned: snapshot(MFRReopenRequiredUnsigned),
+        required_signed: snapshot(MFRReopenRequiredSigned, signed: true),
+        initial_named_unsigned: snapshot(MFRInitialNamedUnsigned),
+        initial_named_signed: snapshot(MFRInitialNamedSigned, signed: true),
+        initial_bare_unsigned: snapshot(MFRInitialBareUnsigned),
+        initial_bare_signed: snapshot(MFRInitialBareSigned),
+        new_contract: boundary_snapshot(MFRNewContract),
+        explicit_module_function: snapshot(MFRExplicit),
+        explicit_module_function_new_contract: boundary_snapshot(MFRExplicitNew)
+      }
+      print JSON.generate(result)
+    RUBY
+  end
+
+  def expected_checked_module_function_redefinition(plain)
+    expected = JSON.parse(JSON.generate(plain))
+    precondition = ["error", "Trustmark::PreconditionError"]
+    {
+      "optional_unsigned" => %w[module_invalid instance_invalid],
+      "optional_signed" => %w[module_invalid instance_invalid],
+      "optional_signed_trustmark_first" => %w[module_invalid instance_invalid],
+      "required_unsigned" => %w[module_invalid instance_invalid],
+      "required_signed" => %w[module_invalid instance_invalid],
+      "initial_named_unsigned" => %w[module_invalid instance_invalid],
+      "initial_named_signed" => %w[module_invalid instance_invalid],
+      "initial_bare_unsigned" => %w[module_invalid instance_invalid],
+      "initial_bare_signed" => %w[module_invalid instance_invalid],
+      "new_contract" => %w[module_invalid instance_default instance_small instance_invalid],
+      "explicit_module_function" => %w[module_invalid instance_invalid],
+      "explicit_module_function_new_contract" => %w[module_default module_small module_invalid instance_default instance_small instance_invalid]
+    }.each do |scenario, fields|
+      fields.each { |field| expected.fetch(scenario)[field] = precondition }
+    end
+    expected
+  end
+
+  def run_module_function_redefinition(path)
+    output, error, status = Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), path)
+    assert status.success?, "#{output}\n#{error}"
+    JSON.parse(output)
   end
 
   def file_less_eval_singleton_source(library)
